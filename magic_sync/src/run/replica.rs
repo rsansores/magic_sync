@@ -551,23 +551,26 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
             }
         };
         let swept =
-            replica::evict::sweep(&self.pool, &self.codecs, &self.settings.evict, &pressure)
-                .await?;
-        if swept.iter().any(|s| s.filed + s.unfiled > 0) {
+            replica::evict::sweep(&self.pool, &self.codecs, &self.settings.evict, &pressure).await;
+        if swept
+            .as_ref()
+            .map_or(true, |swept| swept.iter().any(|s| s.filed + s.unfiled > 0))
+        {
             if let Err(e) = replica::collect(&self.pool, &self.codecs).await {
                 tracing::warn!("sync: retired rows nothing keeps stay, until the next sweep: {e}");
             }
-            // What went sits in the write-ahead log until a checkpoint
-            // moves it: done now, the log is not left grown.
-            if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            // What went sits in the write-ahead log until a checkpoint moves
+            // it: passive, so it takes no lock a write of the host's waits on.
+            if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(PASSIVE)")
                 .execute(&self.pool)
                 .await
             {
                 tracing::warn!("sync: the write-ahead log was not checkpointed after a sweep: {e}");
             }
         }
+        // What was lost is offered whatever else failed.
         replica::evict::report(&self.pool, &self.settings.evict).await?;
-        Ok(swept)
+        swept
     }
 
     /// The evictions' loop, until `stopped`: at start, every

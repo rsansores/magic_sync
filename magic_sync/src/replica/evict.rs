@@ -80,7 +80,8 @@ pub struct Evict {
     pub room: Room,
     /// The table holds at most this many rows after a sweep — unless the
     /// rows over it are ones `room` or `keep` keep, which the replica's
-    /// status counts (`over`).
+    /// status counts (`over`). A table keyed by its rowid keeps its newest
+    /// row whatever this says.
     pub max_rows: Option<u64>,
     /// A row the server filed goes once the time in this column — text
     /// beginning with its date, as SQLite's date functions read it, and as
@@ -639,15 +640,17 @@ impl Over<'_> {
     }
 }
 
-/// For a table keyed by its rowid, the row holding the largest: forgotten,
-/// its key would be given to the next row inserted — a key the server
-/// filed already. Empty for any other table.
+/// For a table keyed by its rowid, the row holding the largest stays:
+/// forgotten, its key would be given to the next row inserted — a key the
+/// server filed already. Empty for a table not keyed by one integer; a key
+/// that is not the rowid (a `BIGINT PRIMARY KEY`) is not held to it.
 fn newest_stays(table: &Table, alias: &str) -> String {
     let columns = super::key_columns(table);
     match columns.as_slice() {
         [only] if only.key == Some(crate::row::KeyKind::Integer) => format!(
-            " AND {alias}.rowid < (SELECT max(rowid) FROM {})",
-            ident(table.name)
+            " AND ({alias}.rowid < (SELECT max(rowid) FROM {}) OR {alias}.{} IS NOT {alias}.rowid)",
+            ident(table.name),
+            ident(only.name)
         ),
         _ => String::new(),
     }
@@ -748,6 +751,9 @@ pub(crate) async fn sweep<P: Sync + 'static>(
         pressure,
         now,
     };
+    // A table that fails is left as it was; the rest are swept all the
+    // same, and the first failure is answered once they are.
+    let mut failed = None;
     for codec in codecs.iter().rev() {
         let table = &codec.table;
         let mut over = None::<u64>;
@@ -763,10 +769,13 @@ pub(crate) async fn sweep<P: Sync + 'static>(
                     );
                 }
                 Err(e) => {
-                    tracing::warn!(
+                    tracing::error!(
                         table = table.name,
                         "sync: the table was not swept, and is at the next sweep: {e}"
                     );
+                    failed.get_or_insert(e);
+                    over = None;
+                    break;
                 }
             }
         }
@@ -790,7 +799,10 @@ pub(crate) async fn sweep<P: Sync + 'static>(
             }
         }
     }
-    Ok(swept.into_values().collect())
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(swept.into_values().collect()),
+    }
 }
 
 /// A sweep under way: what it sweeps, as storage stands, and when.
@@ -816,6 +828,9 @@ impl<'a, P: Sync + 'static> Sweep<'a, P> {
     ) -> Result<u64, Error> {
         let (pool, codecs, evictions, now) = (self.pool, self.codecs, self.evictions, self.now);
         let pressure = (self.pressure)();
+        // Each pass is built as storage stood: once the host says otherwise,
+        // it stops, and the next sweep — at once — goes as it says now.
+        let same = || (self.pressure)() == pressure;
         let (kids, others) = {
             let mut conn = pool.acquire().await?;
             children(&mut conn, codecs, evictions, table).await?
@@ -906,28 +921,18 @@ impl<'a, P: Sync + 'static> Sweep<'a, P> {
                 dated("t", column),
                 ident(column)
             );
-            held = held
-                .saturating_sub(run(pool, &pass(filed, &old), None, now, swept, &|| true).await?);
+            held =
+                held.saturating_sub(run(pool, &pass(filed, &old), None, now, swept, &same).await?);
         }
         let Some(max) = evict.max_rows else {
             return Ok(0);
         };
         if held > max {
             held = held.saturating_sub(
-                run(
-                    pool,
-                    &pass(filed, ""),
-                    Some(held - max),
-                    now,
-                    swept,
-                    &|| true,
-                )
-                .await?,
+                run(pool, &pass(filed, ""), Some(held - max), now, swept, &same).await?,
             );
         }
         if held > max && evict.loses(pressure) {
-            // Lost only while the host still lets them be.
-            let still = || evict.loses((self.pressure)());
             held = held.saturating_sub(
                 run(
                     pool,
@@ -935,7 +940,7 @@ impl<'a, P: Sync + 'static> Sweep<'a, P> {
                     Some(held - max),
                     now,
                     swept,
-                    &still,
+                    &same,
                 )
                 .await?,
             );
