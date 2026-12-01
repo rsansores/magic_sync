@@ -92,7 +92,8 @@ pub trait Uplink: Send + Sync + 'static {
     /// transport has given to a later message since — numbers started over
     /// — is held only while that message is. An answer that does not come
     /// within `Settings::send_timeout` holds back, for that turn, every copy
-    /// it was asked about.
+    /// it was asked about; after a few such turns in a row the transport is
+    /// taken for one that cannot tell, until it answers again.
     fn holds(
         &self,
         lane: &'static str,
@@ -218,6 +219,9 @@ pub struct Replica<P: 'static, I: Identity, U: Uplink> {
     /// Per lane, how many rows and rejections the next message passes over
     /// while it looks for one the transport takes: 0 when it is not looking.
     skips: Vec<AtomicUsize>,
+    /// Per lane, how many turns in a row the uplink did not say in time
+    /// what it holds.
+    silent: Vec<AtomicUsize>,
     /// How many times a message was applied again, with more care, since
     /// this replica began: each a row at fault, or a cost of nothing.
     #[cfg(test)]
@@ -320,6 +324,7 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
                 .map(|_| AtomicBool::new(false))
                 .collect(),
             skips: settings.lanes.iter().map(|_| AtomicUsize::new(0)).collect(),
+            silent: settings.lanes.iter().map(|_| AtomicUsize::new(0)).collect(),
             wake: settings.lanes.iter().map(|_| Notify::new()).collect(),
             offer: Notify::new(),
             running: AtomicBool::new(false),
@@ -748,28 +753,54 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
         let name = self.settings.lanes[lane].name;
         let answer =
             tokio::time::timeout(self.settings.send_timeout, self.uplink.holds(name, asked)).await;
+        let silent = &self.silent[lane];
         let held = match answer {
             Ok(Some(held)) => held,
-            Ok(None) => return Ok(replica::Resend::Unchecked),
+            Ok(None) => {
+                silent.store(0, Ordering::Relaxed);
+                return Ok(replica::Resend::Unchecked);
+            }
             // Not answered in time says nothing of what it holds: every
-            // copy it named waits, to be asked about next turn.
+            // copy it named waits, to be asked about next turn — for a few
+            // turns. One that never answers in time is taken for one that
+            // cannot tell, so no row waits on it for good.
             Err(_) => {
-                tracing::warn!(
-                    lane = name,
-                    "sync: the uplink did not say in time what it holds"
-                );
-                return Ok(replica::Resend::Checked {
-                    gone: Vec::new(),
-                    held: Vec::new(),
-                });
+                let turns = silent.fetch_add(1, Ordering::Relaxed) + 1;
+                if turns < SILENT_TURNS {
+                    if turns == 1 {
+                        tracing::warn!(
+                            lane = name,
+                            "sync: the uplink did not say in time what it holds — what it was \
+                             asked about waits"
+                        );
+                    }
+                    return Ok(replica::Resend::Checked {
+                        gone: Vec::new(),
+                        held: Vec::new(),
+                    });
+                }
+                if turns == SILENT_TURNS {
+                    tracing::error!(
+                        lane = name,
+                        turns,
+                        "sync: the uplink never says in time what it holds — what is due goes \
+                         again, as for one that cannot tell"
+                    );
+                }
+                return Ok(replica::Resend::Unchecked);
             }
         };
+        silent.store(0, Ordering::Relaxed);
         let held: std::collections::HashSet<i64> =
             held.into_iter().map(replica::stored_receipt).collect();
         let (held, gone) = due.into_iter().partition(|r| held.contains(r));
         Ok(replica::Resend::Checked { gone, held })
     }
 }
+
+/// How many turns in a row a lane's uplink may not say in time what it
+/// holds before the lane takes it for one that cannot tell.
+const SILENT_TURNS: usize = 3;
 
 /// A run under way: over once dropped, however it ends.
 struct Running<'a>(&'a AtomicBool);

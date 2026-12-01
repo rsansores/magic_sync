@@ -2429,7 +2429,8 @@ pub struct Outbox {
     pub resend_after: std::time::Duration,
     /// How long a row the server does not answer waits at most before it
     /// goes again, however often it went: at least `resend_after`, which
-    /// `Replica::new` refuses otherwise.
+    /// `Replica::new` refuses otherwise. Lowering either makes every copy
+    /// waiting longer than its new wait due at once.
     pub resend_at_most: std::time::Duration,
     /// How long the replica stays quiet at most: once nothing has gone up on
     /// any lane for so long, it sends a message on the first, its backlog in

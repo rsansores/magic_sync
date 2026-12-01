@@ -848,7 +848,9 @@ async fn a_row_written_while_its_copy_is_held_waits_for_that_copy(pool_: SqliteP
 }
 
 /// A transport that does not say in time what it holds has every copy it
-/// named wait for the next turn's question, not go again behind itself.
+/// named wait for the next turn's question, not go again behind itself —
+/// for a few turns: one that never answers is taken for one that cannot
+/// tell, and once it answers again, it is asked again.
 #[sqlx::test(migrations = false)]
 async fn a_transport_slow_to_say_what_it_holds_gets_no_second_copy(pool_: SqlitePool) {
     let resend = Duration::from_millis(20);
@@ -871,9 +873,17 @@ async fn a_transport_slow_to_say_what_it_holds_gets_no_second_copy(pool_: Sqlite
     written.sort();
     replica.send_lane(0, false).await.unwrap();
     queue.0.lock().unwrap().mute = true;
-    turns(&replica, resend, 5).await;
+    turns(&replica, resend, 2).await;
     assert_eq!(queue.copies(), written, "no second copy");
+    // Never answering in time, it is taken for one that cannot tell: no row
+    // waits on it for good.
+    turns(&replica, resend, 2).await;
+    assert!(
+        queue.copies().len() > written.len(),
+        "what is due goes again"
+    );
     queue.0.lock().unwrap().mute = false;
+    queue.pass_on();
     queue.lose(None);
     turns(&replica, resend, 3).await;
     assert_eq!(
