@@ -379,7 +379,12 @@ again, so a late answer never forgets a write it did not carry. An answer
 that arrives before the replica recorded the send counts all the same; one
 meant for another replica, or for this one before it was restored, names
 nothing of its. An upload the server does not answer
-goes again after a while. An upload stays within the transport's size; a row
+goes again after a while — but not while the transport still holds it, when
+the transport can say (a local queue that takes messages while the server is
+out of reach): a replica offline for a month leaves one copy of each row in
+it. A copy the transport no longer holds, passed on or lost, goes again, and
+waits twice as long each time it goes unanswered, up to a cap; the answer to
+the copy before counts too, unless the row was written since. An upload stays within the transport's size; a row
 that can never fit, or that the transport refuses for good, is set aside and
 counted in the backlog until the replica runs again — found by sending half of
 what was refused, and half again, and blamed only when the transport took some

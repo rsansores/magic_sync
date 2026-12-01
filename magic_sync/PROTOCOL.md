@@ -369,9 +369,9 @@ the server sends the delete again later.
 
 The server answers each upload (section 7) once it has filed it. On `Filed`,
 the replica **must** forget the notes those uploads carried — the ones whose
-latest send carried that number, and no other: a note sent again since is
-forgotten only on the answer to that send, and a row written since the send
-goes up again. A number none of its sends carries — meant for another
+latest send carried that number — and **may** forget a note whose earlier
+send carried it, when the row was not written since that send, and no
+other: a row written since the send goes up again. A number none of its sends carries — meant for another
 replica, or for this one before it was restored — names nothing. The answer
 may arrive before the replica recorded that the transport took the upload:
 it counts all the same.
@@ -568,7 +568,12 @@ For a table the replica writes and the server mirrors:
      backoff.
 3. **Wait for `Filed`** (4.4) naming that upload, then forget its notes. An
    upload not answered after a while (minutes) should be sent again; the
-   server files the same rows idempotently.
+   server files the same rows idempotently. But not while the transport
+   still holds the earlier copy — a store-and-forward transport takes
+   messages while the server is out of reach, and a copy sent again behind
+   one it holds is only another copy on the way: a replica offline for a
+   month would leave thousands of each row. A replica that cannot tell
+   should wait longer each time it sends the same rows again unanswered.
 
 A replica **may** say what it wrote and the server has not filed yet, in
 `Up.backlog`: per table, rows not sent yet (`unsent`), rows sent and not

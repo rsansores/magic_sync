@@ -167,6 +167,7 @@ async fn a_resend_keeps_how_long_the_server_kept_it_waiting(pool: SqlitePool) {
     let settings = Settings {
         outbox: Outbox {
             resend_after: Duration::from_millis(50),
+            resend_at_most: Duration::from_millis(50),
             ..Outbox::default()
         },
         ..Settings::default()

@@ -513,3 +513,382 @@ async fn a_row_the_uplink_fails_for_a_while_goes_again(pool_: SqlitePool) {
     assert!(replica.send_lane(0, false).await.unwrap().message);
     assert_eq!(uplink.sent.lock().unwrap()[0].2.tables.len(), 1);
 }
+
+/// A transport that stores and forwards, as a unit's local queue does: it
+/// takes every message while the server is out of reach, numbers it, keeps
+/// it until it is passed on, and says which numbers it still holds.
+#[derive(Clone, Default)]
+struct Queue(std::sync::Arc<std::sync::Mutex<Queued>>);
+
+#[derive(Default)]
+struct Queued {
+    /// The last number given.
+    numbered: u64,
+    /// What it holds, oldest first: number, lane, message.
+    held: Vec<(u64, &'static str, envelope::Up)>,
+    /// How often it was asked what it holds.
+    asked: usize,
+    /// Never answers what it holds while set.
+    mute: bool,
+}
+
+impl Uplink for Queue {
+    async fn send(
+        &self,
+        _replica: Uuid,
+        lane: &'static str,
+        message: Vec<u8>,
+    ) -> Result<Option<u64>, Error> {
+        let up = envelope::Up::decode(message.as_slice()).expect("an upload");
+        let mut queue = self.0.lock().unwrap();
+        queue.numbered += 1;
+        let number = queue.numbered;
+        queue.held.push((number, lane, up));
+        Ok(Some(number))
+    }
+
+    async fn holds(&self, lane: &'static str, receipts: Vec<u64>) -> Option<Vec<u64>> {
+        if self.0.lock().unwrap().mute {
+            std::future::pending::<()>().await;
+        }
+        let mut queue = self.0.lock().unwrap();
+        queue.asked += 1;
+        let held: Vec<u64> = receipts
+            .into_iter()
+            .filter(|r| queue.held.iter().any(|(n, l, _)| n == r && *l == lane))
+            .collect();
+        Some(held)
+    }
+}
+
+impl Queue {
+    /// Every row it holds, as `table key`, once per copy.
+    fn copies(&self) -> Vec<String> {
+        let mut copies: Vec<String> = self
+            .0
+            .lock()
+            .unwrap()
+            .held
+            .iter()
+            .flat_map(|(_, _, up)| {
+                up.tables.iter().flat_map(|t| {
+                    t.keys
+                        .iter()
+                        .map(move |k| format!("{} {}", t.table, k.parts.join("|")))
+                })
+            })
+            .collect();
+        copies.sort();
+        copies
+    }
+
+    /// Passes on everything it holds, as a link come back does.
+    fn pass_on(&self) -> Vec<envelope::Up> {
+        self.0
+            .lock()
+            .unwrap()
+            .held
+            .drain(..)
+            .map(|(_, _, up)| up)
+            .collect()
+    }
+
+    /// Loses everything it holds — a queue purged, a disk replaced —
+    /// numbering anew from `from` when it says so.
+    fn lose(&self, from: Option<u64>) {
+        let mut queue = self.0.lock().unwrap();
+        queue.held.clear();
+        if let Some(from) = from {
+            queue.numbered = from;
+        }
+    }
+
+    fn asked(&self) -> usize {
+        self.0.lock().unwrap().asked
+    }
+}
+
+/// A replica, `me`, whose uplink stores and forwards, resending after
+/// `resend`.
+async fn queued(
+    pool_: SqlitePool,
+    resend: Duration,
+    me: Uuid,
+) -> (SqlitePool, Replica<(), Uuid, Queue>, Queue) {
+    let pool = pool(pool_).await;
+    let queue = Queue::default();
+    let mut settings = settings();
+    settings.outbox.resend_after = resend;
+    settings.outbox.resend_at_most = resend * 4;
+    let replica = Replica::new(pool.clone(), codecs(), me, queue.clone(), settings)
+        .await
+        .unwrap();
+    (pool, replica, queue)
+}
+
+/// Writes `n` rows of history, each its own: their keys, as `events key`.
+async fn write_events(pool: &SqlitePool, n: usize) -> Vec<String> {
+    let mut keys = Vec::new();
+    for _ in 0..n {
+        let id = Uuid::now_v7();
+        sqlx::query("INSERT INTO events (id, what) VALUES ($1, 'x')")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+        keys.push(format!("events {id}"));
+    }
+    keys
+}
+
+/// Turns of the lane, `resend` apart, for `periods` of it: what a long
+/// time offline looks like to the replica.
+async fn turns(replica: &Replica<(), Uuid, Queue>, resend: Duration, periods: u32) {
+    for _ in 0..periods {
+        replica.send_lane(0, false).await.unwrap();
+        tokio::time::sleep(resend + Duration::from_millis(5)).await;
+    }
+}
+
+/// The server's answer to every upload `ups` carries, as it files them.
+async fn file(replica: &Replica<(), Uuid, Queue>, ups: &[envelope::Up]) {
+    for up in ups.iter().filter(|up| !up.uploads.is_empty()) {
+        let answer = Body::Filed(envelope::Filed {
+            uploads: up.uploads.clone(),
+        })
+        .encoded();
+        assert!(matches!(
+            replica.receive(&answer).await.unwrap(),
+            Received::Filed
+        ));
+    }
+}
+
+async fn notes(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM sync_notes")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Offline for many of its `resend_after`, a replica whose transport stores
+/// and forwards leaves one copy of each row in it, not one per wait — rows
+/// written while offline included — however often it asks; and once the
+/// link is back, every row reaches the server, the answers forget every
+/// note, and nothing goes again.
+#[sqlx::test(migrations = false)]
+async fn offline_for_long_a_replica_leaves_one_copy_of_each_row(pool_: SqlitePool) {
+    let resend = Duration::from_millis(20);
+    let (pool, replica, queue) = queued(pool_, resend, Uuid::now_v7()).await;
+    let mut written = write_events(&pool, 30).await;
+    turns(&replica, resend, 10).await;
+    written.extend(write_events(&pool, 5).await);
+    turns(&replica, resend, 30).await;
+    written.sort();
+    assert_eq!(queue.copies(), written, "one copy of each row");
+    assert!(queue.asked() > 0, "the transport was asked what it holds");
+
+    let passed = queue.pass_on();
+    let reached: std::collections::BTreeSet<String> = passed
+        .iter()
+        .flat_map(|up| {
+            up.tables.iter().flat_map(|t| {
+                t.keys
+                    .iter()
+                    .map(move |k| format!("{} {}", t.table, k.parts.join("|")))
+            })
+        })
+        .collect();
+    assert_eq!(
+        reached.into_iter().collect::<Vec<_>>(),
+        written,
+        "every row reaches the server"
+    );
+    file(&replica, &passed).await;
+    assert_eq!(notes(&pool).await, 0, "every note forgotten");
+    turns(&replica, resend, 3).await;
+    assert!(queue.copies().is_empty(), "nothing goes again");
+}
+
+/// A copy the transport lost — its queue purged — goes again once due, and
+/// only once; so does one whose number the transport, numbering anew, gave
+/// a later message, once that message is passed on.
+#[sqlx::test(migrations = false)]
+async fn a_copy_the_transport_lost_goes_again(pool_: SqlitePool) {
+    let resend = Duration::from_millis(50);
+    let (pool, replica, queue) = queued(pool_, resend, Uuid::now_v7()).await;
+    let mut written = write_events(&pool, 3).await;
+    written.sort();
+    turns(&replica, resend, 3).await;
+    assert_eq!(queue.copies(), written);
+
+    queue.lose(None);
+    turns(&replica, resend, 6).await;
+    assert_eq!(queue.copies(), written, "sent again, once");
+
+    // Lost again, and the numbers start over: the next message takes the
+    // number the lost copy had (the second given), and holds the lost rows
+    // back while it is held.
+    queue.lose(Some(1));
+    // The lost copies are not due for a while yet, waiting out their
+    // third resend's wait.
+    let later_on = "UPDATE sync_notes SET resends = 2, \
+                    due_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) + 150";
+    sqlx::query(later_on).execute(&pool).await.unwrap();
+    let later = write_events(&pool, 1).await;
+    replica.send_lane(0, false).await.unwrap();
+    assert_eq!(queue.copies(), later);
+    sqlx::query("UPDATE sync_notes SET due_at = 0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    turns(&replica, resend, 4).await;
+    assert_eq!(queue.copies(), later, "held back by the number given again");
+    let passed = queue.pass_on();
+    file(&replica, &passed).await;
+    turns(&replica, resend, 6).await;
+    assert_eq!(queue.copies(), written, "gone with it: sent again, once");
+    let passed = queue.pass_on();
+    file(&replica, &passed).await;
+    assert_eq!(notes(&pool).await, 0);
+}
+
+/// A transport that cannot tell what it holds has a row the server does not
+/// answer go again less and less often: twice as long each time, up to
+/// `resend_at_most`.
+#[sqlx::test(migrations = false)]
+async fn a_row_the_server_does_not_answer_waits_longer_each_time(pool_: SqlitePool) {
+    let pool = pool(pool_).await;
+    let uplink = Uplinked::default();
+    let mut settings = settings();
+    settings.outbox.resend_after = Duration::from_secs(60);
+    settings.outbox.resend_at_most = Duration::from_secs(300);
+    let replica = Replica::new(
+        pool.clone(),
+        codecs(),
+        Uuid::now_v7(),
+        uplink.clone(),
+        settings,
+    )
+    .await
+    .unwrap();
+    write_events(&pool, 1).await;
+    let wait = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT due_at - CAST((julianday(sent_at) - 2440587.5) * 86400000 AS INTEGER) \
+               FROM sync_notes",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let rows = || {
+        uplink
+            .taken()
+            .iter()
+            .map(|(_, up)| up.tables.len())
+            .sum::<usize>()
+    };
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        replica.send_lane(0, false).await.unwrap();
+        assert_eq!(rows(), 1, "due: it goes");
+        replica.send_lane(0, false).await.unwrap();
+        assert_eq!(rows(), 0, "not due yet");
+        waits.push(wait().await / 1000);
+        sqlx::query("UPDATE sync_notes SET due_at = 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(waits, [60, 120, 240, 300, 300]);
+}
+
+/// A row written again while the transport holds its last copy waits for
+/// that copy to be passed on — one copy of it on the way, however often it
+/// is written — and then goes once, as its last write left it.
+#[sqlx::test(migrations = false)]
+async fn a_row_written_while_its_copy_is_held_waits_for_that_copy(pool_: SqlitePool) {
+    let resend = Duration::from_millis(20);
+    let me = Uuid::now_v7();
+    let (pool, replica, queue) = queued(pool_, resend, me).await;
+    let id = Uuid::now_v7();
+    let write = |value: i64| {
+        sqlx::query(
+            "INSERT INTO readings (replica_id, id, value, at) VALUES ($1, $2, $3, $3) \
+             ON CONFLICT (replica_id, id) DO UPDATE SET value = excluded.value, at = excluded.at",
+        )
+        .bind(me)
+        .bind(id)
+        .bind(value)
+    };
+    let row = vec![format!("readings {me}|{id}")];
+    write(1).execute(&pool).await.unwrap();
+    replica.send_lane(0, false).await.unwrap();
+    for value in 2..=6 {
+        write(value).execute(&pool).await.unwrap();
+        turns(&replica, resend, 2).await;
+    }
+    assert_eq!(queue.copies(), row, "one copy on the way");
+    let passed = queue.pass_on();
+    file(&replica, &passed).await;
+    assert_eq!(notes(&pool).await, 1, "written since: not forgotten");
+    turns(&replica, resend, 2).await;
+    assert_eq!(queue.copies(), row, "goes once the copy is passed on");
+    let passed = queue.pass_on();
+    let value = passed
+        .iter()
+        .flat_map(|up| &up.tables)
+        .flat_map(|t| &t.upserts)
+        .map(|bytes| serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["value"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(value, [serde_json::json!("6")], "as its last write left it");
+    file(&replica, &passed).await;
+    assert_eq!(notes(&pool).await, 0);
+}
+
+/// A transport that does not say in time what it holds has every copy it
+/// named wait for the next turn's question, not go again behind itself —
+/// for a few turns: one that never answers is taken for one that cannot
+/// tell, and once it answers again, it is asked again.
+#[sqlx::test(migrations = false)]
+async fn a_transport_slow_to_say_what_it_holds_gets_no_second_copy(pool_: SqlitePool) {
+    let resend = Duration::from_millis(20);
+    let pool = pool(pool_).await;
+    let queue = Queue::default();
+    let mut settings = settings();
+    settings.outbox.resend_after = resend;
+    settings.outbox.resend_at_most = resend * 4;
+    settings.send_timeout = Duration::from_millis(10);
+    let replica = Replica::new(
+        pool.clone(),
+        codecs(),
+        Uuid::now_v7(),
+        queue.clone(),
+        settings,
+    )
+    .await
+    .unwrap();
+    let mut written = write_events(&pool, 3).await;
+    written.sort();
+    replica.send_lane(0, false).await.unwrap();
+    queue.0.lock().unwrap().mute = true;
+    turns(&replica, resend, 2).await;
+    assert_eq!(queue.copies(), written, "no second copy");
+    // Never answering in time, it is taken for one that cannot tell: no row
+    // waits on it for good.
+    turns(&replica, resend, 2).await;
+    assert!(
+        queue.copies().len() > written.len(),
+        "what is due goes again"
+    );
+    queue.0.lock().unwrap().mute = false;
+    queue.pass_on();
+    queue.lose(None);
+    turns(&replica, resend, 3).await;
+    assert_eq!(
+        queue.copies(),
+        written,
+        "asked again: lost, sent again once"
+    );
+}

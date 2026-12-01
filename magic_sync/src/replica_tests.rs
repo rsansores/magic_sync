@@ -377,7 +377,7 @@ async fn follow_golden(w: &World, messages: &[(String, String, Vec<u8>)], step: 
             golden_writes(w).await;
             w.exec(&format!(
                 "UPDATE sync_notes SET upload = {}, sent = writes, \
-                   sent_at = '2000-01-01T00:00:00.000Z';",
+                   sent_at = '2000-01-01T00:00:00.000Z', due_at = 0;",
                 i64::try_from(UPLOAD).unwrap()
             ))
             .await
@@ -3342,7 +3342,7 @@ async fn digests_leave_out_a_table_written_since_they_were_read(pool: SqlitePool
         0,
         &Outbox::default(),
         Some(read),
-        None,
+        &Turn::default(),
     )
     .await
     .unwrap()
@@ -3591,7 +3591,8 @@ async fn no_answer_forgets_a_write_it_did_not_carry(pool: SqlitePool) {
 
 /// The schedule that once lost a write: the first upload is lost, the
 /// second carries only the newer write, both go again together, and the
-/// second's late answer arrives.
+/// second's late answer arrives — which forgets the row it carried, sent
+/// again as it was, and not the other.
 #[sqlx::test(migrations = false)]
 async fn a_late_answer_forgets_only_what_its_upload_carried(pool: SqlitePool) {
     let w = world(pool).await;
@@ -3601,11 +3602,21 @@ async fn a_late_answer_forgets_only_what_its_upload_carried(pool: SqlitePool) {
         || sqlx::query("INSERT INTO events (id, what) VALUES ($1, 'x')").bind(Uuid::now_v7());
     let send = || async {
         let mut tx = w.pool.begin().await.unwrap();
-        let outgoing = outbox(&mut tx, &codecs(), &lanes, 0, &settings, None, None)
+        let outgoing = outbox(
+            &mut tx,
+            &codecs(),
+            &lanes,
+            0,
+            &settings,
+            None,
+            &Turn::default(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        delivered(&mut tx, &outgoing, &Outbox::default(), None)
             .await
-            .unwrap()
             .unwrap();
-        delivered(&mut tx, &outgoing).await.unwrap();
         tx.commit().await.unwrap();
         outgoing
     };
@@ -3614,7 +3625,7 @@ async fn a_late_answer_forgets_only_what_its_upload_carried(pool: SqlitePool) {
     write().execute(&w.pool).await.unwrap();
     let late = send().await;
     assert_eq!((lost.items(), late.items()), (1, 1));
-    w.exec("UPDATE sync_notes SET sent_at = '2000-01-01T00:00:00.000Z'")
+    w.exec("UPDATE sync_notes SET sent_at = '2000-01-01T00:00:00.000Z', due_at = 0")
         .await
         .unwrap();
     assert_eq!(send().await.items(), 2, "both go again");
@@ -3625,10 +3636,23 @@ async fn a_late_answer_forgets_only_what_its_upload_carried(pool: SqlitePool) {
         .encoded(),
     )
     .await;
+    let left: Vec<i64> = sqlx::query_scalar("SELECT upload FROM sync_notes")
+        .fetch_all(&w.pool)
+        .await
+        .unwrap();
     assert_eq!(
-        w.count("SELECT count(*) FROM sync_notes").await,
-        2,
-        "the answer to the second upload names neither as they were sent again"
+        left.len(),
+        1,
+        "the answer to the second upload forgets the row it carried, as it was sent again"
+    );
+    let lost_since: i64 = sqlx::query_scalar("SELECT prior_upload FROM sync_notes")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        u64::try_from(lost_since).unwrap(),
+        lost.up.uploads[0],
+        "the lost one waits"
     );
 }
 
@@ -3697,7 +3721,7 @@ async fn an_answer_that_overtakes_the_send_or_is_not_ours_is_read_right(pool: Sq
         0,
         &Outbox::default(),
         None,
-        None,
+        &Turn::default(),
     )
     .await
     .unwrap()
@@ -3727,7 +3751,9 @@ async fn an_answer_that_overtakes_the_send_or_is_not_ours_is_read_right(pool: Sq
     )
     .await;
     let mut tx = w.pool.begin().await.unwrap();
-    delivered(&mut tx, &outgoing).await.unwrap();
+    delivered(&mut tx, &outgoing, &Outbox::default(), None)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(w.count("SELECT count(*) FROM sync_notes").await, 0, "filed");
     assert!(
@@ -3782,9 +3808,17 @@ async fn forgets_nothing_unfiled(w: &World, lanes: &[Lane], settings: &Outbox, w
             }
             2 | 3 => {
                 let mut tx = w.pool.begin().await.unwrap();
-                let outgoing = outbox(&mut tx, &codecs(), lanes, 0, settings, None, None)
-                    .await
-                    .unwrap();
+                let outgoing = outbox(
+                    &mut tx,
+                    &codecs(),
+                    lanes,
+                    0,
+                    settings,
+                    None,
+                    &Turn::default(),
+                )
+                .await
+                .unwrap();
                 tx.commit().await.unwrap();
                 let Some(outgoing) = outgoing else { continue };
                 let Some(&number) = outgoing.up.uploads.first() else {
@@ -3815,12 +3849,14 @@ async fn forgets_nothing_unfiled(w: &World, lanes: &[Lane], settings: &Outbox, w
                     }
                 }
                 let mut tx = w.pool.begin().await.unwrap();
-                delivered(&mut tx, &outgoing).await.unwrap();
+                delivered(&mut tx, &outgoing, &Outbox::default(), None)
+                    .await
+                    .unwrap();
                 tx.commit().await.unwrap();
             }
             4 => {
                 // Time passes: whatever was sent and not answered goes again.
-                w.exec("UPDATE sync_notes SET sent_at = '2000-01-01T00:00:00.000Z' WHERE sent_at IS NOT NULL")
+                w.exec("UPDATE sync_notes SET sent_at = '2000-01-01T00:00:00.000Z', due_at = 0 WHERE sent_at IS NOT NULL")
                     .await
                     .unwrap();
             }
@@ -4525,7 +4561,7 @@ async fn digests_go_only_with_the_message_they_were_read_against(pool: SqlitePoo
         0,
         &Outbox::default(),
         Some(stale),
-        None,
+        &Turn::default(),
     )
     .await
     .unwrap()
@@ -4541,11 +4577,19 @@ async fn digests_go_only_with_the_message_they_were_read_against(pool: SqlitePoo
         limits: Limits::new(10, 5000).unwrap(),
         ..Outbox::default()
     };
-    let up = outbox(&mut tx, &codecs(), &lanes, 0, &small, Some(fresh), None)
-        .await
-        .unwrap()
-        .unwrap()
-        .up;
+    let up = outbox(
+        &mut tx,
+        &codecs(),
+        &lanes,
+        0,
+        &small,
+        Some(fresh),
+        &Turn::default(),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .up;
     assert_eq!(
         up.digests
             .iter()
@@ -4655,7 +4699,7 @@ async fn a_confirmation_is_of_its_epoch(pool: SqlitePool) {
         0,
         &Outbox::default(),
         None,
-        None,
+        &Turn::default(),
     )
     .await
     .unwrap()
@@ -4671,7 +4715,9 @@ async fn a_confirmation_is_of_its_epoch(pool: SqlitePool) {
     }
     w.receive(&message.encode_to_vec()).await;
     let mut tx = w.pool.begin().await.unwrap();
-    delivered(&mut tx, &outgoing).await.unwrap();
+    delivered(&mut tx, &outgoing, &Outbox::default(), None)
+        .await
+        .unwrap();
     tx.commit().await.unwrap();
     let up = w.up(0, false).await.expect("the new epoch's confirmation");
     assert_eq!((up.epoch.as_str(), up.sequence), (OTHER_EPOCH, BASE + 1));
@@ -4804,11 +4850,21 @@ async fn the_backlog_is_said_when_it_changes(pool: SqlitePool) {
         let lanes = lanes.clone();
         async move {
             let mut tx = pool.begin().await.unwrap();
-            let outgoing = outbox(&mut tx, &codecs(), &lanes, lane, &settings, None, None)
-                .await
-                .unwrap();
+            let outgoing = outbox(
+                &mut tx,
+                &codecs(),
+                &lanes,
+                lane,
+                &settings,
+                None,
+                &Turn::default(),
+            )
+            .await
+            .unwrap();
             if let Some(o) = &outgoing {
-                delivered(&mut tx, o).await.unwrap();
+                delivered(&mut tx, o, &Outbox::default(), None)
+                    .await
+                    .unwrap();
             }
             tx.commit().await.unwrap();
             outgoing
@@ -4969,7 +5025,7 @@ async fn a_clock_set_back_holds_back_nothing(pool: SqlitePool) {
         .unwrap();
     w.up(0, false).await.expect("sent");
     w.exec(
-        "UPDATE sync_notes SET sent_at = '2999-01-01T00:00:00.000Z'; \
+        "UPDATE sync_notes SET sent_at = '2999-01-01T00:00:00.000Z', due_at = 32503680600000; \
             UPDATE sync_backlog SET reported_at = 32503680000000",
     )
     .await
@@ -4982,6 +5038,92 @@ async fn a_clock_set_back_holds_back_nothing(pool: SqlitePool) {
         .unwrap();
     let up = w.up(0, false).await.expect("the backlog again");
     assert!(up.tables.is_empty() && up.backlog.is_some(), "{up:?}");
+}
+
+/// A clock set back by less than any wait still holds nothing back past
+/// the copy's own wait: one that is to wait longer than that from now goes.
+#[sqlx::test(migrations = false)]
+async fn a_clock_set_back_a_few_hours_holds_back_nothing(pool: SqlitePool) {
+    let w = world(pool).await;
+    sqlx::query("INSERT INTO events (id, what) VALUES ($1, 'x')")
+        .bind(Uuid::now_v7())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.up(0, false).await.expect("sent");
+    // Sent with the clock five hours ahead: due ten minutes after that.
+    w.exec(
+        "UPDATE sync_notes SET \
+           sent_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+5 hours'), \
+           due_at = CAST((julianday('now', '+5 hours') - 2440587.5) * 86400000 AS INTEGER) + 600000",
+    )
+    .await
+    .unwrap();
+    let up = w.up(0, false).await.expect("sent again");
+    assert_eq!(up.tables[0].upserts.len(), 1);
+}
+
+/// A message's copy the transport still holds has its notes that were due
+/// wait another `resend_after`; one it carried that was not due yet keeps
+/// its own, longer wait.
+#[sqlx::test(migrations = false)]
+async fn a_held_copy_keeps_each_notes_own_wait(pool: SqlitePool) {
+    let w = world(pool).await;
+    for _ in 0..2 {
+        sqlx::query("INSERT INTO events (id, what) VALUES ($1, 'x')")
+            .bind(Uuid::now_v7())
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    w.up(0, false).await.expect("sent");
+    let later = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) + 3600000";
+    w.exec(&format!(
+        "UPDATE sync_notes SET receipt = 7, resends = 4, due_at = {later} WHERE id = (SELECT min(id) FROM sync_notes); \
+         UPDATE sync_notes SET receipt = 7, due_at = 0 WHERE id = (SELECT max(id) FROM sync_notes)"
+    ))
+    .await
+    .unwrap();
+    let before = w
+        .count("SELECT due_at FROM sync_notes WHERE id = (SELECT min(id) FROM sync_notes)")
+        .await;
+    let mut tx = w.pool.begin().await.unwrap();
+    let outgoing = outbox(
+        &mut tx,
+        &codecs(),
+        &Settings::default().lanes,
+        0,
+        &Outbox::default(),
+        None,
+        &Turn {
+            window: None,
+            resend: Resend::Checked {
+                gone: Vec::new(),
+                held: vec![7],
+            },
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        outgoing.is_none_or(|o| o.up.tables.is_empty()),
+        "held: nothing goes"
+    );
+    let waits = w
+        .count(
+            "SELECT count(*) FROM sync_notes \
+              WHERE id = (SELECT max(id) FROM sync_notes) \
+                AND due_at > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
+        )
+        .await;
+    assert_eq!(waits, 1, "the due one waits again");
+    assert_eq!(
+        w.count("SELECT due_at FROM sync_notes WHERE id = (SELECT min(id) FROM sync_notes)")
+            .await,
+        before,
+        "the one not due keeps its wait"
+    );
 }
 
 /// A row the replica deleted goes up as its key only for a table keyed by
@@ -5341,6 +5483,7 @@ async fn every_step_of_the_engines_tables_is_as_released(pool: SqlitePool) {
         0x3663_5d6b_eb53_4f77,
         0x67ab_c07e_2400_1fc0,
         0x7d32_fe37_f7b3_87aa,
+        0x9667_d7f0_2dd1_8295,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -5365,6 +5508,62 @@ async fn every_step_of_the_engines_tables_is_as_released(pool: SqlitePool) {
     install(&mut conn, &codecs())
         .await
         .expect("nothing left to migrate");
+}
+
+/// A database of version 4 is brought up with its notes as they were: one
+/// sent longer than `resend_after` ago goes again, one sent since waits, and
+/// the first copy of a resend is remembered.
+#[sqlx::test(migrations = false)]
+async fn a_replica_of_version_4_resends_as_before(pool: SqlitePool) {
+    let pool = settled(pool).await;
+    let mut conn = pool.acquire().await.unwrap();
+    for step in 1..=4 {
+        let step = migration(step).expect("a released step");
+        sqlx::raw_sql(&step).execute(&mut *conn).await.unwrap();
+    }
+    sqlx::raw_sql(TABLES).execute(&mut *conn).await.unwrap();
+    let (old, recent) = (Uuid::now_v7(), Uuid::now_v7());
+    for (id, upload, at) in [
+        (old, 7, "'2000-01-01T00:00:00.000Z'"),
+        (recent, 8, "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"),
+    ] {
+        sqlx::raw_sql(&format!(
+            "INSERT INTO events (id, what) VALUES (x'{0}', 'x'); \
+             INSERT INTO sync_notes (relation, row_key, upload, sent, sent_at) \
+             VALUES ('events', '{id}', {upload}, 1, {at})",
+            id.simple()
+        ))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    }
+    install(&mut conn, &codecs()).await.expect("upgraded");
+    let lanes = Settings::default().lanes;
+    let outgoing = outbox(
+        &mut conn,
+        &codecs(),
+        &lanes,
+        0,
+        &Outbox::default(),
+        None,
+        &Turn::default(),
+    )
+    .await
+    .unwrap()
+    .expect("the old one");
+    let sent: Vec<String> = outgoing.up.tables[0]
+        .keys
+        .iter()
+        .map(|k| k.parts.join("|"))
+        .collect();
+    assert_eq!(sent, [old.to_string()], "the one sent long ago, alone");
+    let prior: Option<i64> =
+        sqlx::query_scalar("SELECT prior_upload FROM sync_notes WHERE row_key = $1")
+            .bind(old.to_string())
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    assert_eq!(prior, Some(7), "its first copy's answer still counts");
 }
 
 /// A database of version 2 is brought up keeping its notes, each stamped
@@ -5619,7 +5818,7 @@ async fn what_a_host_spawns_can_be_spawned(pool: SqlitePool) {
         0,
         &settings,
         None,
-        None,
+        &Turn::default(),
     ));
     spawnable(install(&mut conn, &codecs()));
 }

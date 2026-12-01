@@ -1417,7 +1417,7 @@ async fn walk(pool: SqlitePool, seed: u64) {
                     lane,
                     &settings.outbox,
                     None,
-                    None,
+                    &Turn::default(),
                 )
                 .await
                 .unwrap();
@@ -1434,7 +1434,7 @@ async fn walk(pool: SqlitePool, seed: u64) {
             // Time passes: what was sent and not answered goes again.
             15 => {
                 sqlx::query(
-                    "UPDATE sync_notes SET sent_at = '2000-01-01T00:00:00.000Z' WHERE sent_at IS NOT NULL",
+                    "UPDATE sync_notes SET sent_at = '2000-01-01T00:00:00.000Z', due_at = 0 WHERE sent_at IS NOT NULL",
                 )
                 .execute(&node.pool)
                 .await
@@ -1763,7 +1763,7 @@ async fn walk(pool: SqlitePool, seed: u64) {
             break;
         }
         if round % 10 == 9 {
-            sqlx::query("UPDATE sync_notes SET sent_at = '2000-01-01T00:00:00.000Z' WHERE sent_at IS NOT NULL")
+            sqlx::query("UPDATE sync_notes SET sent_at = '2000-01-01T00:00:00.000Z', due_at = 0 WHERE sent_at IS NOT NULL")
                 .execute(&node.pool)
                 .await
                 .unwrap();

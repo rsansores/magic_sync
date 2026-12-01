@@ -47,7 +47,14 @@ impl Identity for Uuid {
 /// [contract]: https://rsansores.github.io/magic_sync/protocol.html#2-what-the-transport-must-provide
 pub trait Uplink: Send + Sync + 'static {
     /// Sends `message`, one message up, encoded, from `replica`, on `lane`.
-    /// `Ok` means the transport took it, and will deliver it.
+    /// `Ok` means the transport took it, and will deliver it: with
+    /// `Some(receipt)`, the number the transport gave it on that lane, which
+    /// [`holds`](Uplink::holds) is asked about later; `None` when it gives
+    /// none. A transport that stores and forwards — a local queue that takes
+    /// a message while the server is out of reach — gives one: a copy it
+    /// still holds is then never sent again, however long it waits, and a
+    /// replica offline for a month leaves one copy of each row in it, not
+    /// one per `resend_after`.
     ///
     /// # Errors
     ///
@@ -66,7 +73,35 @@ pub trait Uplink: Send + Sync + 'static {
         replica: Uuid,
         lane: &'static str,
         message: Vec<u8>,
-    ) -> impl Future<Output = Result<(), Error>> + Send;
+    ) -> impl Future<Output = Result<Option<u64>, Error>> + Send;
+
+    /// Of `receipts` — numbers [`send`](Uplink::send) answered on `lane` —
+    /// the ones whose message the transport still holds: taken, and not
+    /// passed on yet. `None` when it cannot tell, which the default says.
+    ///
+    /// The replica asks about the copies the server has not answered once
+    /// they are due to go again, and about the last copy of a row written
+    /// since. One the transport holds waits: sending it again would only add
+    /// a copy behind it, and the row written since goes once that copy is
+    /// passed on, as it is by then — one copy of each row in the transport.
+    /// One it no longer holds — passed on, or lost (a queue purged, a disk
+    /// replaced) — goes again; and, while the server does not answer, less
+    /// and less often (`Outbox::resend_at_most`), as every copy does when
+    /// the transport cannot tell. So a receipt must never be said held once
+    /// its message is gone: that row would wait for good. A receipt the
+    /// transport has given to a later message since — numbers started over
+    /// — is held only while that message is. An answer that does not come
+    /// within `Settings::send_timeout` holds back, for that turn, every copy
+    /// it was asked about; after a few such turns in a row the transport is
+    /// taken for one that cannot tell, until it answers again.
+    fn holds(
+        &self,
+        lane: &'static str,
+        receipts: Vec<u64>,
+    ) -> impl Future<Output = Option<Vec<u64>>> + Send {
+        let _ = (lane, receipts);
+        std::future::ready(None)
+    }
 }
 
 /// How a replica runs: a host changes what it needs of a
@@ -140,9 +175,9 @@ impl Default for Settings {
 /// struct Http;
 ///
 /// impl Uplink for Http {
-///     async fn send(&self, me: Uuid, _lane: &'static str, message: Vec<u8>) -> Result<(), Error> {
-///         // POST `message` to the server, as `me`
-///         Ok(())
+///     async fn send(&self, me: Uuid, _lane: &'static str, message: Vec<u8>) -> Result<Option<u64>, Error> {
+///         // POST `message` to the server, as `me`: nothing waits on the way.
+///         Ok(None)
 ///     }
 /// }
 ///
@@ -184,6 +219,9 @@ pub struct Replica<P: 'static, I: Identity, U: Uplink> {
     /// Per lane, how many rows and rejections the next message passes over
     /// while it looks for one the transport takes: 0 when it is not looking.
     skips: Vec<AtomicUsize>,
+    /// Per lane, how many turns in a row the uplink did not say in time
+    /// what it holds.
+    silent: Vec<AtomicUsize>,
     /// How many times a message was applied again, with more care, since
     /// this replica began: each a row at fault, or a cost of nothing.
     #[cfg(test)]
@@ -249,6 +287,13 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
                     .into(),
             ));
         }
+        if settings.outbox.resend_at_most < settings.outbox.resend_after {
+            return Err(Error::Misuse(
+                "`outbox.resend_at_most` is under `outbox.resend_after`: a row the server \
+                 does not answer would wait less the more often it went"
+                    .into(),
+            ));
+        }
         if settings.idle >= settings.outbox.keepalive_every {
             return Err(Error::Misuse(
                 "`idle` is not under `outbox.keepalive_every`: the replica would sleep past \
@@ -279,6 +324,7 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
                 .map(|_| AtomicBool::new(false))
                 .collect(),
             skips: settings.lanes.iter().map(|_| AtomicUsize::new(0)).collect(),
+            silent: settings.lanes.iter().map(|_| AtomicUsize::new(0)).collect(),
             wake: settings.lanes.iter().map(|_| Notify::new()).collect(),
             offer: Notify::new(),
             running: AtomicBool::new(false),
@@ -565,6 +611,7 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
         } else {
             None
         };
+        let resend = self.resend(lane).await?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         replica::identified(&mut tx, id).await?;
         let outgoing = replica::outbox(
@@ -574,7 +621,10 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
             lane,
             &self.settings.outbox,
             held,
-            (cap > 0).then_some(replica::Window { take: cap, skip }),
+            &replica::Turn {
+                window: (cap > 0).then_some(replica::Window { take: cap, skip }),
+                resend,
+            },
         )
         .await?;
         tx.commit().await?;
@@ -615,9 +665,9 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
         };
         let items = outgoing.items();
         match sent {
-            Ok(()) => {
+            Ok(receipt) => {
                 let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-                replica::delivered(&mut tx, &outgoing).await?;
+                replica::delivered(&mut tx, &outgoing, &self.settings.outbox, receipt).await?;
                 went.digests = !outgoing.up.digests.is_empty();
                 if went.digests {
                     replica::digested(&mut tx, self.settings.digests_every).await?;
@@ -675,6 +725,82 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
         Ok(went)
     }
 }
+
+impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
+    /// Which copies the server has not answered go again on `lane` this
+    /// turn, and which rows written since: the transport is asked, with no
+    /// transaction open, which of their last copies it still holds. Asked
+    /// nothing — none has a receipt — every one without one goes; one that
+    /// became due since waits for the next turn's question. Unable to tell,
+    /// it has every one go; not answering in time, it has every one it
+    /// named wait for the next turn.
+    async fn resend(&self, lane: usize) -> Result<replica::Resend, Error> {
+        let due = replica::due_receipts(
+            &mut *self.pool.acquire().await?,
+            &self.settings.lanes,
+            lane,
+            &self.settings.outbox,
+            replica::ASKED,
+        )
+        .await?;
+        if due.is_empty() {
+            return Ok(replica::Resend::Checked {
+                gone: Vec::new(),
+                held: Vec::new(),
+            });
+        }
+        let asked = due.iter().map(|r| replica::told_receipt(*r)).collect();
+        let name = self.settings.lanes[lane].name;
+        let answer =
+            tokio::time::timeout(self.settings.send_timeout, self.uplink.holds(name, asked)).await;
+        let silent = &self.silent[lane];
+        let held = match answer {
+            Ok(Some(held)) => held,
+            Ok(None) => {
+                silent.store(0, Ordering::Relaxed);
+                return Ok(replica::Resend::Unchecked);
+            }
+            // Not answered in time says nothing of what it holds: every
+            // copy it named waits, to be asked about next turn — for a few
+            // turns. One that never answers in time is taken for one that
+            // cannot tell, so no row waits on it for good.
+            Err(_) => {
+                let turns = silent.fetch_add(1, Ordering::Relaxed) + 1;
+                if turns < SILENT_TURNS {
+                    if turns == 1 {
+                        tracing::warn!(
+                            lane = name,
+                            "sync: the uplink did not say in time what it holds — what it was \
+                             asked about waits"
+                        );
+                    }
+                    return Ok(replica::Resend::Checked {
+                        gone: Vec::new(),
+                        held: Vec::new(),
+                    });
+                }
+                if turns == SILENT_TURNS {
+                    tracing::error!(
+                        lane = name,
+                        turns,
+                        "sync: the uplink never says in time what it holds — what is due goes \
+                         again, as for one that cannot tell"
+                    );
+                }
+                return Ok(replica::Resend::Unchecked);
+            }
+        };
+        silent.store(0, Ordering::Relaxed);
+        let held: std::collections::HashSet<i64> =
+            held.into_iter().map(replica::stored_receipt).collect();
+        let (held, gone) = due.into_iter().partition(|r| held.contains(r));
+        Ok(replica::Resend::Checked { gone, held })
+    }
+}
+
+/// How many turns in a row a lane's uplink may not say in time what it
+/// holds before the lane takes it for one that cannot tell.
+const SILENT_TURNS: usize = 3;
 
 /// A run under way: over once dropped, however it ends.
 struct Running<'a>(&'a AtomicBool);

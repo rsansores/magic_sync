@@ -37,7 +37,7 @@ impl Uplink for Http {
         register: Uuid,
         _lane: &'static str,
         message: Vec<u8>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<u64>, Error> {
         if !*self.online.borrow() {
             return Err(unreachable("unplugged"));
         }
@@ -49,8 +49,10 @@ impl Uplink for Http {
             .await
             .map_err(unreachable)?;
         let status = response.status();
+        // Filed by the time it answers: nothing waits on the way, so there
+        // is no receipt to ask about later.
         if status.is_success() {
-            return Ok(());
+            return Ok(None);
         }
         // A server error, or one that asks to come back later, may go
         // through next time; any other refusal is of this message, for good.

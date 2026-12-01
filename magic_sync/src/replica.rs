@@ -75,6 +75,7 @@ const MIGRATIONS: [&str; crate::REPLICA_SCHEMA_VERSION as usize] = [
     include_str!("../sql/sqlite/2.sql"),
     include_str!("../sql/sqlite/3.sql"),
     include_str!("../sql/sqlite/4.sql"),
+    include_str!("../sql/sqlite/5.sql"),
 ];
 
 /// The engine's step to `version` of its tables on a replica, as one SQL
@@ -328,7 +329,8 @@ async fn restate<P: Sync + 'static>(conn: &mut Conn, codecs: &[Codec<P>]) -> Res
         sqlx::query(&format!(
             "INSERT INTO sync_notes (relation, row_key, restated) SELECT {}, {}, 1 FROM {} t{only} \
              ON CONFLICT (relation, row_key) DO UPDATE SET writes = writes + 1, restated = 1, \
-                    upload = NULL, sent = NULL, sent_at = NULL, first_sent_at = NULL",
+                    upload = NULL, sent = NULL, sent_at = NULL, first_sent_at = NULL, \
+                    receipt = NULL, resends = 0, due_at = NULL, prior_upload = NULL, prior_sent = NULL",
             literal(table.name),
             key_sql(table, "t"),
             ident(table.name)
@@ -2132,10 +2134,11 @@ async fn end_snapshot<P: Sync + 'static>(
 }
 
 /// The server filed these uploads: the notes their latest send carried are
-/// done — unless the row was written since, which goes up again. A number
-/// no upload of this replica has, or that a note was sent under again since,
-/// names nothing: whether it was meant for another replica, or for this one
-/// before it was restored. A row the server let go of, held for its edits,
+/// done — unless the row was written since, which goes up again — and so are
+/// the notes the send before their latest carried, when the latest went
+/// again as it was. A number no upload of this replica has, or one older
+/// than that, names nothing: whether it was meant for another replica, or for
+/// this one before it was restored. A row the server let go of, held for its edits,
 /// is let go of once they are filed.
 #[cfg(feature = "sqlite")]
 async fn filed<P: Sync + 'static>(
@@ -2152,10 +2155,14 @@ async fn filed<P: Sync + 'static>(
     // A row written again since goes again, re-stated no more: the server
     // took it as it was re-stated, and its later writes are newer (7). What
     // is left of it was written after the upload was made, so it has waited
-    // since about then: since the transport took it, or now.
+    // since about then: since the transport took it, or now. The send
+    // before a note's last, when the last went again as it was, carried the
+    // row as it is unless written since: its answer forgets the note too.
     for sql in [
         "DELETE FROM sync_notes WHERE upload IN (SELECT value FROM json_each($1)) \
             AND writes = sent",
+        "DELETE FROM sync_notes WHERE prior_upload IN (SELECT value FROM json_each($1)) \
+            AND writes = prior_sent",
         "UPDATE sync_notes SET restated = 0, first_sent_at = NULL, \
                 noted_at = CAST((coalesce(julianday(sent_at), julianday('now')) - 2440587.5) \
                                 * 86400000 AS INTEGER) \
@@ -2414,8 +2421,17 @@ pub struct Outbox {
     /// it carries and the rejections together — and bytes.
     pub limits: envelope::Limits,
     /// How long an upload the server has not answered waits before it goes
-    /// again.
+    /// again — unless the transport still holds it
+    /// ([`Uplink::holds`](crate::run::replica::Uplink::holds)): a copy the
+    /// transport has not passed on yet is not sent again, however long it
+    /// waits. A row that goes again as it was waits twice as long before
+    /// the next time, up to `resend_at_most`.
     pub resend_after: std::time::Duration,
+    /// How long a row the server does not answer waits at most before it
+    /// goes again, however often it went: at least `resend_after`, which
+    /// `Replica::new` refuses otherwise. Lowering either makes every copy
+    /// waiting longer than its new wait due at once.
+    pub resend_at_most: std::time::Duration,
     /// How long the replica stays quiet at most: once nothing has gone up on
     /// any lane for so long, it sends a message on the first, its backlog in
     /// it, with nothing else to say if it has nothing — and the server, which
@@ -2440,6 +2456,155 @@ impl Outbox {
         let every = i64::try_from(self.keepalive_every.as_millis()).unwrap_or(i64::MAX);
         clock < at || clock - at >= every
     }
+
+    /// A note's copy the server has not answered, taken by the transport
+    /// and due to go again, as SQL over `sync_notes`: due once its wait ran
+    /// out — or at once, when it is to wait longer than its own wait from
+    /// now: the clock was set back past the send. A note sent before its
+    /// wait was kept waits `resend_after` from its send.
+    fn due(&self) -> String {
+        let base = millis(self.resend_after);
+        let at = format!(
+            "coalesce(due_at, CAST((julianday(sent_at) - 2440587.5) * 86400000 AS INTEGER) + {base})"
+        );
+        format!(
+            "(writes = sent AND sent_at IS NOT NULL \
+              AND ({at} <= {MILLIS_NOW} OR {at} > {MILLIS_NOW} + {}))",
+            self.wait()
+        )
+    }
+
+    /// A note whose last copy the transport took under a receipt, and that
+    /// would go now — due again, or written since — unless the transport
+    /// still holds that copy: what it is asked about.
+    fn asked(&self) -> String {
+        format!(
+            "(sent_at IS NOT NULL AND receipt IS NOT NULL AND (writes > sent OR {}))",
+            self.due()
+        )
+    }
+
+    /// How long a note's copy waits before it goes again, as SQL over
+    /// `sync_notes`: `resend_after`, doubled for every time it went again
+    /// as it was, up to `resend_at_most`.
+    fn wait(&self) -> String {
+        let (base, most) = (millis(self.resend_after), millis(self.resend_at_most));
+        format!("min({most}, {base} * (1 << min(resends, 30)))")
+    }
+}
+
+/// `d` in milliseconds, as SQL takes them.
+#[cfg(feature = "sqlite")]
+fn millis(d: std::time::Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// What the transport names a message by, as a note keeps it: every bit of
+/// it, in a signed integer.
+#[cfg(feature = "sqlite")]
+pub(crate) fn stored_receipt(receipt: u64) -> i64 {
+    i64::from_ne_bytes(receipt.to_ne_bytes())
+}
+
+/// A receipt as the transport named it.
+#[cfg(feature = "sqlite")]
+pub(crate) fn told_receipt(stored: i64) -> u64 {
+    u64::from_ne_bytes(stored.to_ne_bytes())
+}
+
+/// Which copies the server has not answered go again on a turn of a lane,
+/// once due.
+#[cfg(feature = "sqlite")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Resend {
+    /// The transport cannot tell which messages it still holds: every copy
+    /// due goes again.
+    Unchecked,
+    /// The transport was asked about the receipts of the copies that would
+    /// go now (stored as notes keep them): those it no longer holds go —
+    /// again, or as written since — with every copy it never named; those
+    /// it still holds wait, another `resend_after` when due again and to
+    /// the next turn when written since; any other waits to be asked about.
+    Checked { gone: Vec<i64>, held: Vec<i64> },
+}
+
+/// What one turn of a lane may send besides what was never sent.
+#[cfg(feature = "sqlite")]
+#[derive(Debug, Clone)]
+pub(crate) struct Turn {
+    /// The part of what is due it narrows down to, when the transport
+    /// refused a message for good.
+    pub(crate) window: Option<Window>,
+    /// Which copies the server has not answered go again.
+    pub(crate) resend: Resend,
+}
+
+#[cfg(feature = "sqlite")]
+impl Default for Turn {
+    fn default() -> Self {
+        Turn {
+            window: None,
+            resend: Resend::Unchecked,
+        }
+    }
+}
+
+/// How many receipts a lane asks the transport about on one turn, at most.
+#[cfg(feature = "sqlite")]
+pub(crate) const ASKED: usize = 1024;
+
+/// The receipts of the copies on `lane` that would go again now ([`Outbox::asked`]),
+/// oldest first, up to `most`: the transport is asked whether it still
+/// holds them.
+#[cfg(feature = "sqlite")]
+pub(crate) async fn due_receipts(
+    conn: &mut Conn,
+    lanes: &[Lane],
+    lane: usize,
+    settings: &Outbox,
+    most: usize,
+) -> Result<Vec<i64>, Error> {
+    let Some(this) = lanes.get(lane) else {
+        return Err(Error::Misuse(format!("no lane {lane} of {}", lanes.len())));
+    };
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT receipt FROM sync_notes \
+          WHERE set_aside IS NULL AND {} {} \
+          GROUP BY receipt ORDER BY min(id) LIMIT $1",
+        settings.asked(),
+        on_lane(lanes, this)
+    ))
+    .bind(i64::try_from(most).unwrap_or(i64::MAX))
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// The notes of `lane`, as a condition over `sync_notes` (empty, or one
+/// beginning `AND`): the tables it names, or every table no lane names.
+#[cfg(feature = "sqlite")]
+fn on_lane(lanes: &[Lane], lane: &Lane) -> String {
+    let quoted = |tables: &mut dyn Iterator<Item = &&str>| {
+        tables.map(|t| literal(t)).collect::<Vec<_>>().join(", ")
+    };
+    // The engine's table of wishes goes where a lane names it; else with
+    // every table no lane names; else on the first lane.
+    let wishes = (std::ptr::eq(lane, &lanes[0])
+        && lanes.iter().all(|l| !l.tables.is_empty())
+        && !lanes.iter().any(|l| l.tables.contains(&crate::wish::TABLE)))
+    .then_some(&crate::wish::TABLE);
+    if lane.tables.is_empty() {
+        let others = quoted(&mut lanes.iter().flat_map(|l| l.tables.iter()));
+        if others.is_empty() {
+            String::new()
+        } else {
+            format!("AND relation NOT IN ({others})")
+        }
+    } else {
+        format!(
+            "AND relation IN ({})",
+            quoted(&mut lane.tables.iter().chain(wishes))
+        )
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -2448,6 +2613,7 @@ impl Default for Outbox {
         Outbox {
             limits: envelope::Limits::default(),
             resend_after: std::time::Duration::from_secs(600),
+            resend_at_most: std::time::Duration::from_secs(6 * 60 * 60),
             keepalive_every: std::time::Duration::from_secs(60),
         }
     }
@@ -2581,11 +2747,30 @@ pub(crate) async fn outbox<P: Sync + 'static>(
     lane: usize,
     settings: &Outbox,
     digests: Option<Held>,
-    window: Option<Window>,
+    turn: &Turn,
 ) -> Result<Option<Outgoing>, Error> {
+    let (window, resend) = (turn.window, &turn.resend);
     let Some(this) = lanes.get(lane) else {
         return Err(Error::Misuse(format!("no lane {lane} of {}", lanes.len())));
     };
+    // A copy the transport still holds is not sent again: one due waits
+    // another `resend_after`, and is asked about then — one not due yet,
+    // carried by the same message, keeps its own wait; a row written since
+    // waits for the copy to be passed on, asked about every turn.
+    if let Resend::Checked { held, .. } = resend {
+        if !held.is_empty() {
+            sqlx::query(&format!(
+                "UPDATE sync_notes SET due_at = {MILLIS_NOW} + {} \
+                  WHERE receipt IN (SELECT value FROM json_each($1)) AND {} {}",
+                millis(settings.resend_after),
+                settings.due(),
+                on_lane(lanes, this)
+            ))
+            .bind(json(held))
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
     let main = lane == 0;
     let mut up = Up {
         protocol: envelope::PROTOCOL,
@@ -2721,7 +2906,7 @@ pub(crate) async fn outbox<P: Sync + 'static>(
     };
     let largest = limit.saturating_sub(bare.encoded_len() + reserved);
     let budget = limit.saturating_sub(up.encoded_len() + reserved);
-    let notes = unsent(conn, lanes, this, settings, items, skip).await?;
+    let notes = unsent(conn, lanes, this, settings, items, skip, resend).await?;
     let gathered = gather(conn, codecs, notes, largest, budget).await?;
     up.tables = gathered.tables;
     let mut carried = 0;
@@ -2734,8 +2919,19 @@ pub(crate) async fn outbox<P: Sync + 'static>(
         )
         .fetch_one(&mut *conn)
         .await?;
+        // A copy the transport took that goes again as it was keeps the
+        // number it went under, whose late answer forgets it too, and waits
+        // longer the next time; one written since starts over. A send the
+        // transport did not take changes neither.
         sqlx::query(
-            "UPDATE sync_notes SET upload = $1, sent = writes, sent_at = NULL \
+            "UPDATE sync_notes SET \
+                    prior_upload = CASE WHEN writes = sent AND sent_at IS NOT NULL THEN upload \
+                                        WHEN writes = sent THEN prior_upload END, \
+                    prior_sent = CASE WHEN writes = sent AND sent_at IS NOT NULL THEN sent \
+                                      WHEN writes = sent THEN prior_sent END, \
+                    resends = CASE WHEN writes = sent THEN resends + (sent_at IS NOT NULL) \
+                                   ELSE 0 END, \
+                    upload = $1, sent = writes, sent_at = NULL, receipt = NULL, due_at = NULL \
               WHERE id IN (SELECT value FROM json_each($2))",
         )
         .bind(number)
@@ -2788,11 +2984,10 @@ struct Note {
 }
 
 /// Up to a message's rows of notes, and `most`, to send on `lane`, oldest
-/// first: the ones
-/// never sent, or whose send the transport did not take, or written since
-/// they were sent, and the ones sent longer than `resend_after` ago — or, by
-/// a clock set back since, in the future — that the server never said it
-/// filed.
+/// first: the ones never sent, or whose send the transport did not take;
+/// and, of the ones written since they were sent and the ones the server
+/// never said it filed whose copy is due to go again ([`Outbox::due`]), those
+/// `resend` lets go — none whose last copy the transport still holds.
 #[cfg(feature = "sqlite")]
 async fn unsent(
     conn: &mut Conn,
@@ -2801,43 +2996,30 @@ async fn unsent(
     settings: &Outbox,
     most: usize,
     skip: usize,
+    resend: &Resend,
 ) -> Result<Vec<Note>, Error> {
-    let quoted = |tables: &mut dyn Iterator<Item = &&str>| {
-        tables.map(|t| literal(t)).collect::<Vec<_>>().join(", ")
-    };
-    // The engine's table of wishes goes where a lane names it; else with
-    // every table no lane names; else on the first lane.
-    let wishes = (std::ptr::eq(lane, &lanes[0])
-        && lanes.iter().all(|l| !l.tables.is_empty())
-        && !lanes.iter().any(|l| l.tables.contains(&crate::wish::TABLE)))
-    .then_some(&crate::wish::TABLE);
-    let filter = if lane.tables.is_empty() {
-        let others = quoted(&mut lanes.iter().flat_map(|l| l.tables.iter()));
-        if others.is_empty() {
-            String::new()
-        } else {
-            format!("AND relation NOT IN ({others})")
+    let allowed = match resend {
+        Resend::Unchecked => "",
+        Resend::Checked { .. } => {
+            " AND (receipt IS NULL OR receipt IN (SELECT value FROM json_each($3)))"
         }
-    } else {
-        format!(
-            "AND relation IN ({})",
-            quoted(&mut lane.tables.iter().chain(wishes))
-        )
     };
-    let now = crate::dialect::NOW;
-    Ok(sqlx::query_as(&format!(
+    let sql = format!(
         "SELECT id, relation, row_key, restated FROM sync_notes \
           WHERE set_aside IS NULL \
-            AND (sent_at IS NULL OR writes > sent \
-                 OR sent_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-{:.3} seconds') \
-                 OR sent_at > {now}) {filter} \
+            AND (sent_at IS NULL OR ((writes > sent OR {}){allowed})) {} \
           ORDER BY id LIMIT $1 OFFSET $2",
-        settings.resend_after.as_secs_f64()
-    ))
-    .bind(i64::try_from(settings.limits.rows.min(most)).unwrap_or(i64::MAX))
-    .bind(i64::try_from(skip).unwrap_or(i64::MAX))
-    .fetch_all(&mut *conn)
-    .await?)
+        settings.due(),
+        on_lane(lanes, lane)
+    );
+    let query = sqlx::query_as(&sql)
+        .bind(i64::try_from(settings.limits.rows.min(most)).unwrap_or(i64::MAX))
+        .bind(i64::try_from(skip).unwrap_or(i64::MAX));
+    let query = match resend {
+        Resend::Unchecked => query,
+        Resend::Checked { gone, .. } => query.bind(json(gone)),
+    };
+    Ok(query.fetch_all(&mut *conn).await?)
 }
 
 /// Keys of one table, each with its note.
@@ -3050,7 +3232,12 @@ async fn unreported(
 /// server of its epoch knows
 /// what was applied, and the replica has spoken. Run it in one transaction.
 #[cfg(feature = "sqlite")]
-pub(crate) async fn delivered(conn: &mut Conn, outgoing: &Outgoing) -> Result<(), Error> {
+pub(crate) async fn delivered(
+    conn: &mut Conn,
+    outgoing: &Outgoing,
+    settings: &Outbox,
+    receipt: Option<u64>,
+) -> Result<(), Error> {
     sqlx::query(&format!(
         "INSERT INTO sync_spoken (id, at) VALUES (1, {MILLIS_NOW}) \
              ON CONFLICT (id) DO UPDATE SET at = EXCLUDED.at"
@@ -3059,12 +3246,15 @@ pub(crate) async fn delivered(conn: &mut Conn, outgoing: &Outgoing) -> Result<()
     .await?;
     if let Some(number) = outgoing.up.uploads.first() {
         sqlx::query(&format!(
-            "UPDATE sync_notes SET sent_at = {}, first_sent_at = coalesce(first_sent_at, {MILLIS_NOW}) \
+            "UPDATE sync_notes SET sent_at = {}, first_sent_at = coalesce(first_sent_at, {MILLIS_NOW}), \
+                    receipt = $3, due_at = {MILLIS_NOW} + {} \
               WHERE upload = $1 AND id IN (SELECT value FROM json_each($2))",
-            crate::dialect::NOW
+            crate::dialect::NOW,
+            settings.wait()
         ))
         .bind(i64::try_from(*number).unwrap_or(i64::MAX))
         .bind(json(&outgoing.notes))
+        .bind(receipt.map(stored_receipt))
         .execute(&mut *conn)
         .await?;
     }
