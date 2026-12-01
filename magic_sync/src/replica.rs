@@ -2458,17 +2458,18 @@ impl Outbox {
 
     /// A note's copy the server has not answered, taken by the transport
     /// and due to go again, as SQL over `sync_notes`: due once its wait ran
-    /// out — or at once, when it is to wait longer than any wait can be:
-    /// the clock was set back. A note sent before its wait was kept waits
-    /// `resend_after` from its send.
+    /// out — or at once, when it is to wait longer than its own wait from
+    /// now: the clock was set back past the send. A note sent before its
+    /// wait was kept waits `resend_after` from its send.
     fn due(&self) -> String {
-        let (base, most) = (millis(self.resend_after), millis(self.resend_at_most));
+        let base = millis(self.resend_after);
         let at = format!(
             "coalesce(due_at, CAST((julianday(sent_at) - 2440587.5) * 86400000 AS INTEGER) + {base})"
         );
         format!(
             "(writes = sent AND sent_at IS NOT NULL \
-              AND ({at} <= {MILLIS_NOW} OR {at} > {MILLIS_NOW} + {most}))"
+              AND ({at} <= {MILLIS_NOW} OR {at} > {MILLIS_NOW} + {}))",
+            self.wait()
         )
     }
 
@@ -2752,15 +2753,16 @@ pub(crate) async fn outbox<P: Sync + 'static>(
         return Err(Error::Misuse(format!("no lane {lane} of {}", lanes.len())));
     };
     // A copy the transport still holds is not sent again: one due waits
-    // another `resend_after`, and is asked about then; a row written since
+    // another `resend_after`, and is asked about then — one not due yet,
+    // carried by the same message, keeps its own wait; a row written since
     // waits for the copy to be passed on, asked about every turn.
     if let Resend::Checked { held, .. } = resend {
         if !held.is_empty() {
             sqlx::query(&format!(
                 "UPDATE sync_notes SET due_at = {MILLIS_NOW} + {} \
-                  WHERE receipt IN (SELECT value FROM json_each($1)) \
-                    AND writes = sent AND sent_at IS NOT NULL {}",
+                  WHERE receipt IN (SELECT value FROM json_each($1)) AND {} {}",
                 millis(settings.resend_after),
+                settings.due(),
                 on_lane(lanes, this)
             ))
             .bind(json(held))

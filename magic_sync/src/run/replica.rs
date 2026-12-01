@@ -90,7 +90,9 @@ pub trait Uplink: Send + Sync + 'static {
     /// the transport cannot tell. So a receipt must never be said held once
     /// its message is gone: that row would wait for good. A receipt the
     /// transport has given to a later message since — numbers started over
-    /// — is held only while that message is.
+    /// — is held only while that message is. An answer that does not come
+    /// within `Settings::send_timeout` holds back, for that turn, every copy
+    /// it was asked about.
     fn holds(
         &self,
         lane: &'static str,
@@ -725,7 +727,8 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
     /// transaction open, which of their last copies it still holds. Asked
     /// nothing — none has a receipt — every one without one goes; one that
     /// became due since waits for the next turn's question. Unable to tell,
-    /// or not answering in time, it has every one go.
+    /// it has every one go; not answering in time, it has every one it
+    /// named wait for the next turn.
     async fn resend(&self, lane: usize) -> Result<replica::Resend, Error> {
         let due = replica::due_receipts(
             &mut *self.pool.acquire().await?,
@@ -745,8 +748,21 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
         let name = self.settings.lanes[lane].name;
         let answer =
             tokio::time::timeout(self.settings.send_timeout, self.uplink.holds(name, asked)).await;
-        let Ok(Some(held)) = answer else {
-            return Ok(replica::Resend::Unchecked);
+        let held = match answer {
+            Ok(Some(held)) => held,
+            Ok(None) => return Ok(replica::Resend::Unchecked),
+            // Not answered in time says nothing of what it holds: every
+            // copy it named waits, to be asked about next turn.
+            Err(_) => {
+                tracing::warn!(
+                    lane = name,
+                    "sync: the uplink did not say in time what it holds"
+                );
+                return Ok(replica::Resend::Checked {
+                    gone: Vec::new(),
+                    held: Vec::new(),
+                });
+            }
         };
         let held: std::collections::HashSet<i64> =
             held.into_iter().map(replica::stored_receipt).collect();

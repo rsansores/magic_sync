@@ -528,6 +528,8 @@ struct Queued {
     held: Vec<(u64, &'static str, envelope::Up)>,
     /// How often it was asked what it holds.
     asked: usize,
+    /// Never answers what it holds while set.
+    mute: bool,
 }
 
 impl Uplink for Queue {
@@ -546,6 +548,9 @@ impl Uplink for Queue {
     }
 
     async fn holds(&self, lane: &'static str, receipts: Vec<u64>) -> Option<Vec<u64>> {
+        if self.0.lock().unwrap().mute {
+            std::future::pending::<()>().await;
+        }
         let mut queue = self.0.lock().unwrap();
         queue.asked += 1;
         let held: Vec<u64> = receipts
@@ -725,9 +730,10 @@ async fn a_copy_the_transport_lost_goes_again(pool_: SqlitePool) {
     // number the lost copy had (the second given), and holds the lost rows
     // back while it is held.
     queue.lose(Some(1));
-    // The lost copies are not due for a while yet.
-    let later_on = "UPDATE sync_notes \
-                    SET due_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) + 150";
+    // The lost copies are not due for a while yet, waiting out their
+    // third resend's wait.
+    let later_on = "UPDATE sync_notes SET resends = 2, \
+                    due_at = CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) + 150";
     sqlx::query(later_on).execute(&pool).await.unwrap();
     let later = write_events(&pool, 1).await;
     replica.send_lane(0, false).await.unwrap();
@@ -839,4 +845,40 @@ async fn a_row_written_while_its_copy_is_held_waits_for_that_copy(pool_: SqliteP
     assert_eq!(value, [serde_json::json!("6")], "as its last write left it");
     file(&replica, &passed).await;
     assert_eq!(notes(&pool).await, 0);
+}
+
+/// A transport that does not say in time what it holds has every copy it
+/// named wait for the next turn's question, not go again behind itself.
+#[sqlx::test(migrations = false)]
+async fn a_transport_slow_to_say_what_it_holds_gets_no_second_copy(pool_: SqlitePool) {
+    let resend = Duration::from_millis(20);
+    let pool = pool(pool_).await;
+    let queue = Queue::default();
+    let mut settings = settings();
+    settings.outbox.resend_after = resend;
+    settings.outbox.resend_at_most = resend * 4;
+    settings.send_timeout = Duration::from_millis(10);
+    let replica = Replica::new(
+        pool.clone(),
+        codecs(),
+        Uuid::now_v7(),
+        queue.clone(),
+        settings,
+    )
+    .await
+    .unwrap();
+    let mut written = write_events(&pool, 3).await;
+    written.sort();
+    replica.send_lane(0, false).await.unwrap();
+    queue.0.lock().unwrap().mute = true;
+    turns(&replica, resend, 5).await;
+    assert_eq!(queue.copies(), written, "no second copy");
+    queue.0.lock().unwrap().mute = false;
+    queue.lose(None);
+    turns(&replica, resend, 3).await;
+    assert_eq!(
+        queue.copies(),
+        written,
+        "asked again: lost, sent again once"
+    );
 }

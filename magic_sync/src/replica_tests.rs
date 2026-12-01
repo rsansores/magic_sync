@@ -5040,6 +5040,92 @@ async fn a_clock_set_back_holds_back_nothing(pool: SqlitePool) {
     assert!(up.tables.is_empty() && up.backlog.is_some(), "{up:?}");
 }
 
+/// A clock set back by less than any wait still holds nothing back past
+/// the copy's own wait: one that is to wait longer than that from now goes.
+#[sqlx::test(migrations = false)]
+async fn a_clock_set_back_a_few_hours_holds_back_nothing(pool: SqlitePool) {
+    let w = world(pool).await;
+    sqlx::query("INSERT INTO events (id, what) VALUES ($1, 'x')")
+        .bind(Uuid::now_v7())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.up(0, false).await.expect("sent");
+    // Sent with the clock five hours ahead: due ten minutes after that.
+    w.exec(
+        "UPDATE sync_notes SET \
+           sent_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+5 hours'), \
+           due_at = CAST((julianday('now', '+5 hours') - 2440587.5) * 86400000 AS INTEGER) + 600000",
+    )
+    .await
+    .unwrap();
+    let up = w.up(0, false).await.expect("sent again");
+    assert_eq!(up.tables[0].upserts.len(), 1);
+}
+
+/// A message's copy the transport still holds has its notes that were due
+/// wait another `resend_after`; one it carried that was not due yet keeps
+/// its own, longer wait.
+#[sqlx::test(migrations = false)]
+async fn a_held_copy_keeps_each_notes_own_wait(pool: SqlitePool) {
+    let w = world(pool).await;
+    for _ in 0..2 {
+        sqlx::query("INSERT INTO events (id, what) VALUES ($1, 'x')")
+            .bind(Uuid::now_v7())
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    w.up(0, false).await.expect("sent");
+    let later = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) + 3600000";
+    w.exec(&format!(
+        "UPDATE sync_notes SET receipt = 7, resends = 4, due_at = {later} WHERE id = (SELECT min(id) FROM sync_notes); \
+         UPDATE sync_notes SET receipt = 7, due_at = 0 WHERE id = (SELECT max(id) FROM sync_notes)"
+    ))
+    .await
+    .unwrap();
+    let before = w
+        .count("SELECT due_at FROM sync_notes WHERE id = (SELECT min(id) FROM sync_notes)")
+        .await;
+    let mut tx = w.pool.begin().await.unwrap();
+    let outgoing = outbox(
+        &mut tx,
+        &codecs(),
+        &Settings::default().lanes,
+        0,
+        &Outbox::default(),
+        None,
+        &Turn {
+            window: None,
+            resend: Resend::Checked {
+                gone: Vec::new(),
+                held: vec![7],
+            },
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        outgoing.is_none_or(|o| o.up.tables.is_empty()),
+        "held: nothing goes"
+    );
+    let waits = w
+        .count(
+            "SELECT count(*) FROM sync_notes \
+              WHERE id = (SELECT max(id) FROM sync_notes) \
+                AND due_at > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)",
+        )
+        .await;
+    assert_eq!(waits, 1, "the due one waits again");
+    assert_eq!(
+        w.count("SELECT due_at FROM sync_notes WHERE id = (SELECT min(id) FROM sync_notes)")
+            .await,
+        before,
+        "the one not due keeps its wait"
+    );
+}
+
 /// A row the replica deleted goes up as its key only for a table keyed by
 /// its replica: history it let go of is not the server's to delete, and its
 /// note is done.
