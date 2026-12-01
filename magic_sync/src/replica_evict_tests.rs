@@ -17,6 +17,7 @@ CREATE TABLE fixes (id BLOB PRIMARY KEY NOT NULL, item_id BLOB REFERENCES items 
 CREATE TABLE marks (id BLOB PRIMARY KEY NOT NULL, fix_id BLOB NOT NULL REFERENCES fixes (id));
 CREATE INDEX marks_fix ON marks (fix_id);
 CREATE TABLE pins (id INTEGER PRIMARY KEY, fix_id BLOB NOT NULL REFERENCES fixes (id));
+CREATE TABLE ticks (id INTEGER PRIMARY KEY NOT NULL, n INTEGER NOT NULL);
 CREATE TABLE losses (id INTEGER PRIMARY KEY, relation TEXT NOT NULL, rows INTEGER NOT NULL,
     from_at TEXT NOT NULL, to_at TEXT NOT NULL);
 ";
@@ -40,10 +41,20 @@ struct Mark {
     fix_id: Uuid,
 }
 
+#[derive(
+    sqlx::FromRow, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, crate::Row,
+)]
+#[row(table = "ticks", schema = "fixture", mirror = "record")]
+struct Tick {
+    id: i64,
+    n: i64,
+}
+
 fn fix_codecs() -> Vec<Codec<()>> {
     let mut codecs = codecs();
     codecs.push(Codec::json::<Fix>(None));
     codecs.push(Codec::json::<Mark>(None));
+    codecs.push(Codec::json::<Tick>(None));
     codecs
 }
 
@@ -705,7 +716,9 @@ async fn a_filed_row_waits_its_min_filed_age(pool: SqlitePool) {
 async fn a_row_goes_with_the_records_pointing_at_it(pool: SqlitePool) {
     let w = evicting(
         pool,
-        Evictions::new().table::<Fix>(Evict::new(filed_only()).max_rows(0)),
+        Evictions::new()
+            .table::<Fix>(Evict::new(filed_only()).max_rows(0))
+            .table::<Mark>(Evict::new(filed_only()).max_rows(1000)),
     )
     .await;
     let [lone, marked, pinned, held] = ids();
@@ -735,12 +748,15 @@ async fn a_row_goes_with_the_records_pointing_at_it(pool: SqlitePool) {
 }
 
 /// Under `Any`, a record pointing at a row the server has not filed goes
-/// with it, each counted lost in its own table.
+/// with it when its own policy loses rows too, each counted lost in its own
+/// table.
 #[sqlx::test(migrations = false)]
 async fn records_going_with_a_row_are_counted_in_their_table(pool: SqlitePool) {
     let w = evicting(
         pool,
-        Evictions::new().table::<Fix>(Evict::new(Room::Any).max_rows(1)),
+        Evictions::new()
+            .table::<Fix>(Evict::new(Room::Any).max_rows(1))
+            .table::<Mark>(Evict::new(Room::Any).max_rows(1000)),
     )
     .await;
     let rows = w.fixes(2).await;
@@ -751,6 +767,137 @@ async fn records_going_with_a_row_are_counted_in_their_table(pool: SqlitePool) {
     assert_eq!(w.evicted_of("marks").await, (0, 2, 2, 0));
     assert_eq!(w.count("SELECT count(*) FROM marks").await, 0);
     assert_eq!(w.orphan_notes().await, 0);
+}
+
+/// A record pointing at a row goes only as its own policy lets it: with
+/// none, or one that keeps what the server has not filed — or filed less
+/// long ago than it waits — the row stays.
+#[sqlx::test(migrations = false)]
+async fn a_record_pointing_at_a_row_goes_only_as_its_own_policy_says(pool: SqlitePool) {
+    for (marks, filed_goes) in [
+        (Evictions::new(), false),
+        (
+            Evictions::new().table::<Mark>(Evict::new(filed_only()).max_rows(1000)),
+            true,
+        ),
+        (
+            Evictions::new().table::<Mark>(
+                Evict::new(Room::Filed {
+                    min_filed_age: Duration::from_secs(3600),
+                })
+                .max_rows(1000),
+            ),
+            false,
+        ),
+    ] {
+        let path = std::env::temp_dir().join(format!("magic_sync_kid_{}.db", Uuid::now_v7()));
+        let pool = SqlitePool::connect_with(
+            (*pool.connect_options())
+                .clone()
+                .filename(&path)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        let mut evict = marks.table::<Fix>(Evict::new(Room::Any).max_rows(0));
+        evict = evict.table::<Event>(Evict::new(Room::Any).max_rows(1000));
+        let w = evicting(pool, evict).await;
+        let [fix] = ids();
+        w.fix(fix, Utc::now()).await;
+        w.mark(fix).await;
+        // Filed just now: within the hour the third waits.
+        w.file_all().await;
+        let unfiled = w.fixes(1).await;
+        w.mark(unfiled[0]).await;
+        w.replica.evict().await.unwrap();
+        assert!(
+            w.ids_of("SELECT id FROM fixes").await.contains(&unfiled[0]),
+            "the unfiled mark keeps its fix"
+        );
+        assert_eq!(
+            w.ids_of("SELECT id FROM fixes").await.contains(&fix),
+            !filed_goes,
+            "the filed fix goes with its mark only as the mark's policy lets it"
+        );
+        assert_eq!(
+            w.count("SELECT count(*) FROM marks").await,
+            if filed_goes { 1 } else { 2 }
+        );
+        assert_eq!(w.orphan_notes().await, 0);
+        w.pool.close().await;
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+}
+
+/// A table keyed by its rowid keeps its newest row: forgotten, its key
+/// would be the next row's, one the server filed already.
+#[sqlx::test(migrations = false)]
+async fn a_table_keyed_by_its_rowid_keeps_its_newest_row(pool: SqlitePool) {
+    let w = evicting(
+        pool,
+        Evictions::new().table::<Tick>(Evict::new(Room::Any).max_rows(0)),
+    )
+    .await;
+    w.exec("INSERT INTO ticks (n) VALUES (1), (2), (3)")
+        .await
+        .unwrap();
+    let swept = w.replica.evict().await.unwrap();
+    assert_eq!((swept[0].unfiled, swept[0].over), (2, 1));
+    assert_eq!(w.count("SELECT max(id) FROM ticks").await, 3);
+}
+
+/// A replica at version 5 of the engine's tables, with notes of history
+/// its host deleted, is brought to 6 by `install` and forgets those notes
+/// as it is built: the note of a row it still holds stays.
+#[sqlx::test(migrations = false)]
+async fn a_replica_of_version_5_is_brought_up_and_its_orphans_forgotten(pool: SqlitePool) {
+    let pool = settled(pool).await;
+    let mut conn = pool.acquire().await.unwrap();
+    for step in 1..=5 {
+        sqlx::raw_sql(&migration(step).unwrap())
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+    }
+    sqlx::raw_sql(&format!("{TABLES}{FIXES}"))
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let [kept, gone] = ids();
+    sqlx::query("INSERT INTO fixes (id, taken_at) VALUES ($1, '2026-01-01T00:00:00Z')")
+        .bind(kept)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::raw_sql(&format!(
+        "INSERT INTO sync_notes (relation, row_key) VALUES ('fixes', '{kept}'), ('fixes', '{gone}')"
+    ))
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    install(&mut conn, &fix_codecs()).await.unwrap();
+    assert_eq!(schema_version(&mut conn).await.unwrap(), 6);
+    drop(conn);
+    drop(
+        Replica::new(
+            pool.clone(),
+            fix_codecs(),
+            Uuid::now_v7(),
+            Uplinked::default(),
+            Settings::default(),
+        )
+        .await
+        .unwrap(),
+    );
+    let notes: Vec<String> = sqlx::query_scalar("SELECT row_key FROM sync_notes")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(notes, [kept.to_string()]);
+    let refused = sqlx::raw_sql("DELETE FROM fixes").execute(&pool).await;
+    assert!(refused.is_err(), "unfiled, it is not deleted");
 }
 
 /// A row of the server's a forgotten row was the last to keep, retired, is

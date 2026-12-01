@@ -1406,10 +1406,10 @@ async fn walk(pool: SqlitePool, seed: u64) -> (i64, i64) {
     let room = [
         Room::Any,
         Room::Filed {
-            min_filed_age: std::time::Duration::ZERO,
+            min_filed_age: std::time::Duration::from_secs(3600),
         },
         Room::AnyWhenCritical {
-            min_filed_age: std::time::Duration::ZERO,
+            min_filed_age: std::time::Duration::from_secs(3600),
         },
     ][walk.below(3)];
     let forwarding = walk.below(2) == 0;
@@ -1632,6 +1632,14 @@ async fn walk(pool: SqlitePool, seed: u64) -> (i64, i64) {
             15 => {
                 sqlx::query(
                     "UPDATE sync_notes SET sent_at = '2000-01-01T00:00:00.000Z', due_at = 0 WHERE sent_at IS NOT NULL",
+                )
+                .execute(&node.pool)
+                .await
+                .unwrap();
+                // And what was filed an hour ago or more may go.
+                sqlx::raw_sql(
+                    "UPDATE sync_filed SET at = at - 3600000; \
+                     UPDATE sync_watched SET since = since - 3600000",
                 )
                 .execute(&node.pool)
                 .await
@@ -1878,10 +1886,27 @@ async fn walk(pool: SqlitePool, seed: u64) -> (i64, i64) {
                 let cap = i64::try_from(EVENTS).unwrap();
                 assert_eq!(over, (left - cap).max(0), "{at}: over its cap, said");
                 if left > cap {
-                    let (_, noted) = events_held(&node.pool).await;
+                    // Every event left the policy keeps: the server has not
+                    // filed it, or filed it within the hour it waits.
+                    let free = count(
+                        &node.pool,
+                        "SELECT count(*) FROM events e \
+                          WHERE NOT EXISTS (SELECT 1 FROM sync_notes n WHERE n.relation = 'events' \
+                                  AND n.row_key = lower(substr(hex(e.id), 1, 8) || '-' || \
+                                    substr(hex(e.id), 9, 4) || '-' || substr(hex(e.id), 13, 4) \
+                                    || '-' || substr(hex(e.id), 17, 4) || '-' || substr(hex(e.id), 21))) \
+                            AND NOT EXISTS (SELECT 1 FROM sync_filed f WHERE f.relation = 'events' \
+                                  AND f.row_key = lower(substr(hex(e.id), 1, 8) || '-' || \
+                                    substr(hex(e.id), 9, 4) || '-' || substr(hex(e.id), 13, 4) \
+                                    || '-' || substr(hex(e.id), 17, 4) || '-' || substr(hex(e.id), 21)) \
+                                  AND f.at > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) - 3600000) \
+                            AND NOT EXISTS (SELECT 1 FROM sync_watched w WHERE w.relation = 'events' \
+                                  AND w.since > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) - 3600000)",
+                    )
+                    .await;
                     assert!(
-                        keeps_unfiled(critical) && noted.len() as i64 == left,
-                        "{at}: {left} events, over its cap with rows it may let go"
+                        keeps_unfiled(critical) && free == 0,
+                        "{at}: {left} events, over its cap with {free} it may let go"
                     );
                 }
             }

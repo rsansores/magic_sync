@@ -543,16 +543,27 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
     /// as it is, and the rest are swept.
     pub async fn evict(&self) -> Result<Vec<Swept>, Error> {
         let _one = self.sweeping.lock().await;
-        let pressure = if self.critical.load(Ordering::Acquire) {
-            Pressure::Critical
-        } else {
-            Pressure::Normal
+        let pressure = || {
+            if self.critical.load(Ordering::Acquire) {
+                Pressure::Critical
+            } else {
+                Pressure::Normal
+            }
         };
         let swept =
-            replica::evict::sweep(&self.pool, &self.codecs, &self.settings.evict, pressure).await?;
+            replica::evict::sweep(&self.pool, &self.codecs, &self.settings.evict, &pressure)
+                .await?;
         if swept.iter().any(|s| s.filed + s.unfiled > 0) {
             if let Err(e) = replica::collect(&self.pool, &self.codecs).await {
                 tracing::warn!("sync: retired rows nothing keeps stay, until the next sweep: {e}");
+            }
+            // What went sits in the write-ahead log until a checkpoint
+            // moves it: done now, the log is not left grown.
+            if let Err(e) = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(&self.pool)
+                .await
+            {
+                tracing::warn!("sync: the write-ahead log was not checkpointed after a sweep: {e}");
             }
         }
         replica::evict::report(&self.pool, &self.settings.evict).await?;

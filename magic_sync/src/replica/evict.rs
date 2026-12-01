@@ -48,7 +48,8 @@ pub(crate) static HELD: std::sync::Mutex<Vec<std::time::Duration>> =
 pub enum Room {
     /// Only rows the server filed, at least `min_filed_age` ago: business
     /// data, of which the server keeps the only other copy — should it be
-    /// restored from a backup older than that, the replica still has them.
+    /// restored from a backup older than that, the rows are still on the
+    /// replica to be recovered from (nothing sends them again by itself).
     /// A row is filed `min_filed_age` after the engine first ran with the
     /// policy at the earliest.
     Filed {
@@ -175,7 +176,9 @@ pub enum Pressure {
 }
 
 /// Rows of one table the replica forgot before the server filed them, not
-/// yet taken by the host.
+/// yet taken by the host. A row forgotten while the upload carrying it was
+/// on its way counts too, though the server may file it: the count errs
+/// toward more loss, never less.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Lost {
@@ -413,18 +416,24 @@ struct Child<'a> {
     to: Vec<String>,
 }
 
-/// The records pointing at `table` that go with its rows.
+/// The records pointing at `table` that may go with its rows: history the
+/// host declared a policy of its own for. Any other row pointing at one
+/// keeps it.
 async fn children<'a, P: Sync + 'static>(
     conn: &mut Conn,
     codecs: &'a [Codec<P>],
+    evictions: &Evictions,
     table: &Table,
 ) -> Result<(Vec<Child<'a>>, Vec<crate::dialect::Pointer>), Error> {
     let pointers = crate::dialect::pointing(conn, table.name, table.key).await?;
     let mut children = Vec::new();
     let mut others = Vec::new();
     for pointer in pointers {
-        let codec = codec_of(codecs, &pointer.child)
-            .filter(|c| history(c) && !c.table.name.eq_ignore_ascii_case(table.name));
+        let codec = codec_of(codecs, &pointer.child).filter(|c| {
+            history(c)
+                && !c.table.name.eq_ignore_ascii_case(table.name)
+                && evictions.of(c.table.name).next().is_some()
+        });
         let codec = match codec {
             Some(codec) if crate::dialect::has_rowid(conn, codec.table.name).await? => Some(codec),
             _ => None,
@@ -457,7 +466,10 @@ pub(crate) async fn watch<P: Sync + 'static>(
             continue;
         };
         watched.insert(codec.table.name);
-        for child in children(&mut conn, codecs, &codec.table).await?.0 {
+        for child in children(&mut conn, codecs, evictions, &codec.table)
+            .await?
+            .0
+        {
             watched.insert(child.table.name);
         }
     }
@@ -627,6 +639,20 @@ impl Over<'_> {
     }
 }
 
+/// For a table keyed by its rowid, the row holding the largest: forgotten,
+/// its key would be given to the next row inserted — a key the server
+/// filed already. Empty for any other table.
+fn newest_stays(table: &Table, alias: &str) -> String {
+    let columns = super::key_columns(table);
+    match columns.as_slice() {
+        [only] if only.key == Some(crate::row::KeyKind::Integer) => format!(
+            " AND {alias}.rowid < (SELECT max(rowid) FROM {})",
+            ident(table.name)
+        ),
+        _ => String::new(),
+    }
+}
+
 /// `alias`'s columns `to` matched by `other`'s `from`.
 fn matching(other: &str, from: &[String], alias: &str, to: &[String]) -> String {
     from.iter()
@@ -690,7 +716,7 @@ pub(crate) async fn sweep<P: Sync + 'static>(
     pool: &SqlitePool,
     codecs: &[Codec<P>],
     evictions: &Evictions,
-    pressure: Pressure,
+    pressure: &(dyn Fn() -> Pressure + Sync),
 ) -> Result<Vec<Swept>, Error> {
     if evictions.is_empty() {
         return Ok(Vec::new());
@@ -728,6 +754,7 @@ pub(crate) async fn sweep<P: Sync + 'static>(
         for evict in evictions.of(table.name) {
             match sweep.policy(table, evict, &mut swept).await {
                 Ok(left) => over = Some(over.unwrap_or_default().max(left)),
+                // The rest are swept all the same.
                 Err(e) if e.is_refusal() => {
                     tracing::error!(
                         table = table.name,
@@ -735,7 +762,12 @@ pub(crate) async fn sweep<P: Sync + 'static>(
                          the next sweep: {e}"
                     );
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    tracing::warn!(
+                        table = table.name,
+                        "sync: the table was not swept, and is at the next sweep: {e}"
+                    );
+                }
             }
         }
         if let Some(over) = over {
@@ -766,7 +798,9 @@ struct Sweep<'a, P: 'static> {
     pool: &'a SqlitePool,
     codecs: &'a [Codec<P>],
     evictions: &'a Evictions,
-    pressure: Pressure,
+    /// What the host says of storage, asked again before each chunk that
+    /// loses rows.
+    pressure: &'a (dyn Fn() -> Pressure + Sync),
     /// Unix milliseconds.
     now: i64,
 }
@@ -780,16 +814,11 @@ impl<'a, P: Sync + 'static> Sweep<'a, P> {
         evict: &Evict,
         swept: &mut BTreeMap<&'a str, Swept>,
     ) -> Result<u64, Error> {
-        let (pool, codecs, evictions, pressure, now) = (
-            self.pool,
-            self.codecs,
-            self.evictions,
-            self.pressure,
-            self.now,
-        );
+        let (pool, codecs, evictions, now) = (self.pool, self.codecs, self.evictions, self.now);
+        let pressure = (self.pressure)();
         let (kids, others) = {
             let mut conn = pool.acquire().await?;
-            children(&mut conn, codecs, table).await?
+            children(&mut conn, codecs, evictions, table).await?
         };
         // What points at each record going with the table's rows keeps that
         // one, and so its parent.
@@ -807,10 +836,11 @@ impl<'a, P: Sync + 'static> Sweep<'a, P> {
         let keep: Vec<&str> = evict.keep.into_iter().collect();
         let pass = |phase: Phase, also: &str| -> Pass<'a> {
             let mut takes = format!(
-                "{}{}{}{also}",
+                "{}{}{}{}{also}",
                 parent.takes(phase),
                 parent.not_kept(&keep),
-                unpointed(&others, "t", "o")
+                unpointed(&others, "t", "o"),
+                newest_stays(table, "t")
             );
             let mut children = Vec::new();
             for (kid, theirs) in kids.iter().zip(&grandchildren) {
@@ -818,6 +848,24 @@ impl<'a, P: Sync + 'static> Sweep<'a, P> {
                     table: kid.table,
                     alias: "c",
                     now,
+                };
+                // Its own policies hold too: it goes only as the stricter
+                // of the two takes it.
+                let theirs_policies: Vec<&Evict> = evictions.of(kid.table.name).collect();
+                let kid_wait = theirs_policies
+                    .iter()
+                    .filter_map(|e| e.wait(pressure))
+                    .max()
+                    .map(super::millis);
+                let kid_phase = match (phase, kid_wait) {
+                    (Phase::Any, _) if theirs_policies.iter().all(|e| e.loses(pressure)) => {
+                        Phase::Any
+                    }
+                    (Phase::FiledSince(ours), wait) => {
+                        Phase::FiledSince(ours.max(wait.unwrap_or_default()))
+                    }
+                    (_, Some(wait)) => Phase::FiledSince(wait),
+                    (_, None) => Phase::Filed,
                 };
                 let kid_keep: Vec<&str> = evictions
                     .of(kid.table.name)
@@ -827,11 +875,12 @@ impl<'a, P: Sync + 'static> Sweep<'a, P> {
                 // A record pointing at the row goes with it only as this pass
                 // would take it itself; else the row stays.
                 takes.push_str(&format!(
-                    " AND NOT EXISTS (SELECT 1 FROM {} c WHERE {points} AND NOT ({}{}{}))",
+                    " AND NOT EXISTS (SELECT 1 FROM {} c WHERE {points} AND NOT ({}{}{}{}))",
                     ident(kid.table.name),
-                    child.takes(phase),
+                    child.takes(kid_phase),
                     child.not_kept(&kid_keep),
-                    unpointed(theirs, "c", "g")
+                    unpointed(theirs, "c", "g"),
+                    newest_stays(kid.table, "c")
                 ));
                 children.push((kid.table, points, child.noted()));
             }
@@ -857,18 +906,38 @@ impl<'a, P: Sync + 'static> Sweep<'a, P> {
                 dated("t", column),
                 ident(column)
             );
-            held = held.saturating_sub(run(pool, &pass(filed, &old), None, now, swept).await?);
+            held = held
+                .saturating_sub(run(pool, &pass(filed, &old), None, now, swept, &|| true).await?);
         }
         let Some(max) = evict.max_rows else {
             return Ok(0);
         };
         if held > max {
-            held = held
-                .saturating_sub(run(pool, &pass(filed, ""), Some(held - max), now, swept).await?);
+            held = held.saturating_sub(
+                run(
+                    pool,
+                    &pass(filed, ""),
+                    Some(held - max),
+                    now,
+                    swept,
+                    &|| true,
+                )
+                .await?,
+            );
         }
         if held > max && evict.loses(pressure) {
+            // Lost only while the host still lets them be.
+            let still = || evict.loses((self.pressure)());
             held = held.saturating_sub(
-                run(pool, &pass(Phase::Any, ""), Some(held - max), now, swept).await?,
+                run(
+                    pool,
+                    &pass(Phase::Any, ""),
+                    Some(held - max),
+                    now,
+                    swept,
+                    &still,
+                )
+                .await?,
             );
         }
         Ok(held.saturating_sub(max))
@@ -888,6 +957,7 @@ async fn run<'a>(
     most: Option<u64>,
     now: i64,
     swept: &mut BTreeMap<&'a str, Swept>,
+    still: &(dyn Fn() -> bool + Sync),
 ) -> Result<u64, Error> {
     let table = ident(pass.table.name);
     let chosen = format!(
@@ -900,7 +970,7 @@ async fn run<'a>(
     loop {
         let size64 = u64::try_from(size).unwrap_or(u64::MAX);
         let left = most.map_or(size64, |most| most.saturating_sub(gone).min(size64));
-        if left == 0 {
+        if left == 0 || !still() {
             break;
         }
         let rows: Vec<i64> = sqlx::query_scalar(&chosen)
@@ -944,8 +1014,37 @@ async fn chunk<'a>(
     now: i64,
     swept: &mut BTreeMap<&'a str, Swept>,
 ) -> Result<(u64, Duration), Error> {
-    let table = ident(pass.table.name);
     let mut conn = pool.acquire().await?;
+    let done = forget(&mut conn, pass, rows, now).await;
+    if done.is_err() {
+        // The database may have rolled the transaction back under it: a
+        // connection that no longer knows whether it is in one goes.
+        conn.close_on_drop();
+    }
+    let (deleted, held, went) = done?;
+    for (relation, w) in went {
+        let entry = swept.entry(relation).or_insert_with(|| Swept {
+            table: relation.to_owned(),
+            ..Swept::default()
+        });
+        entry.filed += u64::try_from(w.filed).unwrap_or_default();
+        entry.unfiled += u64::try_from(w.lost).unwrap_or_default();
+    }
+    Ok((deleted, held))
+}
+
+/// What went in a chunk: how many of the table's rows, how long it held
+/// the write lock, and per table what went.
+type Forgot<'a> = (u64, Duration, Vec<(&'a str, Went)>);
+
+/// [`chunk`]'s transaction, on `conn`.
+async fn forget<'a>(
+    conn: &mut Conn,
+    pass: &Pass<'a>,
+    rows: &[i64],
+    now: i64,
+) -> Result<Forgot<'a>, Error> {
+    let table = ident(pass.table.name);
     let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE").await?;
     let locked = std::time::Instant::now();
     sqlx::query("INSERT INTO sync_evicting (id) VALUES (1)")
@@ -1054,15 +1153,7 @@ async fn chunk<'a>(
     let held = locked.elapsed();
     #[cfg(test)]
     HELD.lock().unwrap().push(held);
-    for (relation, w) in went {
-        let entry = swept.entry(relation).or_insert_with(|| Swept {
-            table: relation.to_owned(),
-            ..Swept::default()
-        });
-        entry.filed += u64::try_from(w.filed).unwrap_or_default();
-        entry.unfiled += u64::try_from(w.lost).unwrap_or_default();
-    }
-    Ok((deleted, held))
+    Ok((deleted, held, went))
 }
 
 /// Offers each table's rows lost and not taken yet to the host's
