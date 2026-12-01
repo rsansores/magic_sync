@@ -111,5 +111,49 @@ in order. Each lane runs on its own: one whose uplink fails waits out its own
 backoff, and one whose send hangs is given up on after `send_timeout` (30
 seconds unless you set it), while the others go on.
 
+## Keeping its history bounded
+
+A replica's own history — records it writes, which go up and never come
+down — grows for as long as it writes. Nothing deletes a row of it the server
+has not filed: the database refuses (`… is history: a row the server has not
+filed yet is not deleted`), and a row it filed may go, leaving nothing to send.
+To keep a table bounded, declare how much of it the replica keeps, and the
+engine forgets the rest:
+
+```rust,ignore
+{{#include ../../snippets/src/replica.rs:evict}}
+```
+
+> **What happens**: as `run` starts, every `evict_every` (15 minutes unless
+> you set it), when you call `replica.evict_now()`, and when you say storage
+> changed (`replica.set_pressure(Pressure::Critical)`), each table is swept:
+> rows the server filed older than `max_age`, then, while it holds more than
+> `max_rows`, the oldest rows it filed and — for a table whose `room` lets it
+> lose rows — the oldest it has not. Oldest is the order they were inserted
+> in, whatever the replica's clock said. A forgotten row is not a delete:
+> nothing goes up for it, its note goes with it, and so do the records
+> pointing at it whose own policy would take them. Each row the server had not filed
+> is counted, in the same transaction, and offered to your `OnLost` until it
+> takes it; `replica::status` shows what each table forgot, and how far over
+> its cap one is whose `keep` or `room` keeps the rest.
+
+`Room::Filed` is for business data: a row goes only `min_filed_age` after
+the server filed it, so a server restored from a backup older than that has
+not lost the only other copy. `Room::Any` is for telemetry, which may be
+lost; `Room::AnyWhenCritical` keeps what the server has not filed until you
+say storage is critical — your host, which knows what else fills the disk,
+says so. A `keep` condition keeps rows a read of yours takes for what stands
+now (the sales of a cut still open). Only a record not keyed by its replica
+can be declared: one the server sends, or compares with yours, would come
+back; one keyed by its replica sends its deletes.
+
+A sweep forgets rows in transactions of up to 2 000 rows, chosen outside the
+write lock, and lets the lock go between them for as long as it held it: a
+write of yours waits one transaction at most — in WAL mode, which a replica
+that sweeps should use: in another journal mode the reads choosing the rows
+hold writers back too. SQLite reuses the pages it frees; the file does not
+shrink, and does not grow past where it stood. A record pointing at a row
+goes with it only as its own policy would take it.
+
 [`Replica`]: ../api/replica/magic_sync/run/replica/struct.Replica.html
 [`Identity`]: ../api/replica/magic_sync/run/replica/trait.Identity.html

@@ -5127,8 +5127,9 @@ async fn a_held_copy_keeps_each_notes_own_wait(pool: SqlitePool) {
 }
 
 /// A row the replica deleted goes up as its key only for a table keyed by
-/// its replica: history it let go of is not the server's to delete, and its
-/// note is done.
+/// its replica. History it let go of is not the server's to delete: a row
+/// the server filed goes, and leaves no note; one it has not filed is not
+/// deleted at all.
 #[sqlx::test(migrations = false)]
 async fn only_a_table_keyed_by_its_replica_sends_its_deletes(pool: SqlitePool) {
     let w = world(pool).await;
@@ -5144,21 +5145,36 @@ async fn only_a_table_keyed_by_its_replica_sends_its_deletes(pool: SqlitePool) {
         .execute(&w.pool)
         .await
         .unwrap();
-    w.exec("DELETE FROM events; DELETE FROM readings")
-        .await
-        .unwrap();
-    let up = w.up(0, false).await.expect("the deletes");
+    let refused = w.exec("DELETE FROM events").await.unwrap_err();
+    assert!(
+        refused.to_string().contains("not filed yet is not deleted"),
+        "{refused}"
+    );
+    w.exec("DELETE FROM readings").await.unwrap();
+    let up = w.up(0, false).await.expect("the event and the delete");
     let sent: Vec<(&str, usize, usize)> = up
         .tables
         .iter()
         .map(|t| (t.table.as_str(), t.upserts.len(), t.deletes.len()))
         .collect();
-    assert_eq!(sent, [("readings", 0, 1)]);
+    assert_eq!(sent, [("events", 1, 0), ("readings", 0, 1)]);
+    w.receive(
+        &Body::Filed(Filed {
+            uploads: up.uploads,
+        })
+        .encoded(),
+    )
+    .await;
+    assert_eq!(w.count("SELECT count(*) FROM sync_notes").await, 0, "filed");
+    w.exec("DELETE FROM events").await.expect("filed, it goes");
     assert_eq!(
-        w.count("SELECT count(*) FROM sync_notes WHERE relation = 'events'")
-            .await,
+        w.count("SELECT count(*) FROM sync_notes").await,
         0,
-        "done here"
+        "and leaves no note"
+    );
+    assert!(
+        w.up(0, false).await.is_none_or(|up| up.tables.is_empty()),
+        "nothing goes up for it"
     );
 }
 
@@ -5484,6 +5500,7 @@ async fn every_step_of_the_engines_tables_is_as_released(pool: SqlitePool) {
         0x67ab_c07e_2400_1fc0,
         0x7d32_fe37_f7b3_87aa,
         0x9667_d7f0_2dd1_8295,
+        0xdd29_0c03_aadd_1433,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -6109,6 +6126,10 @@ fn a_table_takes_deletes_only_when_keyed_by_its_replica() {
     assert!(!Codec::<()>::json::<Event>(None).takes_deletes());
 }
 
+#[path = "replica_evict_tests.rs"]
+mod evict_tests;
+
+#[cfg(test)]
 #[path = "replica_walk_tests.rs"]
 mod walk;
 

@@ -447,6 +447,7 @@ fn the_worst_that_applies_is_the_standing() {
         refused: Vec::new(),
         set_aside: Vec::new(),
         wishes: Vec::new(),
+        evicted: Vec::new(),
     };
     let wish = |state| HeldWishes {
         table: "screens".into(),
@@ -555,6 +556,7 @@ fn patience_waits_out_a_resend() {
         refused: Vec::new(),
         set_aside: Vec::new(),
         wishes: Vec::new(),
+        evicted: Vec::new(),
     };
     assert_eq!(status.standing(Link::Up, now, hasty), Standing::Synced);
     assert_eq!(
@@ -626,6 +628,7 @@ fn a_server_that_files_is_answering() {
         refused: Vec::new(),
         set_aside: Vec::new(),
         wishes: Vec::new(),
+        evicted: Vec::new(),
     };
     assert_eq!(hot.standing(Link::Up, now, waits()), Standing::Synced);
     let quiet = ReplicaStatus {

@@ -9,9 +9,13 @@ use crate::envelope;
 use crate::wire::Codec;
 
 #[cfg(feature = "sqlite")]
+pub(crate) mod evict;
+#[cfg(feature = "sqlite")]
 mod status;
 #[cfg(feature = "sqlite")]
 pub use crate::wish::WishState;
+#[cfg(feature = "sqlite")]
+pub use evict::{Evict, Evicted, Evictions, Lost, OnLost, Pressure, Room, Swept};
 #[cfg(feature = "sqlite")]
 pub use status::{
     status, HeldWishes, Link, Receiving, Refused, ReplicaStatus, SetAside, Standing, Waits,
@@ -76,6 +80,7 @@ const MIGRATIONS: [&str; crate::REPLICA_SCHEMA_VERSION as usize] = [
     include_str!("../sql/sqlite/3.sql"),
     include_str!("../sql/sqlite/4.sql"),
     include_str!("../sql/sqlite/5.sql"),
+    include_str!("../sql/sqlite/6.sql"),
 ];
 
 /// The engine's step to `version` of its tables on a replica, as one SQL
@@ -116,6 +121,10 @@ struct Trigger {
 ///   engine does not read back (a uuid is a 16-byte blob, an integer an
 ///   integer);
 /// - a record without a version is history: an update of one is refused;
+/// - a record not keyed by its replica — history, versioned or not — sends
+///   no delete: a row of it deleted leaves no note, and one the server has
+///   not filed is not deleted at all, but by the engine forgetting it as an
+///   eviction the host declared allows ([`Evictions`]);
 /// - a row of a table written on both sides begins on the server: an insert
 ///   is refused, so is an update of a column the replica does not own, and a
 ///   delete unless the table is keyed by the replica and the row by this
@@ -225,7 +234,32 @@ fn generated<P: Sync + 'static>(codecs: &[&Codec<P>]) -> Vec<Trigger> {
                     let body = format!("{guard}{renamed}{}", note("NEW"));
                     out.push(noting("UPDATE", "", SETTING_UP, body));
                 }
-                out.push(noting("DELETE", "", "", note("OLD")));
+                if matches!(codec.table.mirror, Mirror::Record) && !codec.takes_deletes() {
+                    // History: a row the server has not filed goes only as
+                    // the engine forgets it, and a row deleted leaves no
+                    // note — nothing goes up for it.
+                    let noted = format!(
+                        "EXISTS (SELECT 1 FROM sync_notes WHERE relation = {} AND row_key = {})",
+                        literal(table),
+                        key("OLD")
+                    );
+                    let why = format!(
+                        "`{table}` is history: a row the server has not filed yet is not deleted \
+                         — declare an eviction for the table (replica::Evictions)"
+                    );
+                    let unfiled = format!(
+                        "{IDENTIFIED} AND NOT EXISTS (SELECT 1 FROM sync_evicting) AND {noted}"
+                    );
+                    out.push(refuse("DELETE", &unfiled, why));
+                    let forget = format!(
+                        "DELETE FROM sync_notes WHERE relation = {} AND row_key = {}; ",
+                        literal(table),
+                        key("OLD")
+                    );
+                    out.push(noting("DELETE", "", "", forget));
+                } else {
+                    out.push(noting("DELETE", "", "", note("OLD")));
+                }
             }
             Mirror::Both => {
                 let why =
@@ -2152,6 +2186,19 @@ async fn filed<P: Sync + 'static>(
         .iter()
         .filter_map(|u| i64::try_from(*u).ok())
         .collect();
+    // When each row of a table an eviction waits on was filed: it waits
+    // from now.
+    sqlx::query(&format!(
+        "INSERT INTO sync_filed (relation, row_key, at) \
+         SELECT relation, row_key, {MILLIS_NOW} FROM sync_notes \
+          WHERE ((upload IN (SELECT value FROM json_each($1)) AND writes = sent) \
+                 OR (prior_upload IN (SELECT value FROM json_each($1)) AND writes = prior_sent)) \
+            AND relation IN (SELECT relation FROM sync_watched) \
+         ON CONFLICT (relation, row_key) DO UPDATE SET at = excluded.at"
+    ))
+    .bind(json(&uploads))
+    .execute(&mut *conn)
+    .await?;
     // A row written again since goes again, re-stated no more: the server
     // took it as it was re-stated, and its later writes are newer (7). What
     // is left of it was written after the upload was made, so it has waited

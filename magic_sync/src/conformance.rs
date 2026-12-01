@@ -196,6 +196,21 @@ pub struct Uplinked {
     pub attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Every message it was handed, taken or not, since last asked.
     pub offered: std::sync::Arc<std::sync::Mutex<Vec<crate::envelope::Up>>>,
+    /// `Some`: it stores and forwards, as a queue the server is out of
+    /// reach of — every message taken waits in it, under a receipt, until
+    /// passed on.
+    pub forwarding: std::sync::Arc<std::sync::Mutex<Option<Forward>>>,
+    /// Every message it took, passed on or held, since last asked.
+    pub accepted: std::sync::Arc<std::sync::Mutex<Vec<crate::envelope::Up>>>,
+}
+
+/// What a store-and-forward uplink holds: each message taken, not passed on
+/// yet, under its receipt, and the next receipt it gives.
+#[cfg(feature = "sqlite")]
+#[derive(Default)]
+pub struct Forward {
+    pub next: u64,
+    pub held: Vec<(u64, Sent)>,
 }
 
 #[cfg(feature = "sqlite")]
@@ -228,13 +243,59 @@ impl crate::run::replica::Uplink for Uplinked {
         {
             return Err(crate::Error::transport(false, "cannot take it"));
         }
+        self.accepted.lock().unwrap().push(up.clone());
+        if let Some(forward) = self.forwarding.lock().unwrap().as_mut() {
+            forward.next += 1;
+            forward.held.push((forward.next, (replica, lane, up)));
+            return Ok(Some(forward.next));
+        }
         self.sent.lock().unwrap().push((replica, lane, up));
         Ok(None)
+    }
+
+    async fn holds(&self, lane: &'static str, receipts: Vec<u64>) -> Option<Vec<u64>> {
+        let forwarding = self.forwarding.lock().unwrap();
+        let forward = forwarding.as_ref()?;
+        Some(
+            receipts
+                .into_iter()
+                .filter(|r| {
+                    forward
+                        .held
+                        .iter()
+                        .any(|(h, (_, l, _))| h == r && *l == lane)
+                })
+                .collect(),
+        )
     }
 }
 
 #[cfg(feature = "sqlite")]
 impl Uplinked {
+    /// Passes on the first `n` messages it holds, when it stores and
+    /// forwards: they are taken.
+    pub fn pass_on(&self, n: usize) {
+        if let Some(forward) = self.forwarding.lock().unwrap().as_mut() {
+            let n = n.min(forward.held.len());
+            let passed: Vec<Sent> = forward.held.drain(..n).map(|(_, sent)| sent).collect();
+            self.sent.lock().unwrap().extend(passed);
+        }
+    }
+
+    /// Loses every message it holds: a queue purged, a disk replaced.
+    pub fn purge(&self) {
+        if let Some(forward) = self.forwarding.lock().unwrap().as_mut() {
+            forward.held.clear();
+        }
+    }
+
+    /// Gives receipts from the first again: a queue made anew.
+    pub fn renumber(&self) {
+        if let Some(forward) = self.forwarding.lock().unwrap().as_mut() {
+            forward.next = 0;
+        }
+    }
+
     /// What went up since last asked.
     pub fn taken(&self) -> Vec<(&'static str, crate::envelope::Up)> {
         self.sent

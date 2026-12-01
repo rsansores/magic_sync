@@ -14,19 +14,28 @@
 //! of this epoch or an earlier one; the host writes, rewrites and deletes its
 //! own rows — receipts, quotes, tags and stickers pointing at the server's,
 //! readings and events written while a message is applied; the uplink fails for a while and for
-//! good; and the power goes, in the middle of a message, of an upload, of a
+//! good, or stores and forwards — holding what it took until it passes it
+//! on, losing what it holds, numbering its receipts anew; the replica
+//! forgets its oldest events as a policy says — any, only those filed, or
+//! any while the host says storage is critical — now and then while a
+//! message is applied; and the power goes, in the middle of a message, of an upload, of a
 //! write, after a send. After every step the replica holds what the
 //! protocol's model of it holds — retired rows let go of once nothing keeps
 //! them, its edits held for as long as the host's writes say they are not
 //! filed — digests what the model holds, confirms nothing it has not told
 //! every refusal of, keeps what it stores bounded, and has lost no write:
-//! each is either still noted or filed with its latest content — and no
-//! message is applied again but for a row at fault. At the end, with the
+//! each is either still noted or filed with its latest content, or an event
+//! it forgot unfiled, which it counted — and no
+//! message is applied again but for a row at fault. An event forgotten never
+//! comes back, leaves no note, and never goes up as a delete; under a policy
+//! that keeps what the server has not filed, none such goes. At the end, with the
 //! faults gone, everything it wrote is filed, once, as it is, and it holds
 //! what the server holds for it, but the rows it said it refused.
 
 use super::*;
+use crate::conformance::Forward;
 use crate::model::{self, Model, Rules};
+use crate::replica::{Evict, Evictions, Pressure, Room};
 use crate::testkit::Walk;
 use std::collections::{BTreeMap, VecDeque};
 
@@ -777,34 +786,77 @@ impl Server {
 
 /// What the host wrote of each task's own column that the server has not
 /// filed, as PROTOCOL.md section 7 says a replica keeps it: per task, how
-/// many writes, and the upload that last carried it with how many it
-/// carried — filed once the server answers that upload, unless written
-/// since.
+/// many writes, and the uploads that carried it — filed once the server
+/// answers that upload, unless written since.
 #[derive(Clone, Default)]
-struct Edits(BTreeMap<Uuid, (u64, Option<(u64, u64)>)>);
+struct Edits(BTreeMap<Uuid, Edit>);
+
+/// One task's edits not filed.
+#[derive(Clone, Default)]
+struct Edit {
+    writes: u64,
+    /// The upload that last carried it, with how many writes; and whether
+    /// the transport took it.
+    last: Option<(u64, u64, bool)>,
+    /// The last copy the transport took before that one, of the same
+    /// writes: its late answer files them too.
+    prior: Option<(u64, u64)>,
+}
 
 impl Edits {
     fn wrote(&mut self, task: Uuid) {
-        self.0.entry(task).or_insert((0, None)).0 += 1;
+        self.0.entry(task).or_default().writes += 1;
     }
 
-    /// `up` was made: what it carries of the tasks goes under its number.
+    /// The tasks `up` carries, by their keys.
+    fn tasks(up: &Up) -> Vec<Uuid> {
+        up.tables
+            .iter()
+            .filter(|t| t.table == "tasks")
+            .flat_map(|t| t.keys.iter().map(|k| k.parts[0].parse().unwrap()))
+            .collect()
+    }
+
+    /// `up` was made: what it carries of the tasks goes under its number —
+    /// a copy of the same writes keeping the last one taken.
     fn carried(&mut self, up: &Up) {
         let Some(number) = up.uploads.first() else {
             return;
         };
-        for part in up.tables.iter().filter(|t| t.table == "tasks") {
-            for key in &part.keys {
-                if let Some((writes, sent)) = self.0.get_mut(&key.parts[0].parse().unwrap()) {
-                    *sent = Some((*number, *writes));
-                }
+        for task in Self::tasks(up) {
+            if let Some(edit) = self.0.get_mut(&task) {
+                edit.prior = match edit.last {
+                    Some((n, carried, true)) if carried == edit.writes => Some((n, carried)),
+                    Some((_, carried, false)) if carried == edit.writes => edit.prior,
+                    _ => None,
+                };
+                edit.last = Some((*number, edit.writes, false));
+            }
+        }
+    }
+
+    /// The transport took `up`.
+    fn took(&mut self, up: &Up) {
+        let Some(number) = up.uploads.first() else {
+            return;
+        };
+        for task in Self::tasks(up) {
+            if let Some(Edit {
+                last: Some((n, _, taken)),
+                ..
+            }) = self.0.get_mut(&task)
+            {
+                *taken |= *n == *number;
             }
         }
     }
 
     fn filed(&mut self, numbers: &[u64]) {
-        self.0.retain(|_, (writes, sent)| {
-            !sent.is_some_and(|(number, carried)| numbers.contains(&number) && carried == *writes)
+        self.0.retain(|_, edit| {
+            let answered = |copy: Option<(u64, u64)>| {
+                copy.is_some_and(|(n, carried)| numbers.contains(&n) && carried == edit.writes)
+            };
+            !(answered(edit.last.map(|(n, c, _)| (n, c))) || answered(edit.prior))
         });
     }
 }
@@ -866,12 +918,109 @@ fn settings() -> Settings {
     }
 }
 
-async fn boot(file: &sqlx::sqlite::SqliteConnectOptions, me: Uuid, uplink: &Uplinked) -> Node {
+/// How many events the replica keeps.
+const EVENTS: u64 = 3;
+
+async fn boot(
+    file: &sqlx::sqlite::SqliteConnectOptions,
+    me: Uuid,
+    uplink: &Uplinked,
+    room: Room,
+) -> Node {
     let pool = SqlitePool::connect_with(file.clone()).await.unwrap();
-    let replica = Replica::new(pool.clone(), walk_codecs(), me, uplink.clone(), settings())
+    let settings = Settings {
+        evict: Evictions::new().table::<Event>(Evict::new(room).max_rows(EVENTS)),
+        ..settings()
+    };
+    let replica = Replica::new(pool.clone(), walk_codecs(), me, uplink.clone(), settings)
         .await
         .unwrap();
     Node { pool, replica }
+}
+
+/// The events the replica holds, by key, and those of them noted.
+async fn events_held(pool: &SqlitePool) -> (BTreeSet<String>, BTreeSet<String>) {
+    let key = "lower(substr(hex(e.id), 1, 8) || '-' || substr(hex(e.id), 9, 4) || '-' || \
+               substr(hex(e.id), 13, 4) || '-' || substr(hex(e.id), 17, 4) || '-' || \
+               substr(hex(e.id), 21))";
+    let rows: Vec<(String, bool)> = sqlx::query_as(&format!(
+        "SELECT {key}, EXISTS (SELECT 1 FROM sync_notes n \
+                                WHERE n.relation = 'events' AND n.row_key = {key}) \
+           FROM events e"
+    ))
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let noted = rows
+        .iter()
+        .filter(|(_, n)| *n)
+        .map(|(k, _)| k.clone())
+        .collect();
+    (rows.into_iter().map(|(k, _)| k).collect(), noted)
+}
+
+/// What the replica says it forgot of its events: filed, and lost.
+async fn events_evicted(pool: &SqlitePool) -> (i64, i64) {
+    sqlx::query_as("SELECT filed, unfiled FROM sync_evicted WHERE relation = 'events'")
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .unwrap_or_default()
+}
+
+/// The events forgotten, as the walk tracks them.
+#[derive(Default)]
+struct Forgot {
+    /// Every event that went.
+    gone: BTreeSet<String>,
+    /// Of those, the ones noted when last seen: lost, or filed on the way.
+    lost: BTreeSet<String>,
+    /// What the replica says it forgot, as the walk expects it.
+    said: (i64, i64),
+}
+
+impl Forgot {
+    /// The replica swept, or swept beside other work: `before` and `noted`
+    /// are what it held before, and what of that it had not filed. Exact
+    /// when nothing else ran: every event that went is counted as it was;
+    /// else an event the server filed meanwhile may go as filed.
+    async fn swept(
+        &mut self,
+        pool: &SqlitePool,
+        (before, noted): (BTreeSet<String>, BTreeSet<String>),
+        keeps_unfiled: bool,
+        alone: bool,
+        at: &str,
+    ) {
+        let (after, _) = events_held(pool).await;
+        let gone: BTreeSet<String> = before.difference(&after).cloned().collect();
+        let lost: BTreeSet<String> = gone.intersection(&noted).cloned().collect();
+        let said = events_evicted(pool).await;
+        let (filed, unfiled) = (said.0 - self.said.0, said.1 - self.said.1);
+        assert_eq!(
+            usize::try_from(filed + unfiled).unwrap(),
+            gone.len(),
+            "{at}: every event that went counted, once"
+        );
+        if alone {
+            assert_eq!(
+                usize::try_from(unfiled).unwrap(),
+                lost.len(),
+                "{at}: lost as they were"
+            );
+        } else {
+            assert!(usize::try_from(unfiled).unwrap() <= lost.len(), "{at}");
+        }
+        if keeps_unfiled {
+            assert_eq!(unfiled, 0, "{at}: an event the server has not filed went");
+            if alone {
+                assert!(lost.is_empty(), "{at}: a noted event went");
+            }
+        }
+        self.said = said;
+        self.gone.extend(gone);
+        self.lost.extend(lost);
+    }
 }
 
 /// Whether the replica made of a message what the model made of it — and
@@ -1140,6 +1289,18 @@ async fn keeps_its_word(pool: &SqlitePool, host: &Host, model: &Model, at: &str)
     let rows = i64::try_from(host.readings.len() + host.events.len() + host.done.len()).unwrap()
         + i64::try_from(BINS).unwrap();
     assert!(notes <= rows, "{at}: {notes} notes of {rows} rows");
+    let orphans = count(
+        pool,
+        "SELECT count(*) FROM sync_notes n WHERE n.relation = 'events' AND NOT EXISTS ( \
+           SELECT 1 FROM events e WHERE n.row_key = lower(substr(hex(e.id), 1, 8) || '-' || \
+             substr(hex(e.id), 9, 4) || '-' || substr(hex(e.id), 13, 4) || '-' || \
+             substr(hex(e.id), 17, 4) || '-' || substr(hex(e.id), 21)))",
+    )
+    .await;
+    assert_eq!(
+        orphans, 0,
+        "{at}: a note of an event the replica no longer holds"
+    );
     let rejections = count(pool, "SELECT count(*) FROM sync_rejections").await;
     assert!(rejections <= i64::try_from(model.rejections.len()).unwrap());
     let named = count(pool, "SELECT count(*) FROM sync_snapshot_keys").await;
@@ -1165,7 +1326,13 @@ async fn keeps_its_word(pool: &SqlitePool, host: &Host, model: &Model, at: &str)
 
 /// No write is lost: each is filed with its latest content, or still noted
 /// to go up; and nothing filed is what the host never wrote.
-async fn loses_no_write(pool: &SqlitePool, host: &Host, server: &Server, at: &str) {
+async fn loses_no_write(
+    pool: &SqlitePool,
+    host: &Host,
+    server: &Server,
+    forgot: &Forgot,
+    at: &str,
+) {
     let noted: BTreeSet<String> = sqlx::query_scalar("SELECT row_key FROM sync_notes")
         .fetch_all(pool)
         .await
@@ -1188,13 +1355,18 @@ async fn loses_no_write(pool: &SqlitePool, host: &Host, server: &Server, at: &st
     for event in &host.events {
         let key = event.clone();
         assert!(
-            noted.contains(&key) || server.events.contains(&key),
+            noted.contains(&key) || server.events.contains(&key) || forgot.lost.contains(&key),
             "{at}: event {key} lost"
         );
     }
     assert!(
         server.events.is_subset(&host.events),
         "{at}: an event never written"
+    );
+    let (held, _) = events_held(pool).await;
+    assert!(
+        held.is_disjoint(&forgot.gone),
+        "{at}: an event forgotten came back"
     );
     let noted_tasks: BTreeSet<String> =
         sqlx::query_scalar("SELECT row_key FROM sync_notes WHERE relation = 'tasks'")
@@ -1221,15 +1393,37 @@ async fn count(pool: &SqlitePool, sql: &str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.expect(sql)
 }
 
-/// One seeded walk.
-async fn walk(pool: SqlitePool, seed: u64) {
+/// One seeded walk: what it forgot of its events, filed and not.
+async fn walk(pool: SqlitePool, seed: u64) -> (i64, i64) {
     let w = world_of(pool, &tables(), Settings::default(), walk_codecs()).await;
     w.exec(BUGS).await.unwrap();
     let file = (*w.pool.connect_options()).clone();
     let (me, uplink) = (w.me, w.uplink.clone());
     drop(w);
     let mut walk = Walk(seed);
-    let mut node = boot(&file, me, &uplink).await;
+    // How the replica forgets its events, and whether its uplink stores
+    // and forwards.
+    let room = [
+        Room::Any,
+        Room::Filed {
+            min_filed_age: std::time::Duration::from_secs(3600),
+        },
+        Room::AnyWhenCritical {
+            min_filed_age: std::time::Duration::from_secs(3600),
+        },
+    ][walk.below(3)];
+    let forwarding = walk.below(2) == 0;
+    if forwarding {
+        *uplink.forwarding.lock().unwrap() = Some(Forward::default());
+    }
+    let mut critical = false;
+    let keeps_unfiled = |critical: bool| match room {
+        Room::Any => false,
+        Room::AnyWhenCritical { .. } => !critical,
+        _ => true,
+    };
+    let mut forgot = Forgot::default();
+    let mut node = boot(&file, me, &uplink, room).await;
     let mut model = Model::default();
     let provisioned = ending(BASE, 0, "provisioned", &[]);
     model.receive(&provisioned, &RULES);
@@ -1276,14 +1470,15 @@ async fn walk(pool: SqlitePool, seed: u64) {
             // replica runs again, and everything unanswered goes again.
             *uplink.refusing.lock().unwrap() = None;
             *uplink.cannot_take.lock().unwrap() = None;
-            node = boot(&file, me, &uplink).await;
+            node = boot(&file, me, &uplink, room).await;
+            critical = false;
         }
         let action = if quiet {
             20 + walk.below(4)
         } else {
-            walk.below(34)
+            walk.below(39)
         };
-        if matches!(action, 6..=9 | 24 | 32) {
+        if matches!(action, 6..=9 | 24 | 32 | 37) {
             copy = None;
         }
         match action {
@@ -1328,7 +1523,8 @@ async fn walk(pool: SqlitePool, seed: u64) {
                     drop(tx);
                     conn.close_on_drop();
                 }
-                node = boot(&file, me, &uplink).await;
+                node = boot(&file, me, &uplink, room).await;
+                critical = false;
             }
             // The host writes a reading, deletes one, records an event,
             // quotes a price, or loses a write to the power.
@@ -1429,12 +1625,21 @@ async fn walk(pool: SqlitePool, seed: u64) {
                 if let (Some(outgoing), 0) = (outgoing, walk.below(2)) {
                     answers.extend(server.file(&outgoing.up, me));
                 }
-                node = boot(&file, me, &uplink).await;
+                node = boot(&file, me, &uplink, room).await;
+                critical = false;
             }
             // Time passes: what was sent and not answered goes again.
             15 => {
                 sqlx::query(
                     "UPDATE sync_notes SET sent_at = '2000-01-01T00:00:00.000Z', due_at = 0 WHERE sent_at IS NOT NULL",
+                )
+                .execute(&node.pool)
+                .await
+                .unwrap();
+                // And what was filed an hour ago or more may go.
+                sqlx::raw_sql(
+                    "UPDATE sync_filed SET at = at - 3600000; \
+                     UPDATE sync_watched SET since = since - 3600000",
                 )
                 .execute(&node.pool)
                 .await
@@ -1470,8 +1675,14 @@ async fn walk(pool: SqlitePool, seed: u64) {
                         || uplink.cannot_take.lock().unwrap().is_some(),
                     "{at}: {went:?}"
                 );
-                for (_, up) in uplink.taken() {
+                if quiet {
+                    uplink.pass_on(usize::MAX);
+                }
+                for up in uplink.accepted.lock().unwrap().drain(..) {
+                    host.edits.took(&up);
                     forgets_what_it_told(&mut model, &up);
+                }
+                for (_, up) in uplink.taken() {
                     answers.extend(server.file(&up, me));
                 }
                 server.answer(&mut walk);
@@ -1527,7 +1738,8 @@ async fn walk(pool: SqlitePool, seed: u64) {
                         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
                     }
                     std::fs::copy(&copy_path, path).unwrap();
-                    node = boot(&file, me, &uplink).await;
+                    node = boot(&file, me, &uplink, room).await;
+                    critical = false;
                     model = copied;
                     host.edits = edits;
                 }
@@ -1651,6 +1863,62 @@ async fn walk(pool: SqlitePool, seed: u64) {
             // The server sends what none sends: too many rows, a row of
             // twenty thousand bytes, a table named past what is kept.
             31 => server.hostile(&mut walk),
+            // The uplink, storing and forwarding, passes on what it holds,
+            // loses it, or numbers its receipts anew.
+            34 => uplink.pass_on(walk.below(4)),
+            35 if walk.below(3) == 0 => uplink.purge(),
+            35 => uplink.renumber(),
+            // The replica forgets its oldest events, as its policy says.
+            36 | 37 => {
+                let before = events_held(&node.pool).await;
+                let swept = node.replica.evict().await.unwrap();
+                forgot
+                    .swept(&node.pool, before, keeps_unfiled(critical), true, &at)
+                    .await;
+                // What went may have kept a retired row of the server's,
+                // let go of now.
+                if swept.iter().any(|s| s.filed + s.unfiled > 0) {
+                    pins(&node.pool, &host.edits, &mut model).await;
+                    model.collect(&RULES);
+                }
+                let left = count(&node.pool, "SELECT count(*) FROM events").await;
+                let over = i64::try_from(swept.iter().map(|s| s.over).sum::<u64>()).unwrap();
+                let cap = i64::try_from(EVENTS).unwrap();
+                assert_eq!(over, (left - cap).max(0), "{at}: over its cap, said");
+                if left > cap {
+                    // Every event left the policy keeps: the server has not
+                    // filed it, or filed it within the hour it waits.
+                    let free = count(
+                        &node.pool,
+                        "SELECT count(*) FROM events e \
+                          WHERE NOT EXISTS (SELECT 1 FROM sync_notes n WHERE n.relation = 'events' \
+                                  AND n.row_key = lower(substr(hex(e.id), 1, 8) || '-' || \
+                                    substr(hex(e.id), 9, 4) || '-' || substr(hex(e.id), 13, 4) \
+                                    || '-' || substr(hex(e.id), 17, 4) || '-' || substr(hex(e.id), 21))) \
+                            AND NOT EXISTS (SELECT 1 FROM sync_filed f WHERE f.relation = 'events' \
+                                  AND f.row_key = lower(substr(hex(e.id), 1, 8) || '-' || \
+                                    substr(hex(e.id), 9, 4) || '-' || substr(hex(e.id), 13, 4) \
+                                    || '-' || substr(hex(e.id), 17, 4) || '-' || substr(hex(e.id), 21)) \
+                                  AND f.at > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) - 3600000) \
+                            AND NOT EXISTS (SELECT 1 FROM sync_watched w WHERE w.relation = 'events' \
+                                  AND w.since > CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) - 3600000)",
+                    )
+                    .await;
+                    assert!(
+                        keeps_unfiled(critical) && free == 0,
+                        "{at}: {left} events, over its cap with {free} it may let go"
+                    );
+                }
+            }
+            // The host says storage is critical, or fine again.
+            38 => {
+                critical = !critical;
+                node.replica.set_pressure(if critical {
+                    Pressure::Critical
+                } else {
+                    Pressure::Normal
+                });
+            }
             // The transport loses the first message of a snapshot.
             27 => {
                 let begins = |bytes: &Vec<u8>| match ToReplica::decode(bytes.as_slice()) {
@@ -1702,10 +1970,41 @@ async fn walk(pool: SqlitePool, seed: u64) {
                                 .unwrap();
                         }
                     };
-                    let ((expected, received), ()) = tokio::join!(
+                    // And forgets events meanwhile, now and then.
+                    let sweeping = walk.below(5) == 0;
+                    let before = if sweeping {
+                        let (mut held, mut noted) = events_held(&node.pool).await;
+                        held.extend(event.map(|id| id.to_string()));
+                        noted.extend(event.map(|id| id.to_string()));
+                        Some((held, noted))
+                    } else {
+                        None
+                    };
+                    let sweep = async {
+                        sweeping
+                            && node
+                                .replica
+                                .evict()
+                                .await
+                                .unwrap()
+                                .iter()
+                                .any(|s| s.filed + s.unfiled > 0)
+                    };
+                    let ((expected, received), (), went) = tokio::join!(
                         deliver(&node, &mut host.edits, &mut model, &bytes, &at),
-                        writing
+                        writing,
+                        sweep
                     );
+                    if let Some(before) = before {
+                        forgot
+                            .swept(&node.pool, before, keeps_unfiled(critical), false, &at)
+                            .await;
+                        copy = None;
+                    }
+                    if went {
+                        pins(&node.pool, &host.edits, &mut model).await;
+                        model.collect(&RULES);
+                    }
                     if let Some((id, value, _)) = during {
                         host.read(format!("{me}|{id}"), value);
                         copy = None;
@@ -1725,7 +2024,7 @@ async fn walk(pool: SqlitePool, seed: u64) {
         }
         holds_what_the_model_holds(&node.pool, &model, &at).await;
         keeps_its_word(&node.pool, &host, &model, &at).await;
-        loses_no_write(&node.pool, &host, &server, &at).await;
+        loses_no_write(&node.pool, &host, &server, &forgot, &at).await;
     }
     // Quiet: everything goes, and is answered, until nothing is left.
     for round in 0..200 {
@@ -1743,8 +2042,12 @@ async fn walk(pool: SqlitePool, seed: u64) {
                 digests_are_the_models(&model, &host.edits, &up, "the end");
             }
         }
-        for (_, up) in uplink.taken() {
+        uplink.pass_on(usize::MAX);
+        for up in uplink.accepted.lock().unwrap().drain(..) {
+            host.edits.took(&up);
             forgets_what_it_told(&mut model, &up);
+        }
+        for (_, up) in uplink.taken() {
             answers.extend(server.file(&up, me));
         }
         server.answer(&mut walk);
@@ -1818,7 +2121,21 @@ async fn walk(pool: SqlitePool, seed: u64) {
         .filter_map(|(k, v)| v.map(|v| (k.clone(), v)))
         .collect();
     assert_eq!(server.readings, latest, "{at}: every reading as it is");
-    assert_eq!(server.events, host.events, "{at}: every event, once");
+    assert!(
+        server.events.is_subset(&host.events),
+        "{at}: an event never written"
+    );
+    assert!(
+        host.events
+            .difference(&server.events)
+            .all(|e| forgot.lost.contains(e)),
+        "{at}: every event, but those forgotten unfiled"
+    );
+    assert_eq!(
+        events_evicted(&node.pool).await,
+        forgot.said,
+        "{at}: every event forgotten, counted"
+    );
     assert_eq!(
         count(&node.pool, "SELECT count(*) FROM sync_leaving").await,
         0,
@@ -1838,6 +2155,7 @@ async fn walk(pool: SqlitePool, seed: u64) {
         server.confirmed,
         applied
     );
+    forgot.said
 }
 
 /// The walk, over seeds enough to meet every fault beside every other.
@@ -1849,6 +2167,7 @@ async fn a_replica_walked_at_random_holds_what_the_protocol_says_and_loses_no_wr
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(8);
+    let mut forgot = (0, 0);
     for seed in 1..=seeds {
         // Each walk on a database of its own.
         let options = (*pool.connect_options())
@@ -1859,10 +2178,20 @@ async fn a_replica_walked_at_random_holds_what_the_protocol_says_and_loses_no_wr
             )
             .create_if_missing(true);
         let walk_pool = SqlitePool::connect_with(options.clone()).await.unwrap();
-        walk(walk_pool, seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)).await;
+        let (filed, lost) = walk(walk_pool, seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)).await;
+        forgot.0 += filed;
+        forgot.1 += lost;
         let path = options.get_filename().to_owned();
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
     }
+    eprintln!(
+        "events forgotten over {seeds} walks: {} filed, {} lost",
+        forgot.0, forgot.1
+    );
+    assert!(
+        forgot.0 > 0 && forgot.1 > 0,
+        "the walks forgot events filed and not: {forgot:?}"
+    );
 }

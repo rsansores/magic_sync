@@ -50,6 +50,27 @@ impl core::marker::Unpin for magic_sync::replica::Link
 impl core::marker::UnsafeUnpin for magic_sync::replica::Link
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::Link
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Link
+#[non_exhaustive] pub enum magic_sync::replica::Pressure
+pub magic_sync::replica::Pressure::Critical
+pub magic_sync::replica::Pressure::Normal
+impl core::clone::Clone for magic_sync::replica::Pressure
+pub fn magic_sync::replica::Pressure::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::replica::Pressure
+impl core::cmp::PartialEq for magic_sync::replica::Pressure
+pub fn magic_sync::replica::Pressure::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::replica::Pressure
+pub fn magic_sync::replica::Pressure::default() -> Self
+impl core::fmt::Debug for magic_sync::replica::Pressure
+pub fn magic_sync::replica::Pressure::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for magic_sync::replica::Pressure
+impl core::marker::StructuralPartialEq for magic_sync::replica::Pressure
+impl core::marker::Freeze for magic_sync::replica::Pressure
+impl core::marker::Send for magic_sync::replica::Pressure
+impl core::marker::Sync for magic_sync::replica::Pressure
+impl core::marker::Unpin for magic_sync::replica::Pressure
+impl core::marker::UnsafeUnpin for magic_sync::replica::Pressure
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::Pressure
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Pressure
 #[non_exhaustive] pub enum magic_sync::replica::Received
 pub magic_sync::replica::Received::AlreadyApplied
 pub magic_sync::replica::Received::Applied(alloc::vec::Vec<magic_sync::replica::Applied>)
@@ -89,6 +110,28 @@ impl core::marker::Unpin for magic_sync::replica::Receiving
 impl core::marker::UnsafeUnpin for magic_sync::replica::Receiving
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::Receiving
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Receiving
+#[non_exhaustive] pub enum magic_sync::replica::Room
+pub magic_sync::replica::Room::Any
+pub magic_sync::replica::Room::AnyWhenCritical
+pub magic_sync::replica::Room::AnyWhenCritical::min_filed_age: core::time::Duration
+pub magic_sync::replica::Room::Filed
+pub magic_sync::replica::Room::Filed::min_filed_age: core::time::Duration
+impl core::clone::Clone for magic_sync::replica::Room
+pub fn magic_sync::replica::Room::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::replica::Room
+impl core::cmp::PartialEq for magic_sync::replica::Room
+pub fn magic_sync::replica::Room::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::replica::Room
+pub fn magic_sync::replica::Room::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for magic_sync::replica::Room
+impl core::marker::StructuralPartialEq for magic_sync::replica::Room
+impl core::marker::Freeze for magic_sync::replica::Room
+impl core::marker::Send for magic_sync::replica::Room
+impl core::marker::Sync for magic_sync::replica::Room
+impl core::marker::Unpin for magic_sync::replica::Room
+impl core::marker::UnsafeUnpin for magic_sync::replica::Room
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::Room
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Room
 #[non_exhaustive] pub enum magic_sync::replica::Standing
 pub magic_sync::replica::Standing::AwaitingFix
 pub magic_sync::replica::Standing::CatchingUp
@@ -178,6 +221,73 @@ impl core::marker::Unpin for magic_sync::replica::Applied
 impl core::marker::UnsafeUnpin for magic_sync::replica::Applied
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::Applied
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Applied
+#[non_exhaustive] pub struct magic_sync::replica::Evict
+pub magic_sync::replica::Evict::keep: core::option::Option<&'static str>
+pub magic_sync::replica::Evict::max_age: core::option::Option<(&'static str, core::time::Duration)>
+pub magic_sync::replica::Evict::max_rows: core::option::Option<u64>
+pub magic_sync::replica::Evict::room: magic_sync::replica::Room
+impl magic_sync::replica::Evict
+pub fn magic_sync::replica::Evict::keep(self, &'static str) -> Self
+pub fn magic_sync::replica::Evict::max_age(self, &'static str, core::time::Duration) -> Self
+pub fn magic_sync::replica::Evict::max_rows(self, u64) -> Self
+pub fn magic_sync::replica::Evict::new(magic_sync::replica::Room) -> Self
+impl core::clone::Clone for magic_sync::replica::Evict
+pub fn magic_sync::replica::Evict::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::replica::Evict
+impl core::cmp::PartialEq for magic_sync::replica::Evict
+pub fn magic_sync::replica::Evict::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::replica::Evict
+pub fn magic_sync::replica::Evict::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::replica::Evict
+impl core::marker::Freeze for magic_sync::replica::Evict
+impl core::marker::Send for magic_sync::replica::Evict
+impl core::marker::Sync for magic_sync::replica::Evict
+impl core::marker::Unpin for magic_sync::replica::Evict
+impl core::marker::UnsafeUnpin for magic_sync::replica::Evict
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::Evict
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Evict
+#[non_exhaustive] pub struct magic_sync::replica::Evicted
+pub magic_sync::replica::Evicted::filed: i64
+pub magic_sync::replica::Evicted::over: i64
+pub magic_sync::replica::Evicted::swept_at: core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
+pub magic_sync::replica::Evicted::table: alloc::string::String
+pub magic_sync::replica::Evicted::unfiled: i64
+pub magic_sync::replica::Evicted::unreported: i64
+impl core::clone::Clone for magic_sync::replica::Evicted
+pub fn magic_sync::replica::Evicted::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::replica::Evicted
+impl core::cmp::PartialEq for magic_sync::replica::Evicted
+pub fn magic_sync::replica::Evicted::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::replica::Evicted
+pub fn magic_sync::replica::Evicted::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::replica::Evicted
+impl serde_core::ser::Serialize for magic_sync::replica::Evicted
+pub fn magic_sync::replica::Evicted::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl core::marker::Freeze for magic_sync::replica::Evicted
+impl core::marker::Send for magic_sync::replica::Evicted
+impl core::marker::Sync for magic_sync::replica::Evicted
+impl core::marker::Unpin for magic_sync::replica::Evicted
+impl core::marker::UnsafeUnpin for magic_sync::replica::Evicted
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::Evicted
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Evicted
+pub struct magic_sync::replica::Evictions
+impl magic_sync::replica::Evictions
+pub fn magic_sync::replica::Evictions::new() -> Self
+pub fn magic_sync::replica::Evictions::on_lost<H: magic_sync::replica::OnLost>(self, H) -> Self
+pub fn magic_sync::replica::Evictions::table<R: magic_sync::row::Row>(self, magic_sync::replica::Evict) -> Self
+impl core::clone::Clone for magic_sync::replica::Evictions
+pub fn magic_sync::replica::Evictions::clone(&self) -> Self
+impl core::default::Default for magic_sync::replica::Evictions
+pub fn magic_sync::replica::Evictions::default() -> Self
+impl core::fmt::Debug for magic_sync::replica::Evictions
+pub fn magic_sync::replica::Evictions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for magic_sync::replica::Evictions
+impl core::marker::Send for magic_sync::replica::Evictions
+impl core::marker::Sync for magic_sync::replica::Evictions
+impl core::marker::Unpin for magic_sync::replica::Evictions
+impl core::marker::UnsafeUnpin for magic_sync::replica::Evictions
+impl !core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::Evictions
+impl !core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Evictions
 #[non_exhaustive] pub struct magic_sync::replica::HeldWishes
 pub magic_sync::replica::HeldWishes::reason: core::option::Option<alloc::string::String>
 pub magic_sync::replica::HeldWishes::rows: i64
@@ -216,6 +326,26 @@ impl core::marker::Unpin for magic_sync::replica::Lane
 impl core::marker::UnsafeUnpin for magic_sync::replica::Lane
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::Lane
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Lane
+#[non_exhaustive] pub struct magic_sync::replica::Lost
+pub magic_sync::replica::Lost::from: chrono::datetime::DateTime<chrono::offset::utc::Utc>
+pub magic_sync::replica::Lost::rows: u64
+pub magic_sync::replica::Lost::table: alloc::string::String
+pub magic_sync::replica::Lost::to: chrono::datetime::DateTime<chrono::offset::utc::Utc>
+impl core::clone::Clone for magic_sync::replica::Lost
+pub fn magic_sync::replica::Lost::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::replica::Lost
+impl core::cmp::PartialEq for magic_sync::replica::Lost
+pub fn magic_sync::replica::Lost::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::replica::Lost
+pub fn magic_sync::replica::Lost::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::replica::Lost
+impl core::marker::Freeze for magic_sync::replica::Lost
+impl core::marker::Send for magic_sync::replica::Lost
+impl core::marker::Sync for magic_sync::replica::Lost
+impl core::marker::Unpin for magic_sync::replica::Lost
+impl core::marker::UnsafeUnpin for magic_sync::replica::Lost
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::Lost
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Lost
 #[non_exhaustive] pub struct magic_sync::replica::Outbox
 pub magic_sync::replica::Outbox::keepalive_every: core::time::Duration
 pub magic_sync::replica::Outbox::limits: magic_sync::envelope::Limits
@@ -259,6 +389,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::Refused
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Refused
 #[non_exhaustive] pub struct magic_sync::replica::ReplicaStatus
 pub magic_sync::replica::ReplicaStatus::applied_at: core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
+pub magic_sync::replica::ReplicaStatus::evicted: alloc::vec::Vec<magic_sync::replica::Evicted>
 pub magic_sync::replica::ReplicaStatus::filed_at: core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
 pub magic_sync::replica::ReplicaStatus::heard_at: core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
 pub magic_sync::replica::ReplicaStatus::receiving: magic_sync::replica::Receiving
@@ -310,6 +441,28 @@ impl core::marker::Unpin for magic_sync::replica::SetAside
 impl core::marker::UnsafeUnpin for magic_sync::replica::SetAside
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::SetAside
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::SetAside
+#[non_exhaustive] pub struct magic_sync::replica::Swept
+pub magic_sync::replica::Swept::filed: u64
+pub magic_sync::replica::Swept::over: u64
+pub magic_sync::replica::Swept::table: alloc::string::String
+pub magic_sync::replica::Swept::unfiled: u64
+impl core::clone::Clone for magic_sync::replica::Swept
+pub fn magic_sync::replica::Swept::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::replica::Swept
+impl core::cmp::PartialEq for magic_sync::replica::Swept
+pub fn magic_sync::replica::Swept::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::replica::Swept
+pub fn magic_sync::replica::Swept::default() -> Self
+impl core::fmt::Debug for magic_sync::replica::Swept
+pub fn magic_sync::replica::Swept::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::replica::Swept
+impl core::marker::Freeze for magic_sync::replica::Swept
+impl core::marker::Send for magic_sync::replica::Swept
+impl core::marker::Sync for magic_sync::replica::Swept
+impl core::marker::Unpin for magic_sync::replica::Swept
+impl core::marker::UnsafeUnpin for magic_sync::replica::Swept
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::Swept
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Swept
 #[non_exhaustive] pub struct magic_sync::replica::UpProgress
 pub magic_sync::replica::UpProgress::oldest_at: core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
 pub magic_sync::replica::UpProgress::set_aside: i64
@@ -356,6 +509,8 @@ impl core::marker::Unpin for magic_sync::replica::Waits
 impl core::marker::UnsafeUnpin for magic_sync::replica::Waits
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::replica::Waits
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Waits
+pub trait magic_sync::replica::OnLost: core::marker::Send + core::marker::Sync + 'static
+pub fn magic_sync::replica::OnLost::lost<'a>(&'a self, &'a mut magic_sync::Conn, magic_sync::replica::Lost) -> impl core::future::future::Future<Output = core::result::Result<(), magic_sync::Error>> + core::marker::Send + 'a
 pub async fn magic_sync::replica::check<P: core::marker::Sync + 'static>(&mut magic_sync::Conn, &[magic_sync::wire::Codec<P>]) -> core::result::Result<(), magic_sync::Error>
 pub async fn magic_sync::replica::install<P: core::marker::Sync + 'static>(&mut magic_sync::Conn, &[magic_sync::wire::Codec<P>]) -> core::result::Result<(), magic_sync::Error>
 pub fn magic_sync::replica::migration(i32) -> core::option::Option<alloc::string::String>
@@ -558,11 +713,14 @@ impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::run::replica::Direc
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::run::replica::Direct
 pub struct magic_sync::run::replica::Replica<P: 'static, I: magic_sync::run::replica::Identity, U: magic_sync::run::replica::Uplink>
 impl<P: core::marker::Sync + 'static, I: magic_sync::run::replica::Identity, U: magic_sync::run::replica::Uplink> magic_sync::run::replica::Replica<P, I, U>
+pub async fn magic_sync::run::replica::Replica<P, I, U>::evict(&self) -> core::result::Result<alloc::vec::Vec<magic_sync::replica::Swept>, magic_sync::Error>
+pub fn magic_sync::run::replica::Replica<P, I, U>::evict_now(&self)
 pub async fn magic_sync::run::replica::Replica<P, I, U>::new(sqlx_sqlite::SqlitePool, alloc::vec::Vec<magic_sync::wire::Codec<P>>, I, U, magic_sync::run::replica::Settings) -> core::result::Result<Self, magic_sync::Error>
 pub fn magic_sync::run::replica::Replica<P, I, U>::nudge(&self)
 pub fn magic_sync::run::replica::Replica<P, I, U>::offer_wishes(&self)
 pub async fn magic_sync::run::replica::Replica<P, I, U>::receive(&self, &[u8]) -> core::result::Result<magic_sync::replica::Received, magic_sync::Error>
 pub async fn magic_sync::run::replica::Replica<P, I, U>::run(&self, impl core::future::future::Future<Output = ()>)
+pub fn magic_sync::run::replica::Replica<P, I, U>::set_pressure(&self, magic_sync::replica::Pressure)
 impl<P: 'static, I: magic_sync::run::replica::Identity, U: magic_sync::run::replica::Uplink> core::fmt::Debug for magic_sync::run::replica::Replica<P, I, U>
 pub fn magic_sync::run::replica::Replica<P, I, U>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 impl<P, I, U> !core::marker::Freeze for magic_sync::run::replica::Replica<P, I, U>
@@ -576,6 +734,8 @@ impl<P, I, U> !core::panic::unwind_safe::UnwindSafe for magic_sync::run::replica
 pub magic_sync::run::replica::Settings::backoff: magic_sync::run::Backoff
 pub magic_sync::run::replica::Settings::digests_every: core::time::Duration
 pub magic_sync::run::replica::Settings::digests_first: core::time::Duration
+pub magic_sync::run::replica::Settings::evict: magic_sync::replica::Evictions
+pub magic_sync::run::replica::Settings::evict_every: core::time::Duration
 pub magic_sync::run::replica::Settings::idle: core::time::Duration
 pub magic_sync::run::replica::Settings::inbound: magic_sync::envelope::Limits
 pub magic_sync::run::replica::Settings::lanes: alloc::vec::Vec<magic_sync::replica::Lane>

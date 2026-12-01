@@ -465,7 +465,7 @@ impl Model {
     /// Lets go of the rows it retired that nothing keeps any more, as it
     /// would let go of them on a delete (4.3) — after every message it
     /// applies — and says nothing of one it cannot.
-    fn collect(&mut self, rules: &Rules) {
+    pub(crate) fn collect(&mut self, rules: &Rules) {
         let retired: Vec<Row> = self.retired.keys().cloned().collect();
         let rejected = self.rejections.clone();
         self.letting_go(retired, rules);
