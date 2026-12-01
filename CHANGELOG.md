@@ -2,8 +2,54 @@
 
 ## Unreleased
 
-Schemas: server 5 (unchanged), replica 5. Protocol 1 (unchanged). Dashboard
+Schemas: server 5 (unchanged), replica 6. Protocol 1 (unchanged). Dashboard
 contract 2 (unchanged).
+
+- **A replica forgets what it no longer needs of its own history.** A
+  record a replica writes and the server files — positions, events, sales —
+  grew for as long as the replica wrote, and a host that deleted old rows
+  itself left each one's note behind (counted as unsent for good) and could
+  delete a row the server had not filed. Now a host declares, per table,
+  how much the replica keeps — `Settings::evict`, an `Evictions` of `Evict`
+  policies: `max_rows`, `max_age` (by a time column, for rows the server
+  filed only), a `keep` condition, and which rows may go (`Room::Filed {
+  min_filed_age }` — only rows the server filed that long ago, for business
+  data; `Room::Any` — the oldest the server has not filed too, for
+  telemetry; `Room::AnyWhenCritical` — as `Filed` until the host says
+  storage is critical, `Replica::set_pressure(Pressure::Critical)`). The
+  replica sweeps as `run` starts, every `evict_every` (15 minutes), on
+  `Replica::evict_now`, on a change of pressure, and on `Replica::evict`,
+  which waits for it: oldest first in the order rows were inserted, never
+  by the clock; in chunks of at most 2 000 rows chosen outside the write
+  lock, each its own transaction, the lock let go between them for as long
+  as it was held — a host's write waits one chunk at most. A row forgotten
+  is not a delete: nothing goes up for it, its note goes with it, and the
+  records pointing at it go with it when they would go too; a row of the
+  server's only they kept is let go of. Each row the server had not filed
+  is counted in the same transaction and offered to the host's `OnLost`
+  (`Evictions::on_lost`), which records it in the engine's transaction:
+  taken once. `replica::status` shows what each table forgot (`evicted`),
+  and how far over its cap one is whose policy keeps the rest. Only a
+  record not keyed by its replica can be declared — nothing the server
+  sends or compares, so nothing forgotten comes back, and nothing whose
+  deletes go up — and `Replica::new` refuses any other, a table without
+  rowid, a policy with no bound, an age column the table lacks and a `keep`
+  that does not run.
+  **Breaking: history the server has not filed is not deleted.** A record
+  not keyed by its replica refuses a delete (an `INSERT OR REPLACE` over one
+  included) of a row whose note the server has not answered once the
+  replica knows which it is, and a row deleted leaves no note — the
+  triggers change: a host with migrations runs `replica::triggers`' script
+  again. `Replica::new` forgets, once, the notes an earlier build left of
+  history rows deleted since.
+  Replica schema step 6: `sync_evicting`, `sync_evicted`, `sync_watched`,
+  `sync_filed` and `sync_orphans_cleared`; a host with migrations runs
+  `replica::migration(6)` before the triggers' script, in the same
+  migration.
+  API: `replica::{Evict, Evictions, Room, Pressure, Lost, OnLost, Swept,
+  Evicted}`, `replica::ReplicaStatus::evicted`, `run::replica::Settings::{evict,
+  evict_every}`, `run::replica::Replica::{evict, evict_now, set_pressure}`
+  (replica).
 
 - **One copy of each row in a store-and-forward transport.** A replica whose
   uplink takes messages while the server is out of reach — a local queue —

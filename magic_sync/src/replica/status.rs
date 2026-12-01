@@ -54,6 +54,11 @@ pub struct ReplicaStatus {
     /// The settings the server wished that the replica has not carried out,
     /// per table and answer; those carried out are not counted.
     pub wishes: Vec<HeldWishes>,
+    /// What the replica forgot of its own history, per table its evictions
+    /// swept: rows the server filed, rows it had not (lost), and rows over
+    /// a cap its policy keeps ([`Evictions`](super::Evictions)). The rows
+    /// forgotten are in no count of `up`.
+    pub evicted: Vec<super::Evicted>,
 }
 
 /// Where a replica stands in what the server sends it.
@@ -387,6 +392,7 @@ pub async fn status(conn: &mut Conn) -> Result<ReplicaStatus, Error> {
         }
     }
     wishes.sort_by(|a, b| (&a.table, a.state).cmp(&(&b.table, b.state)));
+    let evicted = super::evict::evicted(conn).await?;
     let at = |ms: Option<i64>| ms.and_then(DateTime::from_timestamp_millis);
     Ok(ReplicaStatus {
         replica,
@@ -401,5 +407,6 @@ pub async fn status(conn: &mut Conn) -> Result<ReplicaStatus, Error> {
         refused,
         set_aside,
         wishes,
+        evicted,
     })
 }

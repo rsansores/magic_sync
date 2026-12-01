@@ -203,7 +203,7 @@ pub const SERVER_SCHEMA_VERSION: i32 = 5;
 /// run against a database that installed another. It counts the replica's own
 /// steps (`replica::migration`), independent of the server's version.
 #[cfg(feature = "sqlite")]
-pub const REPLICA_SCHEMA_VERSION: i32 = 5;
+pub const REPLICA_SCHEMA_VERSION: i32 = 6;
 
 /// How long a row a replica wrote may wait before it is behind, unless a
 /// host says otherwise: the server's `Settings::behind_after`, and the

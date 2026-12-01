@@ -3,6 +3,19 @@
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+// ANCHOR: position
+/// Where a register stood, now and then: history it writes, which may be
+/// lost when there is no room for it.
+#[derive(sqlx::FromRow, Clone, magic_sync::Row)]
+#[row(table = "positions", schema = "shop", mirror = "record")]
+pub struct Position {
+    pub id: Uuid,
+    pub micro_lat: i64,
+    pub micro_lon: i64,
+    pub taken_at: DateTime<Utc>,
+}
+// ANCHOR_END: position
+
 // ANCHOR: follows
 /// A product's nutrition facts: wherever the product goes.
 #[derive(sqlx::FromRow, Clone, magic_sync::Row)]

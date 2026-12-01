@@ -6,7 +6,7 @@
 //! acknowledging it to the transport only once that returned `Ok`.
 
 use crate::envelope::Limits;
-use crate::replica::{self, Care, Lane, Outbox, Received, Stop};
+use crate::replica::{self, Care, Evictions, Lane, Outbox, Pressure, Received, Stop, Swept};
 use crate::run::Backoff;
 use crate::wire::Codec;
 pub use crate::wish::{CarryOut, Direct, Outcome, Wish, Wishes};
@@ -141,6 +141,13 @@ pub struct Settings {
     /// How long a handler has to carry a wish out: one that takes longer
     /// has the wish wait, and offered again.
     pub wishes_timeout: Duration,
+    /// What the replica forgets of its own history, table by table: nothing
+    /// by default. Swept as [`Replica::run`] starts, every `evict_every`,
+    /// whenever the host asks ([`Replica::evict_now`]), and when it says
+    /// storage changed ([`Replica::set_pressure`]).
+    pub evict: Evictions,
+    /// How often the evictions are swept.
+    pub evict_every: Duration,
 }
 
 impl Default for Settings {
@@ -157,6 +164,8 @@ impl Default for Settings {
             wishes: Wishes::new(),
             wishes_every: Duration::from_secs(60),
             wishes_timeout: Duration::from_secs(60),
+            evict: Evictions::new(),
+            evict_every: Duration::from_secs(15 * 60),
         }
     }
 }
@@ -222,6 +231,12 @@ pub struct Replica<P: 'static, I: Identity, U: Uplink> {
     /// Per lane, how many turns in a row the uplink did not say in time
     /// what it holds.
     silent: Vec<AtomicUsize>,
+    /// Whether the host says storage is critical.
+    critical: AtomicBool,
+    /// A sweep of the evictions is asked for.
+    sweep: Notify,
+    /// One sweep at a time.
+    sweeping: tokio::sync::Mutex<()>,
     /// How many times a message was applied again, with more care, since
     /// this replica began: each a row at fault, or a cost of nothing.
     #[cfg(test)]
@@ -272,6 +287,7 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
             ("digests_every", settings.digests_every),
             ("wishes_every", settings.wishes_every),
             ("wishes_timeout", settings.wishes_timeout),
+            ("evict_every", settings.evict_every),
             ("outbox.resend_after", settings.outbox.resend_after),
             ("outbox.keepalive_every", settings.outbox.keepalive_every),
         ];
@@ -303,6 +319,7 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
         }
         let mut conn = pool.acquire().await?;
         replica::checked(&mut conn, &codecs.iter().collect::<Vec<_>>()).await?;
+        replica::evict::check(&mut conn, &codecs, &settings.evict).await?;
         let offered = replica::retry_set_aside(&mut conn).await?;
         if offered > 0 {
             tracing::info!(offered, "sync: writes set aside go up again");
@@ -312,6 +329,8 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
             replica::identified(&mut conn, id).await?;
         }
         drop(conn);
+        replica::evict::watch(&pool, &codecs, &settings.evict).await?;
+        replica::evict::clear_orphans(&pool, &codecs).await?;
         Ok(Replica {
             pool,
             codecs,
@@ -325,6 +344,9 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
                 .collect(),
             skips: settings.lanes.iter().map(|_| AtomicUsize::new(0)).collect(),
             silent: settings.lanes.iter().map(|_| AtomicUsize::new(0)).collect(),
+            critical: AtomicBool::new(false),
+            sweep: Notify::new(),
+            sweeping: tokio::sync::Mutex::new(()),
             wake: settings.lanes.iter().map(|_| Notify::new()).collect(),
             offer: Notify::new(),
             running: AtomicBool::new(false),
@@ -488,6 +510,80 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
         }
     }
 
+    /// Sweeps the evictions now ([`Settings::evict`]), rather than at
+    /// `evict_every`: while [`Replica::run`] runs.
+    pub fn evict_now(&self) {
+        self.sweep.notify_one();
+    }
+
+    /// What the host says of the storage the database lives on: while
+    /// [`Pressure::Critical`], a table whose eviction says
+    /// [`Room::AnyWhenCritical`](replica::Room::AnyWhenCritical) lets rows
+    /// the server has not filed go too. A change sweeps at once, while
+    /// [`Replica::run`] runs.
+    pub fn set_pressure(&self, pressure: Pressure) {
+        let critical = matches!(pressure, Pressure::Critical);
+        if self.critical.swap(critical, Ordering::AcqRel) != critical {
+            self.evict_now();
+        }
+    }
+
+    /// Sweeps the evictions now, and waits for it: one sweep at a time — a
+    /// second waits for the first. Each table's policies, children before
+    /// parents, in chunks of a transaction each; then the retired rows only
+    /// rows forgotten kept are let go of, and the host is offered what was
+    /// lost ([`OnLost`](replica::OnLost)). Answers what went of each table
+    /// swept.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Database`] when the database fails: what went before stays
+    /// gone, counted. A table whose rows the database refuses to let go —
+    /// a host's trigger, a key the engine did not see — is logged and kept
+    /// as it is, and the rest are swept.
+    pub async fn evict(&self) -> Result<Vec<Swept>, Error> {
+        let _one = self.sweeping.lock().await;
+        let pressure = if self.critical.load(Ordering::Acquire) {
+            Pressure::Critical
+        } else {
+            Pressure::Normal
+        };
+        let swept =
+            replica::evict::sweep(&self.pool, &self.codecs, &self.settings.evict, pressure).await?;
+        if swept.iter().any(|s| s.filed + s.unfiled > 0) {
+            if let Err(e) = replica::collect(&self.pool, &self.codecs).await {
+                tracing::warn!("sync: retired rows nothing keeps stay, until the next sweep: {e}");
+            }
+        }
+        replica::evict::report(&self.pool, &self.settings.evict).await?;
+        Ok(swept)
+    }
+
+    /// The evictions' loop, until `stopped`: at start, every
+    /// `evict_every`, and whenever asked. A sweep under way when it stops is
+    /// dropped mid-chunk: that chunk is rolled back, the ones before stay.
+    async fn sweeper(&self, mut stopped: watch::Receiver<bool>) {
+        if self.settings.evict.is_empty() {
+            return;
+        }
+        while !*stopped.borrow() {
+            let swept = tokio::select! {
+                biased;
+                _ = stopped.wait_for(|stop| *stop) => return,
+                swept = self.evict() => swept,
+            };
+            if let Err(e) = swept {
+                tracing::warn!("sync: the evictions were not swept, and are again later: {e}");
+            }
+            tokio::select! {
+                biased;
+                _ = stopped.wait_for(|stop| *stop) => return,
+                () = self.sweep.notified() => {}
+                () = tokio::time::sleep(self.settings.evict_every) => {}
+            }
+        }
+    }
+
     /// Wakes every lane now rather than at its next turn — but one waiting
     /// out a failure: for a host that just wrote something it wants to see
     /// go up.
@@ -497,8 +593,8 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
         }
     }
 
-    /// Sends up what the replica has to say, and offers the wishes of its
-    /// settings to their handlers, until `shutdown` resolves, finishing what
+    /// Sends up what the replica has to say, offers the wishes of its
+    /// settings to their handlers, and sweeps its evictions, until `shutdown` resolves, finishing what
     /// it is sending. Each lane runs on its own: one whose
     /// uplink fails, or hangs (for `send_timeout` at most), waits out its own
     /// backoff while the others go on; one with more to say goes again at
@@ -514,7 +610,10 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
         let mut lanes: Vec<Option<Pin<Box<dyn Future<Output = ()> + Send + '_>>>> =
             (0..self.settings.lanes.len())
                 .map(|lane| Some(Box::pin(self.lane(lane, stopped.clone())) as Pin<Box<_>>))
-                .chain([Some(Box::pin(self.wishes(stopped.clone())) as Pin<Box<_>>)])
+                .chain([
+                    Some(Box::pin(self.wishes(stopped.clone())) as Pin<Box<_>>),
+                    Some(Box::pin(self.sweeper(stopped.clone())) as Pin<Box<_>>),
+                ])
                 .collect();
         let all = std::future::poll_fn(|cx| {
             for lane in &mut lanes {

@@ -575,6 +575,16 @@ For a table the replica writes and the server mirrors:
    month would leave thousands of each row. A replica that cannot tell
    should wait longer each time it sends the same rows again unanswered.
 
+A replica **may** forget rows of its own history — a record not keyed by
+the replica, whose deletes do not go up — to keep its storage bounded: the
+row and its note together, sending nothing for it. A row the server has not
+filed is then lost, and a replica **should** count it where whoever stands
+at it can see; one the server filed is still the server's. It **must not**
+forget a row of a table the server sends it, nor of its settings and answers
+to wishes: those the server compares with what it holds (section 8), and a
+row missing would be sent again, and again. A delete of a history row is
+never noted.
+
 A replica **may** say what it wrote and the server has not filed yet, in
 `Up.backlog`: per table, rows not sent yet (`unsent`), rows sent and not
 yet `Filed` (`unfiled`), and rows set aside (`set_aside`), and how long ago
@@ -770,6 +780,10 @@ A replica implementation is complete when:
       are within the transport's limit, gives every send a fresh random
       number, and forgets on `Filed` only the notes that send carried, as it
       carried them;
+- [ ] if it forgets rows of its own history: only of records not keyed by
+      it, never of a table the server sends or compares, each with its note,
+      sending nothing for it, and counting the rows the server had not filed
+      (section 7, optional);
 - [ ] it reports digests with the fingerprint above (optional, recommended);
 - [ ] it says its backlog when it changes, what the `Up` carries left out,
       with the age of each table's oldest row (optional, recommended);
