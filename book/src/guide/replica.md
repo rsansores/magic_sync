@@ -85,7 +85,11 @@ screen would refresh when products arrived.
 > they are *now* (a receipt edited twice goes up once), the rows it could not
 > take, the last message it applied, and its fingerprints. Once the uplink took
 > it, that is recorded; a receipt is forgotten only when the server says it
-> filed it, and sent again if the server never answers. When the uplink fails
+> filed it, and sent again if the server never answers — unless your uplink
+> says it still holds the copy: one that stores and forwards (a local queue)
+> returns a receipt from `send` and answers `holds`, so a register offline for
+> a month leaves one copy of each row in it, not one every ten minutes. The
+> shop's POST is answered once filed, so it returns no receipt. When the uplink fails
 > for a while, it backs off and tries again; nothing is lost. When it refuses a
 > message for good, the rows it carried are set aside, counted in the backlog,
 > until the replica runs again with a build that may send them.

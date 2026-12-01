@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+Schemas: server 5 (unchanged), replica 5. Protocol 1 (unchanged). Dashboard
+contract 2 (unchanged).
+
+- **One copy of each row in a store-and-forward transport.** A replica whose
+  uplink takes messages while the server is out of reach — a local queue —
+  sent every row the server had not answered again every `resend_after`, so
+  a month offline left thousands of copies of each one to drain on
+  reconnect. `Uplink::send` now answers the transport's receipt for the
+  message (`Ok(Some(receipt))`, or `Ok(None)` when it gives none), and
+  `Uplink::holds(lane, receipts)` — `None` by default — which of them it
+  still holds. A copy due to go again that the transport still holds waits:
+  one copy per row, however long offline. One it no longer holds — passed on,
+  or lost to a purge — goes again. A copy the server does not answer waits
+  twice as long each time it goes again as it was, up to the new
+  `Outbox::resend_at_most` (6 hours by default; `Replica::new` refuses it
+  under `resend_after`), which bounds the copies of a transport that cannot
+  tell. And the answer to the copy before the last forgets the note too,
+  unless the row was written since, so a late answer is not wasted. A
+  transport must never say it holds a message it lost: that copy would wait
+  for good.
+  Breaking: an `Uplink` returns `Ok(None)` where it returned `Ok(())`.
+  Replica schema step 5: `sync_notes` gains `receipt`, `resends`, `due_at`,
+  `prior_upload` and `prior_sent`; a note sent before it goes again
+  `resend_after` after its last send, as before. A host with migrations runs
+  `replica::migration(5)`.
+  API: `run::replica::Uplink::{send, holds}`, `replica::Outbox::resend_at_most`
+  (replica).
+
 ## 0.5.4 — 2026-11-27
 
 Schemas: server 5, replica 4 (unchanged). Protocol 1 (unchanged). Dashboard

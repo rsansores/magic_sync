@@ -205,7 +205,7 @@ impl crate::run::replica::Uplink for Uplinked {
         replica: Uuid,
         lane: &'static str,
         message: Vec<u8>,
-    ) -> Result<(), crate::Error> {
+    ) -> Result<Option<u64>, crate::Error> {
         use prost::Message as _;
         self.attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -229,7 +229,7 @@ impl crate::run::replica::Uplink for Uplinked {
             return Err(crate::Error::transport(false, "cannot take it"));
         }
         self.sent.lock().unwrap().push((replica, lane, up));
-        Ok(())
+        Ok(None)
     }
 }
 

@@ -220,6 +220,7 @@ impl core::panic::unwind_safe::UnwindSafe for magic_sync::replica::Lane
 pub magic_sync::replica::Outbox::keepalive_every: core::time::Duration
 pub magic_sync::replica::Outbox::limits: magic_sync::envelope::Limits
 pub magic_sync::replica::Outbox::resend_after: core::time::Duration
+pub magic_sync::replica::Outbox::resend_at_most: core::time::Duration
 impl core::clone::Clone for magic_sync::replica::Outbox
 pub fn magic_sync::replica::Outbox::clone(&self) -> Self
 impl core::default::Default for magic_sync::replica::Outbox
@@ -641,7 +642,8 @@ pub fn magic_sync::run::replica::Identity::id(&self, &mut magic_sync::Conn) -> i
 impl magic_sync::run::replica::Identity for uuid::Uuid
 pub async fn uuid::Uuid::id(&self, &mut magic_sync::Conn) -> core::result::Result<core::option::Option<uuid::Uuid>, magic_sync::Error>
 pub trait magic_sync::run::replica::Uplink: core::marker::Send + core::marker::Sync + 'static
-pub fn magic_sync::run::replica::Uplink::send(&self, uuid::Uuid, &'static str, alloc::vec::Vec<u8>) -> impl core::future::future::Future<Output = core::result::Result<(), magic_sync::Error>> + core::marker::Send
+pub fn magic_sync::run::replica::Uplink::holds(&self, &'static str, alloc::vec::Vec<u64>) -> impl core::future::future::Future<Output = core::option::Option<alloc::vec::Vec<u64>>> + core::marker::Send
+pub fn magic_sync::run::replica::Uplink::send(&self, uuid::Uuid, &'static str, alloc::vec::Vec<u8>) -> impl core::future::future::Future<Output = core::result::Result<core::option::Option<u64>, magic_sync::Error>> + core::marker::Send
 #[non_exhaustive] pub struct magic_sync::run::Backoff
 pub magic_sync::run::Backoff::first: core::time::Duration
 pub magic_sync::run::Backoff::max: core::time::Duration
