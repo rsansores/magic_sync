@@ -75,7 +75,9 @@ contract 2 (unchanged: fields added).
   half a second apart.
   **Behaviour: a host's test that files digests and expects the comparison
   done** — a replica provisioned again — calls `Server::compare_now`
-  first, as it calls `Server::pass_now` for a pass. The comparison holds a
+  first, as it calls `Server::pass_now` for a pass; so does a host that
+  drives the relay with `pass_now` rather than `Server::run`, which no
+  longer compares anything when an upload is filed. The comparison holds a
   connection of the server's pool while it runs, beside the passes'.
   Server schema step 7: `sync.digests`, and `sync.replicas.compare_failed_at`,
   `compare_failure` and `held_changes`; a host with migrations runs

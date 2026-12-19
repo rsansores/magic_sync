@@ -15,6 +15,8 @@ CREATE TABLE sync.digests (
     held_changes BIGINT      NOT NULL
 );
 
+CREATE INDEX digests_waiting ON sync.digests (received_at);
+
 COMMENT ON TABLE sync.digests IS
     'Digests a replica sent, waiting to be compared with what the server records it holding: '
     'the latest of each replica, kept while they are due. Gone once compared, or once the '

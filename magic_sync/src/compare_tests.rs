@@ -229,6 +229,13 @@ async fn digests_the_server_or_the_replica_moved_on_from_are_not_compared(pool: 
     .unwrap();
     assert!(differ.is_empty(), "not compared: {differ:?}");
     assert_eq!(world.count(RESYNCS).await, 0);
+    assert_eq!(
+        world
+            .count("SELECT count(*) FROM sync.replicas WHERE compared_at IS NOT NULL")
+            .await,
+        0,
+        "nor counted compared: its next digests are taken"
+    );
 
     // A later upload that refused a row it held, filed first.
     world.acknowledge(a, world.last_sent(a).await).await;
@@ -421,6 +428,22 @@ async fn answers_are_not_compared_while_a_wish_changes(pool: crate::DbPool) {
         "withdrawn: not compared"
     );
     assert_eq!(world.count(RESYNCS).await, 0);
+    // A change the planner set aside is not on its way.
+    sqlx::query("UPDATE sync.notes SET parked_at = now() WHERE done_at IS NULL")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        compared(model.digests(&[])).await,
+        Some(vec![crate::wish::TABLE.to_owned()]),
+        "parked: compared"
+    );
+    sqlx::raw_sql(
+        "UPDATE sync.notes SET parked_at = NULL; UPDATE sync.replicas SET drifted_at = NULL",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
 
     world.desire(super::wishes::screen(a, 80), None).await;
     world.catch_up(a, &mut model).await;
