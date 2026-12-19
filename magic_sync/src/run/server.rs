@@ -812,8 +812,9 @@ impl<S: Senders, T: Transport> Server<S, T> {
 
     /// Fingerprints rows sent before the engine kept their fingerprints
     /// ([`crate::baseline`]), as the relay holding `lock`: a batch per
-    /// transaction, for [`BASELINE_SLICE`] at most, so a pass waits no longer
-    /// than that. Answers how many held rows it went past, and whether the
+    /// transaction, another only while it would end within
+    /// [`BASELINE_SLICE`] at the pace of the longest so far, so a pass waits
+    /// no longer than that, or one batch when a batch takes longer. Answers how many held rows it went past, and whether the
     /// sweep is over — nothing left to do until another begins; a failure
     /// is logged, and the next slice takes the same batch again.
     async fn baseline(&self, lock: &mut Lock) -> (usize, bool) {
@@ -821,7 +822,11 @@ impl<S: Senders, T: Transport> Server<S, T> {
             self.audiences.iter().map(|a| a.codecs.as_slice()).collect();
         let began = Instant::now();
         let mut passed = 0;
-        while began.elapsed() < BASELINE_SLICE {
+        // Another batch only while one more, as long as the longest so far,
+        // ends within the slice: the first may take longer, never a second.
+        let mut longest = Duration::ZERO;
+        while began.elapsed() + longest < BASELINE_SLICE {
+            let started = Instant::now();
             let stepped = async {
                 let mut tx = lock.fenced("BEGIN", self.settings.role.as_deref()).await?;
                 let stepped =
@@ -831,6 +836,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
                 Ok::<_, Error>(stepped)
             }
             .await;
+            longest = longest.max(started.elapsed());
             match stepped {
                 Ok(stepped) => {
                     passed += stepped.passed;

@@ -508,8 +508,9 @@ collide, which a replica never sends the server anyway.
 
 A database brought to schema 6 holds rows sent before there were
 fingerprints. The relay takes theirs itself, beside its passes: a batch of
-5 000 rows without one per transaction, for at most a quarter of a second
-between two passes, in the order of an index of just those rows
+5 000 rows without one per transaction, between two passes, as many as end
+within a quarter of a second at the pace of the slowest so far — one, when a
+batch takes longer — in the order of an index of just those rows
 (`held_unhashed`). It encodes each row again with the codec the build
 declares — the one the replicas were sent with: a build that declares
 otherwise provisions them again on its first pass, fingerprints and all —

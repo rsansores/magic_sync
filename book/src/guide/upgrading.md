@@ -47,8 +47,10 @@ that is: a fleet is never upgraded at once, and does not need to be.
 Schema 6 gives every row the server records a replica holding a
 fingerprint of what it was sent ([How it
 works](../how-it-works.md#fingerprints-of-what-was-sent)). The step adds a
-column, counts the rows held and builds an index of them — a step that takes
-as long as those rows take to read once. The rows sent before have none; the
+column, builds an index of the rows held and counts them, in one
+transaction that holds `sync.held` meanwhile — the relay and the filing of
+what replicas send wait for it — for as long as reading those rows twice
+takes. The rows sent before have none; the
 relay takes theirs beside its passes, sending nothing, and the overview shows
 how far it is (`overview.baseline`). Nothing a replica is sent changes.
 

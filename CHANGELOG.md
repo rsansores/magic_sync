@@ -15,8 +15,9 @@ contract 2 (unchanged: a field added).
   provisioned again by the upgrade (both pinned by tests: the golden
   messages, and `tests/golden/declared*.txt`). The rows held from before
   have none, and the relay takes theirs itself: a batch of 5 000 per
-  transaction, for at most a quarter of a second between two passes,
-  encoded again with the codecs the build declares, sending nothing; it goes
+  transaction, as many between two passes as end within a quarter of a
+  second (one, when a batch takes longer), encoded again with the codecs
+  the build declares, sending nothing; it goes
   on where it stopped after a restart, never overwrites a send's
   fingerprint, and tries again on its retry timer what it could not encode
   (a row gone from the server, its delete not planned yet). It is the ground
