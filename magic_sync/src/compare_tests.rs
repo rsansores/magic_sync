@@ -284,6 +284,41 @@ async fn digests_the_server_or_the_replica_moved_on_from_are_not_compared(pool: 
     assert_eq!(world.count(DROPPED).await, 3, "compared: none dropped");
 }
 
+/// An upload filed again — its answer lost on the way — refuses again
+/// what it refused, which changes nothing digests are compared with:
+/// digests kept since are compared all the same.
+#[sqlx::test(migrations = false)]
+async fn a_refusal_filed_again_leaves_digests_be(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let one = world.item("one").await;
+    world.pass(&Fake::default()).await;
+    let mut refusing = world.saying(a, Vec::new()).await;
+    refusing.rejected = vec![crate::envelope::Rejected {
+        held_back: false,
+        table: "items".to_owned(),
+        key: Some(crate::envelope::Key {
+            parts: vec![one.to_string()],
+        }),
+        reason: "refused".to_owned(),
+        epoch: world.epoch().await.to_string(),
+        sequence: world.last_sent(a).await,
+    }];
+    crate::testkit::file_apart(&world.pool, &world.codecs, &refusing, a, &()).await;
+    assert_eq!(world.count(REFUSED).await, 1, "refused");
+    let up = world
+        .saying(a, vec![digest("items", &["not held".to_owned()])])
+        .await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &refusing, a, &()).await;
+    assert_eq!(
+        crate::testkit::compare(&world.pool, &world.codecs, a).await,
+        Some(vec!["items".to_owned()]),
+        "compared"
+    );
+    assert_eq!(world.count(DROPPED).await, 0);
+}
+
 /// Refused rows of the replica's, as `sync.held` records them.
 const REFUSED: &str = "SELECT count(*) FROM sync.held WHERE refused IS NOT NULL";
 

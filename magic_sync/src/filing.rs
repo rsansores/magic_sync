@@ -791,11 +791,13 @@ async fn rejected<P: Sync + 'static>(
             tracing::debug!(%replica, table = row.table, key, "upload: a rejection from before its last provisioning — left out");
             continue;
         }
-        if !refuse(conn, replica, standing, codec.table.name, &key, sequence).await? {
+        let Some(changed) =
+            refuse(conn, replica, standing, codec.table.name, &key, sequence).await?
+        else {
             tracing::debug!(%replica, table = row.table, key, "upload: a rejection of a version that no longer matters — left out");
             continue;
-        }
-        refused = true;
+        };
+        refused |= changed;
         let (cause, said) = if row.held_back {
             ("held_back", "held back")
         } else {
@@ -837,8 +839,10 @@ async fn rejected<P: Sync + 'static>(
 /// that message left the row: held — unless a later message carried it
 /// since — or taken back by it, which the replica could not carry out, or
 /// swept by the end of its snapshot, which it could not either — a row it
-/// was to let go of noted as it was then. Answers whether it was; any other
-/// row the message did not concern.
+/// was to let go of noted as it was then. Answers whether it was — and
+/// whether that changed what the server records, which a refusal recorded
+/// before, filed again, does not; `None` for any other row the message did
+/// not concern.
 async fn refuse(
     conn: &mut Conn,
     replica: Uuid,
@@ -846,7 +850,7 @@ async fn refuse(
     table: &str,
     key: &str,
     sequence: i64,
-) -> Result<bool, Error> {
+) -> Result<Option<bool>, Error> {
     let held: Option<i64> = sqlx::query_scalar(
         "SELECT sequence FROM sync.held \
           WHERE replica_id = $1 AND relation = $2 AND row_key = $3 FOR UPDATE",
@@ -857,11 +861,12 @@ async fn refuse(
     .fetch_optional(&mut *conn)
     .await?;
     match held {
-        Some(carried) if carried != sequence => return Ok(false),
+        Some(carried) if carried != sequence => Ok(None),
         Some(_) => {
-            sqlx::query(
+            let changed = sqlx::query(
                 "UPDATE sync.held SET refused = $4 \
-                  WHERE replica_id = $1 AND relation = $2 AND row_key = $3",
+                  WHERE replica_id = $1 AND relation = $2 AND row_key = $3 \
+                    AND refused IS DISTINCT FROM $4",
             )
             .bind(replica)
             .bind(table)
@@ -869,6 +874,7 @@ async fn refuse(
             .bind(sequence)
             .execute(&mut *conn)
             .await?;
+            Ok(Some(changed.rows_affected() > 0))
         }
         // It keeps the row it was to let go of, as it was noted then.
         None => {
@@ -884,7 +890,7 @@ async fn refuse(
             .fetch_optional(&mut *conn)
             .await?;
             if noted.is_none() && standing.snapshot_end != Some(sequence) {
-                return Ok(false);
+                return Ok(None);
             }
             sqlx::query(
                 "INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence, refused) \
@@ -898,9 +904,9 @@ async fn refuse(
             .bind(noted.unwrap_or_default())
             .execute(&mut *conn)
             .await?;
+            Ok(Some(true))
         }
     }
-    Ok(true)
 }
 
 /// Records that `replica` applied every message up to `sequence` — nonce
@@ -1209,7 +1215,8 @@ fn setting<P: Sync + 'static>(codec: &Codec<P>) -> bool {
 ///   wishes (whose answers are compared), written or deleted;
 /// - [`delete`]: a row `sync.held` records the replica holding let go of —
 ///   deleted by it, or a delete of it refused;
-/// - [`rejected`]: a row the replica refused, which a comparison leaves out.
+/// - [`rejected`]: a row the replica refused, which a comparison leaves out
+///   — not one refused already, filed again.
 ///
 /// A place added that changes `sync.held`, the rows of a setting, or the
 /// wishes, on behalf of an upload, is added here.
