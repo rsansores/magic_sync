@@ -68,6 +68,14 @@ change not yet planned, does not grow while it is away.
 `engine().health(&mut conn, scope, limit)` answers it alone; the server's
 runner logs it every few minutes.
 
+`overview.baseline` is how far the relay is in fingerprinting the rows
+replicas were sent before the engine kept fingerprints ([How it
+works](../how-it-works.md#fingerprints-of-what-was-sent)): `hashed`, the rows it
+fingerprinted; `missing`, the rows held without one — at most that many while
+it goes, exact once it went over them all; `finishes_at`, when it should be
+done at its pace so far; and `done`. It counts every replica's rows, whatever
+the scope.
+
 ## How far along one replica is
 
 The overview says *whether*; progress says *how far*: "holds 480 of 500".

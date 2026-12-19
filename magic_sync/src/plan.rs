@@ -245,7 +245,7 @@ pub(crate) struct Plan {
     /// long as it is rather than as the database stores it.
     size: String,
     /// How its codec writes a row.
-    encoding: &'static str,
+    pub(crate) encoding: &'static str,
 }
 
 /// A plan: what a batch of changes asks of every replica. The rows it sends
@@ -366,6 +366,7 @@ const MIGRATIONS: [&str; crate::SERVER_SCHEMA_VERSION as usize] = [
     include_str!("../sql/postgres/3.sql"),
     include_str!("../sql/postgres/4.sql"),
     include_str!("../sql/postgres/5.sql"),
+    include_str!("../sql/postgres/6.sql"),
 ];
 
 /// The engine's step to `version` of its schema on the server, as one SQL
@@ -2230,7 +2231,7 @@ impl Planner {
     /// as one text: the replicas, and per table, parents first, its key,
     /// the rule that routes it, what it points at, its groups, its columns
     /// and how its codec writes a row. Two builds that write the same text place every row alike.
-    fn declared(&self) -> String {
+    pub(crate) fn declared(&self) -> String {
         use std::fmt::Write as _;
         let r = &self.replicas;
         let mut out = format!(

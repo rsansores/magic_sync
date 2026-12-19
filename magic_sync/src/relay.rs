@@ -202,6 +202,9 @@ struct Writer {
     /// carries are looked for there only then.
     quarantined: bool,
     ended: BTreeMap<Uuid, i64>,
+    /// The tables of the audience that travel as JSON: a row's fingerprint
+    /// is of its canonical form ([`crate::baseline`]), not of its bytes.
+    json: std::collections::BTreeSet<&'static str>,
     written: usize,
     upserts: usize,
     deletes: usize,
@@ -494,6 +497,12 @@ impl<P: Sync + 'static> Relay<'_, P> {
             quarantined: sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sync.quarantine)")
                 .fetch_one(&mut *conn)
                 .await?,
+            json: planner
+                .plans
+                .iter()
+                .filter(|p| p.encoding == "json")
+                .map(|p| p.table)
+                .collect(),
             written: 0,
             upserts: 0,
             deletes: 0,
@@ -948,6 +957,13 @@ impl Writer {
         drawn.sort_unstable();
         let mut outbox = Outboxed::default();
         let mut held = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        // The fingerprint of each row held, beside it: of what the message
+        // carries — a row's bytes are the same in every message of a pass,
+        // encoded once in its one snapshot — taken once however many
+        // replicas it goes to.
+        let mut hashes = Vec::new();
+        let mut hashed: std::collections::HashMap<(String, String), i64> =
+            std::collections::HashMap::new();
         let mut gone = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (Ready { replica, mut body }, sequence) in ready.into_iter().zip(drawn) {
             let number = u64::try_from(sequence)
@@ -970,11 +986,17 @@ impl Writer {
             match &body {
                 Body::Down(down) => {
                     for table in &down.tables {
-                        for key in &table.keys {
+                        let json = self.json.contains(table.table.as_str());
+                        for (key, row) in table.keys.iter().zip(&table.upserts) {
+                            let key = key.parts.join("|");
+                            let hash = *hashed
+                                .entry((table.table.clone(), key.clone()))
+                                .or_insert_with(|| crate::baseline::sent_hash(json, row));
                             held.0.push(replica);
                             held.1.push(table.table.clone());
-                            held.2.push(key.parts.join("|"));
+                            held.2.push(key);
                             held.3.push(sequence);
+                            hashes.push(hash);
                         }
                         for key in &table.deletes {
                             gone.0.push(replica);
@@ -1002,22 +1024,25 @@ impl Writer {
         self.deletes += gone.0.len();
         outbox.write(conn).await?;
         // Each version recorded with the newest note of its row the pass
-        // sees, looked up once per row however many replicas it goes to.
+        // sees, looked up once per row however many replicas it goes to,
+        // and the fingerprint of what was sent.
         sqlx::query(
-            "WITH u AS (SELECT * FROM unnest($1::uuid[], $2::text[], $3::text[], $4::bigint[]) \
-                            AS u(r, t, k, s)), \
+            "WITH u AS (SELECT * FROM unnest($1::uuid[], $2::text[], $3::text[], $4::bigint[], \
+                                             $5::bigint[]) AS u(r, t, k, s, h)), \
                   n AS MATERIALIZED (SELECT t, k, (SELECT max(id) FROM sync.notes n \
                                        WHERE n.kind = 'row' AND n.relation = r.t AND n.row_key = r.k) AS noted \
                           FROM (SELECT DISTINCT t, k FROM u) AS r) \
-             INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence) \
-             SELECT u.r, u.t, u.k, coalesce(n.noted, 0), u.s FROM u JOIN n USING (t, k) \
+             INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence, sent_hash) \
+             SELECT u.r, u.t, u.k, coalesce(n.noted, 0), u.s, u.h FROM u JOIN n USING (t, k) \
              ON CONFLICT (replica_id, relation, row_key) DO UPDATE SET \
-               sent_at = now(), noted = EXCLUDED.noted, sequence = EXCLUDED.sequence",
+               sent_at = now(), noted = EXCLUDED.noted, sequence = EXCLUDED.sequence, \
+               sent_hash = EXCLUDED.sent_hash",
         )
         .bind(&held.0)
         .bind(&held.1)
         .bind(&held.2)
         .bind(&held.3)
+        .bind(&hashes)
         .execute(&mut *conn)
         .await?;
         // A row set aside, carried again — or let go of again, after the

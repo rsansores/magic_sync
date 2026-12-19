@@ -42,6 +42,26 @@ when the server is back.
 Each replica upgrades its own database when its new build starts, whenever
 that is: a fleet is never upgraded at once, and does not need to be.
 
+### 0.7.0: the fingerprints of what was sent
+
+Schema 6 gives every row the server records a replica holding a
+fingerprint of what it was sent ([How it
+works](../how-it-works.md#fingerprints-of-what-was-sent)). The step adds a
+column, counts the rows held and builds an index of them — a step that takes
+as long as those rows take to read once. The rows sent before have none; the
+relay takes theirs beside its passes, sending nothing, and the overview shows
+how far it is (`overview.baseline`). Nothing a replica is sent changes.
+
+Deploy 0.7.0 alone: with no change to your declarations, your codecs or your
+schema in the same deploy. The fingerprints are taken with the codecs the
+build declares, as what the replicas hold was sent: a change to how a codec
+encodes a row that the declarations do not show — a mapper changed, its
+message the same — would fingerprint the new encoding for rows the replicas
+hold in the old, and a declaration changed provisions every replica of its
+audience again. A later release compares the fingerprints to send only the
+rows that would arrive different, and relies on them being taken first: wait
+until `overview.baseline.done`.
+
 ## Your declarations
 
 What decides which rows each replica holds is yours: per audience, the

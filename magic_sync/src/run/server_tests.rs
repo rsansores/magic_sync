@@ -522,6 +522,61 @@ async fn one_process_at_a_time_runs_the_relay(pool: PgPool) {
     assert_eq!(wire.items(b).len(), 20, "each sent once");
 }
 
+/// The relay that runs takes the fingerprints of the rows sent before the
+/// engine kept them, beside its passes, and sends nothing for it: a
+/// database brought to schema 6 has every row fingerprinted once the job
+/// went over them, each as a send of it records it.
+#[sqlx::test(migrations = false)]
+async fn the_relay_fingerprints_what_was_sent_before(pool: PgPool) {
+    let (partition, [a, b]) = world(&pool).await;
+    let wire = Wire::default();
+    let server = Server::new(
+        pool.clone(),
+        vec![crate::plan::Audience::new("test", REPLICAS, codecs())],
+        wire.clone(),
+        Anyone::new(pool.clone()),
+        settings(),
+    )
+    .await
+    .unwrap();
+    for n in 0..30 {
+        item(&pool, partition, &format!("item {n}")).await;
+    }
+    server.pass_now().await.unwrap();
+    let held = || async {
+        sqlx::query_as::<_, (Uuid, String, Option<i64>)>(
+            "SELECT replica_id, row_key, sent_hash FROM sync.held ORDER BY 1, 2",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let sent = held().await;
+    assert_eq!(sent.len(), 60);
+    assert!(
+        sent.iter().all(|(_, _, h)| h.is_some()),
+        "every send fingerprints"
+    );
+    sqlx::raw_sql(
+        "UPDATE sync.held SET sent_hash = NULL; DELETE FROM sync.baseline; \
+         INSERT INTO sync.baseline (total) SELECT count(*) FROM sync.held;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let messages = wire.0.lock().unwrap().len();
+    until(&[&server], || async {
+        sqlx::query_scalar::<_, bool>("SELECT ended_at IS NOT NULL FROM sync.baseline")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(held().await, sent, "as the sends fingerprinted them");
+    assert_eq!(wire.0.lock().unwrap().len(), messages, "nothing sent");
+    assert_eq!(wire.items(a).len() + wire.items(b).len(), 60);
+}
+
 /// A row the build cannot encode waits in quarantine; the next process to run
 /// the relay — after a deploy — sends it, with nobody touching the data.
 #[sqlx::test(migrations = false)]

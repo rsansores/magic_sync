@@ -174,6 +174,7 @@ const overview = computed<Overview>(() => {
       },
     },
     tables: Object.keys(labels).map((name) => table(name, s)),
+    baseline: { done: true, hashed: 0, missing: 0, finishes_at: null },
   }
 })
 

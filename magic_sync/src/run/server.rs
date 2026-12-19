@@ -783,10 +783,13 @@ impl<S: Senders, T: Transport> Server<S, T> {
                     }
                 };
             }
+            // The fingerprints of rows sent before the engine kept them, a
+            // slice at a time between passes: nothing to do once taken.
+            let fingerprinted = self.baseline(&mut lock).await;
             match self.pass(&mut lock).await {
                 Ok(done) => {
                     backoff = self.settings.backoff.first;
-                    if done == 0 {
+                    if done == 0 && fingerprinted == 0 {
                         tokio::time::sleep(self.settings.idle).await;
                     }
                 }
@@ -797,6 +800,48 @@ impl<S: Senders, T: Transport> Server<S, T> {
                 }
             }
         }
+    }
+
+    /// Fingerprints rows sent before the engine kept their fingerprints
+    /// ([`crate::baseline`]), as the relay holding `lock`: a batch per
+    /// transaction, for [`BASELINE_SLICE`] at most, so a pass waits no longer
+    /// than that. Answers how many held rows it went past; a failure is
+    /// logged, and the next slice takes the same batch again.
+    async fn baseline(&self, lock: &mut Lock) -> usize {
+        let codecs: Vec<&[Codec<S::Known>]> =
+            self.audiences.iter().map(|a| a.codecs.as_slice()).collect();
+        let began = Instant::now();
+        let mut passed = 0;
+        while began.elapsed() < BASELINE_SLICE {
+            let stepped = async {
+                let mut tx = lock.fenced("BEGIN", self.settings.role.as_deref()).await?;
+                let stepped =
+                    crate::baseline::step(&mut tx, &self.engine, &codecs, crate::baseline::BATCH)
+                        .await?;
+                tx.commit().await?;
+                Ok::<_, Error>(stepped)
+            }
+            .await;
+            match stepped {
+                Ok(stepped) => {
+                    passed += stepped.passed;
+                    if stepped.ended {
+                        tracing::info!(
+                            "sync: fingerprinting what was sent before went over every row"
+                        );
+                        break;
+                    }
+                    if stepped.passed == 0 {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("sync: fingerprinting what was sent failed, and goes on: {e}");
+                    break;
+                }
+            }
+        }
+        passed
     }
 
     /// Keeps what a status judges by, as the relay holding `lock`; answers
@@ -836,6 +881,9 @@ impl<S: Senders, T: Transport> Server<S, T> {
         self.engine.observe(&mut tx).await?;
         let unparked = relay::unpark(&mut tx).await?;
         let retried = relay::retry_quarantine(&mut tx).await?;
+        if crate::baseline::again(&mut tx).await? {
+            tracing::info!("sync: fingerprinting again the rows sent that could not be");
+        }
         tx.commit().await?;
         if unparked + retried > 0 {
             tracing::info!(unparked, retried, "sync: trying again what was set aside");
@@ -1113,6 +1161,10 @@ struct Refiling {
 
 /// Done notes pruned a transaction at a time.
 const PRUNED_AT_ONCE: i64 = 10_000;
+
+/// How long the relay fingerprints rows sent before the engine kept their
+/// fingerprints between two passes, at most ([`crate::baseline`]).
+const BASELINE_SLICE: Duration = Duration::from_millis(250);
 
 /// Whether the server process the statement runs on holds the advisory lock
 /// `$1`: a connection through a pooler in transaction mode may run each

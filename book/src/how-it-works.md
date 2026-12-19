@@ -473,6 +473,57 @@ the replica is provisioned again from scratch.
 So even a failure nobody predicted, or one misclassified as harmless, ends with
 the replica holding exactly what it should, without anyone noticing it first.
 
+### Fingerprints of what was sent
+
+The digests compare keys; what a replica holds of each row is not compared.
+So that a later release can tell, after a deploy, which rows would arrive
+different from what each replica was sent — and send only those — every row
+`sync.held` records carries a **fingerprint** of what the replica was sent of
+it (`sent_hash`): a 64-bit hash, set by the relay in the same statement that
+records the row held, from the message that carries it. It changes nothing
+that is sent: the same declaration sends the same bytes with or without it.
+
+The fingerprint is of the row's **canonical form**, which is not always the
+bytes on the wire, so that a change of encoding that changes no value — a
+column added, empty on every row — changes no fingerprint:
+
+- **A table that travels as JSON** (`Codec::json`): the object the wire
+  carries, without the members whose value is `null`, the rest in the order of
+  their names, byte by byte; each member written `"name":value` — the name as
+  JSON writes a string, the value exactly as the wire wrote it (so a nested
+  object keeps its order, and a `null` inside a value stays) — separated by
+  `,`, between `{` and `}`, with no whitespace. The wire itself still carries
+  the nulls: `{"id":"7","memo":null,"title":"a"}` travels as it is, and is
+  fingerprinted as `{"id":"7","title":"a"}`, as the same row of a build
+  without `memo` is.
+- **Any other table** — a protobuf message of the host's (`Codec::new`) — the
+  bytes on the wire: protobuf already leaves out a field at its default and
+  writes the rest in the order of their tags.
+
+The hash is FNV-1a, 64 bits (offset basis `0xcbf29ce484222325`, prime
+`0x100000001b3`), over the canonical form — the same on every platform and
+every build — stored as the `BIGINT` of the same 64 bits. FNV is not
+cryptographic: it tells a change apart, it does not guard against one made to
+collide, which a replica never sends the server anyway.
+
+A database brought to schema 6 holds rows sent before there were
+fingerprints. The relay takes theirs itself, beside its passes: a batch of
+5 000 rows without one per transaction, for at most a quarter of a second
+between two passes, in the order of an index of just those rows
+(`held_unhashed`). It encodes each row again with the codec the build
+declares — the one the replicas were sent with: a build that declares
+otherwise provisions them again on its first pass, fingerprints and all —
+and records the fingerprint, sending nothing. It assumes what the digests do:
+that a replica holds the version the server records it holding; a row
+changed since is sent again by the pass that plans the change, with the
+fingerprint of what goes. Where it is (`sync.baseline`) moves on in the
+transaction that writes the fingerprints, so a relay stopped half-way goes on
+where it stopped, with no row left out and none taken twice; and it writes
+only a fingerprint still missing, so it never overwrites a send's. A row it
+cannot encode again — gone from the server, its delete not planned yet — is
+left without one, and tried again when the relay starts and on its retry
+timer. The overview shows how far it is (`overview.baseline`).
+
 ### Progress: what each replica holds, honestly
 
 Every read below takes a scope — some replicas, a partition, or all of them —

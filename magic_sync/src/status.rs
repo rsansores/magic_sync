@@ -818,6 +818,34 @@ pub struct Overview {
     pub replicas: Listed<ReplicaOverview>,
     /// Each table the server sends down, parents first.
     pub tables: Vec<TableOverview>,
+    /// How far the fingerprints of what replicas were sent before the
+    /// engine kept them are taken: engine-wide, whatever the scope.
+    pub baseline: Baseline,
+}
+
+/// The job that fingerprints each row a replica holds as it was sent
+/// (`sync.held.sent_hash`), for the rows sent before the engine kept the
+/// fingerprints: the relay takes them a batch at a time beside its passes,
+/// sending nothing. Every row sent since has its fingerprint from the send.
+/// Engine-wide: it counts every replica's rows, whatever the scope.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[non_exhaustive]
+pub struct Baseline {
+    /// No row held lacks its fingerprint: `missing` is none.
+    pub done: bool,
+    /// Rows the job fingerprinted.
+    pub hashed: i64,
+    /// Rows held without a fingerprint: exact once the job went over them
+    /// all, and at most that many while it goes — a row sent meanwhile has
+    /// its fingerprint before the job reaches it. Those it went over and
+    /// could not encode again — gone from the server since, or of a replica
+    /// no audience declares — it tries again when the relay starts and on
+    /// its retry timer.
+    pub missing: i64,
+    /// When the job should be done, at the pace it has gone so far: `None`
+    /// when it is, or has not begun.
+    pub finishes_at: Option<DateTime<Utc>>,
 }
 
 /// [`Engine::states`]: where every replica of a scope stands, in one word
@@ -1347,6 +1375,7 @@ impl Engine {
             .health_of(&mut tx, &scoped, &notes, limit, silent)
             .await?;
         let tables = self.tables_of(&mut tx, &scoped, &notes, &fleet).await?;
+        let baseline = crate::baseline::read(&mut tx).await?;
         tx.commit().await?;
         Ok(Overview {
             contract: CONTRACT,
@@ -1355,6 +1384,7 @@ impl Engine {
             states: fleet.states,
             replicas: fleet.page(None, 0, limit),
             tables,
+            baseline,
         })
     }
 
@@ -2117,6 +2147,7 @@ pub(crate) mod tests {
             (Silent::docs(), Silent::decl(&cfg)),
             (TableFiled::docs(), TableFiled::decl(&cfg)),
             (Health::docs(), Health::decl(&cfg)),
+            (Baseline::docs(), Baseline::decl(&cfg)),
             (Overview::docs(), Overview::decl(&cfg)),
             (Listing::docs(), Listing::decl(&cfg)),
             (StateEntry::docs(), StateEntry::decl(&cfg)),

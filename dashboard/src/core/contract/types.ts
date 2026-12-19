@@ -471,6 +471,37 @@ failing: Listed<Failing>,
 silent: Listed<Silent>, };
 
 /**
+ * The job that fingerprints each row a replica holds as it was sent
+ * (`sync.held.sent_hash`), for the rows sent before the engine kept the
+ * fingerprints: the relay takes them a batch at a time beside its passes,
+ * sending nothing. Every row sent since has its fingerprint from the send.
+ * Engine-wide: it counts every replica's rows, whatever the scope.
+ */
+export type Baseline = { 
+/**
+ * No row held lacks its fingerprint: `missing` is none.
+ */
+done: boolean, 
+/**
+ * Rows the job fingerprinted.
+ */
+hashed: number, 
+/**
+ * Rows held without a fingerprint: exact once the job went over them
+ * all, and at most that many while it goes — a row sent meanwhile has
+ * its fingerprint before the job reaches it. Those it went over and
+ * could not encode again — gone from the server since, or of a replica
+ * no audience declares — it tries again when the relay starts and on
+ * its retry timer.
+ */
+missing: number, 
+/**
+ * When the job should be done, at the pace it has gone so far: `None`
+ * when it is, or has not begun.
+ */
+finishes_at: string | null, };
+
+/**
  * `Engine::overview`: everything a dashboard shows first, in one read.
  * Its size does not grow with the fleet: the replicas are counted per
  * state, and listed worst first up to the limit; `Engine::listing` pages
@@ -501,7 +532,12 @@ replicas: Listed<ReplicaOverview>,
 /**
  * Each table the server sends down, parents first.
  */
-tables: Array<TableOverview>, };
+tables: Array<TableOverview>, 
+/**
+ * How far the fingerprints of what replicas were sent before the
+ * engine kept them are taken: engine-wide, whatever the scope.
+ */
+baseline: Baseline, };
 
 /**
  * `Engine::listing`: one page of the replicas, worst first.

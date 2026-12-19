@@ -1,0 +1,552 @@
+//! The fingerprints of what was sent: of the canonical form, set by every
+//! send, and taken for the rows sent before by a job that sends nothing,
+//! goes on where it stopped and never overwrites a send's.
+
+use super::*;
+use crate::envelope::{Body, ToReplica};
+use crate::plan::Replicas;
+use crate::run::server::{Anyone, Server, Settings, Transport};
+use crate::testkit::{from_wire, to_wire, Item, ItemRow};
+use prost::Message as _;
+use std::sync::{Arc, Mutex};
+
+const SCHEMA: &str = "
+CREATE SCHEMA fixture;
+CREATE TABLE fixture.t_replicas (id UUID PRIMARY KEY, partition_id UUID NOT NULL, live BOOLEAN NOT NULL);
+CREATE TABLE fixture.items (
+    id UUID PRIMARY KEY, partition_id UUID NOT NULL, name TEXT NOT NULL, retired_at TIMESTAMPTZ);
+CREATE VIEW items AS SELECT * FROM fixture.items WHERE retired_at IS NULL;
+CREATE TABLE fixture.cards (id UUID PRIMARY KEY, partition_id UUID NOT NULL, title TEXT NOT NULL,
+    memo TEXT, pages BIGINT);
+";
+
+const REPLICAS: Replicas = Replicas {
+    relation: "fixture.t_replicas",
+    table: "t_replicas",
+    live: "live",
+    partition: Some("partition_id"),
+};
+
+/// A table that travels as JSON, with columns that may be null.
+#[derive(sqlx::FromRow, Clone, Debug, serde::Serialize, serde::Deserialize, crate::Row)]
+#[row(
+    table = "cards",
+    schema = "fixture",
+    mirror = "catalog",
+    sync = "broadcast"
+)]
+struct Card {
+    id: Uuid,
+    partition_id: Uuid,
+    title: String,
+    memo: Option<String>,
+    pages: Option<i64>,
+}
+
+/// The same table as a build that did not have `pages` yet wrote it.
+#[derive(sqlx::FromRow, Clone, Debug, serde::Serialize, serde::Deserialize, crate::Row)]
+#[row(
+    table = "cards",
+    schema = "fixture",
+    mirror = "catalog",
+    sync = "broadcast"
+)]
+struct CardBefore {
+    id: Uuid,
+    partition_id: Uuid,
+    title: String,
+    memo: Option<String>,
+}
+
+fn codecs() -> Vec<Codec<()>> {
+    vec![
+        Codec::new::<Item, ItemRow>(to_wire, from_wire, None),
+        Codec::json::<Card>(None),
+    ]
+}
+
+/// Every message sent, with the replica it went to.
+#[derive(Clone, Default)]
+struct Wire(Arc<Mutex<Vec<(Uuid, Body)>>>);
+
+impl Transport for Wire {
+    async fn send(
+        &self,
+        _audience: &str,
+        replica: Uuid,
+        message: Vec<u8>,
+        _id: &str,
+    ) -> Result<(), Error> {
+        let message = ToReplica::decode(message.as_slice()).expect("a message");
+        self.0
+            .lock()
+            .unwrap()
+            .push((replica, message.body.expect("a body")));
+        Ok(())
+    }
+}
+
+impl Wire {
+    /// The bytes of the last version of each row each replica was sent.
+    fn rows(&self) -> BTreeMap<(Uuid, String, String), Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for (replica, body) in self.0.lock().unwrap().iter() {
+            let Body::Down(down) = body else { continue };
+            for table in &down.tables {
+                for (key, bytes) in table.keys.iter().zip(&table.upserts) {
+                    out.insert(
+                        (*replica, table.table.clone(), key.parts.join("|")),
+                        bytes.clone(),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
+struct World {
+    pool: crate::DbPool,
+    server: Server<Anyone, Wire>,
+    wire: Wire,
+    partition: Uuid,
+}
+
+impl World {
+    async fn new(pool: crate::DbPool) -> Self {
+        let mut conn = pool.acquire().await.unwrap();
+        crate::plan::tests::install(&mut conn).await;
+        sqlx::raw_sql(SCHEMA).execute(&mut *conn).await.unwrap();
+        let partition = Uuid::now_v7();
+        for _ in 0..3 {
+            sqlx::query("INSERT INTO fixture.t_replicas VALUES ($1, $2, true)")
+                .bind(Uuid::now_v7())
+                .bind(partition)
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+        drop(conn);
+        let wire = Wire::default();
+        let server = Server::install(
+            pool.clone(),
+            vec![crate::plan::Audience::new("test", REPLICAS, codecs())],
+            wire.clone(),
+            Anyone::new(pool.clone()),
+            Settings::default(),
+        )
+        .await
+        .unwrap();
+        World {
+            pool,
+            server,
+            wire,
+            partition,
+        }
+    }
+
+    /// Rows of both tables, some of them with nulls.
+    async fn rows(&self) {
+        for (n, (memo, pages)) in [
+            (None, None),
+            (Some("a memo"), None),
+            (None, Some(12_i64)),
+            (Some("both"), Some(3)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query("INSERT INTO fixture.cards VALUES ($1, $2, $3, $4, $5)")
+                .bind(Uuid::now_v7())
+                .bind(self.partition)
+                .bind(format!("card {n}"))
+                .bind(memo)
+                .bind(pages)
+                .execute(&self.pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO fixture.items (id, partition_id, name) VALUES ($1, $2, $3)")
+                .bind(Uuid::now_v7())
+                .bind(self.partition)
+                .bind(format!("item {n}"))
+                .execute(&self.pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn settle(&self) {
+        while self.server.pass_now().await.unwrap().unwrap_or_default() > 0 {}
+    }
+
+    /// Every row held, with its fingerprint.
+    async fn held(&self) -> BTreeMap<(Uuid, String, String), Option<i64>> {
+        sqlx::query_as::<_, (Uuid, String, String, Option<i64>)>(
+            "SELECT replica_id, relation, row_key, sent_hash FROM sync.held",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(r, t, k, h)| ((r, t, k), h))
+        .collect()
+    }
+
+    /// The held rows as a database brought to schema 6 has them: none
+    /// fingerprinted, and the job about to begin.
+    async fn as_upgraded(&self) {
+        sqlx::raw_sql(
+            "UPDATE sync.held SET sent_hash = NULL; \
+             DELETE FROM sync.baseline; \
+             INSERT INTO sync.baseline (total) SELECT count(*) FROM sync.held;",
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    /// One step of the job, committed.
+    async fn step(&self, batch: i64) -> Stepped {
+        let codecs = codecs();
+        let mut tx = self.pool.begin().await.unwrap();
+        let stepped = step(&mut tx, self.server.engine(), &[codecs.as_slice()], batch)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        stepped
+    }
+
+    async fn baseline(&self) -> crate::status::Baseline {
+        self.server
+            .engine()
+            .overview(
+                &mut self.pool.acquire().await.unwrap(),
+                crate::status::Scope::All,
+                5,
+            )
+            .await
+            .unwrap()
+            .baseline
+    }
+}
+
+/// The fingerprint of a JSON row is of its canonical form: the same row
+/// with a column more that is null, or its members in another order, is the
+/// same; a value that changes is not. Of any other table, of the bytes.
+#[test]
+fn a_json_rows_fingerprint_leaves_its_nulls_out() {
+    let id = Uuid::now_v7();
+    let partition = Uuid::now_v7();
+    let before = encode(&CardBefore {
+        id,
+        partition_id: partition,
+        title: "t".into(),
+        memo: None,
+    });
+    let after = encode(&Card {
+        id,
+        partition_id: partition,
+        title: "t".into(),
+        memo: None,
+        pages: None,
+    });
+    assert_ne!(before, after, "the wire still carries the null");
+    assert_eq!(sent_hash(true, &before), sent_hash(true, &after));
+    let filled = encode(&Card {
+        id,
+        partition_id: partition,
+        title: "t".into(),
+        memo: None,
+        pages: Some(0),
+    });
+    assert_ne!(sent_hash(true, &after), sent_hash(true, &filled));
+    let other = encode(&Card {
+        id,
+        partition_id: partition,
+        title: "u".into(),
+        memo: None,
+        pages: None,
+    });
+    assert_ne!(sent_hash(true, &after), sent_hash(true, &other));
+    // Whatever the order the wire wrote them in, and a null nested in a
+    // value is the value's.
+    assert_eq!(
+        sent_hash(true, br#"{"b":"2","a":[1,null],"c":null}"#),
+        sent_hash(true, br#"{"a":[1,null],"b":"2"}"#)
+    );
+    assert_ne!(
+        sent_hash(true, br#"{"a":[1,null]}"#),
+        sent_hash(true, br#"{"a":[1]}"#)
+    );
+    // Not JSON's: the bytes as they are.
+    assert_ne!(
+        sent_hash(false, br#"{"a":"1","b":null}"#),
+        sent_hash(false, br#"{"a":"1"}"#)
+    );
+}
+
+/// The fingerprint is pinned: the same canonical form, the same number on
+/// every platform and every build — FNV-1a 64 of `{"a":"1","b":2}` for
+/// both rows below, of the three bytes for the protobuf one.
+#[test]
+fn the_fingerprint_is_the_same_on_every_build() {
+    let fnv = |bytes: &[u8]| {
+        i64::from_ne_bytes(
+            bytes
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                    (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+                })
+                .to_ne_bytes(),
+        )
+    };
+    assert_eq!(fnv(br#"{"a":"1","b":2}"#), 0x7ffb_78a5_c670_97c1);
+    assert_eq!(
+        sent_hash(true, br#"{"b":2,"z":null,"a":"1"}"#),
+        0x7ffb_78a5_c670_97c1
+    );
+    assert_eq!(
+        sent_hash(true, br#"{"a":"1","b":2}"#),
+        0x7ffb_78a5_c670_97c1
+    );
+    assert_eq!(
+        sent_hash(false, &[0x0a, 0x01, 0x61]),
+        fnv(&[0x0a, 0x01, 0x61])
+    );
+    assert_eq!(
+        fnv(b""),
+        i64::from_ne_bytes(0xcbf2_9ce4_8422_2325_u64.to_ne_bytes())
+    );
+}
+
+/// A row as the JSON codec writes it.
+fn encode<R: crate::row::Row + serde::Serialize>(row: &R) -> Vec<u8> {
+    let table = crate::row::Table::of::<R>();
+    crate::wire::json_encode(R::TABLE, &table.columns, row).expect("a row")
+}
+
+/// Every row a pass sends is recorded with the fingerprint of what the
+/// message carried it as — the same as the row encoded again would have.
+#[sqlx::test(migrations = false)]
+async fn a_send_records_the_fingerprint_of_what_it_carries(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    let sent = world.wire.rows();
+    let held = world.held().await;
+    assert_eq!(held.len(), 3 * 8, "every row on every replica");
+    for (row, hash) in &held {
+        let bytes = &sent[row];
+        assert_eq!(*hash, Some(sent_hash(row.1 == "cards", bytes)), "{row:?}");
+    }
+    // A row changed is sent again, with its new fingerprint.
+    sqlx::query("UPDATE fixture.cards SET memo = 'changed' WHERE title = 'card 0'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.settle().await;
+    let sent = world.wire.rows();
+    let changed = world.held().await;
+    let mut moved = 0;
+    for (row, hash) in &changed {
+        assert_eq!(*hash, Some(sent_hash(row.1 == "cards", &sent[row])));
+        moved += usize::from(held[row] != *hash);
+    }
+    assert_eq!(moved, 3, "the changed row, on each replica");
+    assert!(world.baseline().await.done, "nothing sent before to take");
+}
+
+/// After the job, every row held has its fingerprint, and it is the one a
+/// send of the row as it is would record; the job sent nothing, and the
+/// status shows it along the way.
+#[sqlx::test(migrations = false)]
+async fn the_job_fingerprints_every_row_held_and_sends_nothing(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    let sent_by_the_relay = world.held().await;
+    world.as_upgraded().await;
+    let messages = world.wire.count();
+    let before = world.baseline().await;
+    assert!(!before.done);
+    assert_eq!((before.hashed, before.missing), (0, 24));
+    assert_eq!(before.finishes_at, None, "not begun");
+    let first = world.step(5).await;
+    assert_eq!((first.passed, first.hashed, first.ended), (5, 5, false));
+    let along = world.baseline().await;
+    assert!(!along.done);
+    assert_eq!((along.hashed, along.missing), (5, 19));
+    assert!(along.finishes_at.is_some(), "an estimate once it has gone");
+    while !world.step(5).await.ended {}
+    let after = world.baseline().await;
+    assert!(after.done);
+    assert_eq!(
+        (after.hashed, after.missing, after.finishes_at),
+        (24, 0, None)
+    );
+    assert_eq!(world.held().await, sent_by_the_relay);
+    assert_eq!(world.wire.count(), messages, "nothing sent");
+    let outbox: i64 = sqlx::query_scalar("SELECT count(*) FROM sync.outbox")
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 0, "nothing written to send");
+    assert_eq!(
+        world.step(5).await,
+        Stepped::default(),
+        "nothing left to do"
+    );
+}
+
+/// A step that does not commit — the relay stopped half-way — is taken
+/// again whole, and one that did is never taken again: every row is
+/// fingerprinted once, with no row left out.
+#[sqlx::test(migrations = false)]
+async fn a_job_cut_short_goes_on_where_it_stopped(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    let sent_by_the_relay = world.held().await;
+    world.as_upgraded().await;
+    assert_eq!(world.step(7).await.passed, 7);
+    {
+        let codecs = codecs();
+        let mut tx = world.pool.begin().await.unwrap();
+        let cut = step(&mut tx, world.server.engine(), &[codecs.as_slice()], 7)
+            .await
+            .unwrap();
+        assert_eq!(cut.hashed, 7);
+        tx.rollback().await.unwrap();
+    }
+    let missing = |held: &BTreeMap<_, Option<i64>>| held.values().filter(|h| h.is_none()).count();
+    assert_eq!(
+        missing(&world.held().await),
+        17,
+        "what did not commit is not kept"
+    );
+    let (mut passed, mut hashed) = (7, 7);
+    loop {
+        let stepped = world.step(7).await;
+        passed += stepped.passed;
+        hashed += stepped.hashed;
+        if stepped.ended {
+            break;
+        }
+    }
+    assert_eq!((passed, hashed), (24, 24), "each row once");
+    assert_eq!(world.held().await, sent_by_the_relay);
+    let kept: (i64, i64, i64) = sqlx::query_as("SELECT hashed, passed, skipped FROM sync.baseline")
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        kept,
+        (24, 24, 0),
+        "each row once, the one cut short included"
+    );
+}
+
+/// A row sent while the job goes keeps the fingerprint of what was sent,
+/// whether the job reaches it after or had read it before the send: the job
+/// only writes a fingerprint still missing.
+#[sqlx::test(migrations = false)]
+async fn a_send_during_the_job_keeps_its_fingerprint(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    world.step(2).await;
+    // Every card changes and is sent again while the job goes: before and
+    // after where it is.
+    sqlx::query("UPDATE fixture.cards SET title = title || ' (edited)', pages = 7")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.settle().await;
+    // And a fingerprint written between the job's read and its write: the
+    // job finds it there.
+    sqlx::query(
+        "UPDATE sync.held SET sent_hash = 42 \
+          WHERE (relation, row_key, replica_id) = \
+                (SELECT relation, row_key, replica_id FROM sync.held WHERE sent_hash IS NULL \
+                  ORDER BY relation, row_key, replica_id DESC LIMIT 1)",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    while !world.step(2).await.ended {}
+    let sent = world.wire.rows();
+    let held = world.held().await;
+    let mut kept = 0;
+    for (row, hash) in &held {
+        if *hash == Some(42) {
+            kept += 1;
+            continue;
+        }
+        assert_eq!(
+            *hash,
+            Some(sent_hash(row.1 == "cards", &sent[row])),
+            "{row:?}"
+        );
+    }
+    assert_eq!(kept, 1, "a fingerprint already there is never overwritten");
+    let edited = sent
+        .iter()
+        .filter(|((_, table, _), bytes)| {
+            table == "cards" && String::from_utf8_lossy(bytes).contains("(edited)")
+        })
+        .count();
+    assert_eq!(
+        edited, 12,
+        "every card on every replica, sent again meanwhile"
+    );
+}
+
+/// A row the job cannot encode again — gone from the server, its delete
+/// not planned yet — is left without a fingerprint and counted missing;
+/// the sweep goes past it, and the next one, begun on the relay's retry,
+/// takes it once it can.
+#[sqlx::test(migrations = false)]
+async fn a_row_that_cannot_be_encoded_again_waits_for_the_next_sweep(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    let item: (Uuid, String) =
+        sqlx::query_as("SELECT id, name FROM fixture.items ORDER BY id LIMIT 1")
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    sqlx::query("DELETE FROM fixture.items WHERE id = $1")
+        .bind(item.0)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    while !world.step(10).await.ended {}
+    let after = world.baseline().await;
+    assert!(!after.done);
+    assert_eq!((after.hashed, after.missing), (21, 3));
+    // Back on the server before its change is planned: the next sweep
+    // takes it.
+    sqlx::query("INSERT INTO fixture.items (id, partition_id, name) VALUES ($1, $2, $3)")
+        .bind(item.0)
+        .bind(world.partition)
+        .bind(&item.1)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let mut conn = world.pool.acquire().await.unwrap();
+    assert!(again(&mut conn).await.unwrap());
+    assert!(!again(&mut conn).await.unwrap(), "once");
+    let anew = world.baseline().await;
+    assert_eq!((anew.done, anew.missing), (false, 3));
+    while !world.step(10).await.ended {}
+    let done = world.baseline().await;
+    assert!(done.done);
+    assert_eq!((done.hashed, done.missing), (24, 0));
+    assert!(!again(&mut conn).await.unwrap(), "nothing to sweep again");
+}
