@@ -522,6 +522,122 @@ async fn one_process_at_a_time_runs_the_relay(pool: PgPool) {
     assert_eq!(wire.items(b).len(), 20, "each sent once");
 }
 
+/// The relay that runs takes the fingerprints of the rows sent before the
+/// engine kept them, beside its passes, and sends nothing for it: a
+/// database brought to schema 6 has every row fingerprinted once the job
+/// went over them, each as a send of it records it.
+#[sqlx::test(migrations = false)]
+async fn the_relay_fingerprints_what_was_sent_before(pool: PgPool) {
+    let (partition, [a, b]) = world(&pool).await;
+    let wire = Wire::default();
+    let server = Server::new(
+        pool.clone(),
+        vec![crate::plan::Audience::new("test", REPLICAS, codecs())],
+        wire.clone(),
+        Anyone::new(pool.clone()),
+        settings(),
+    )
+    .await
+    .unwrap();
+    for n in 0..30 {
+        item(&pool, partition, &format!("item {n}")).await;
+    }
+    server.pass_now().await.unwrap();
+    let held = || async {
+        sqlx::query_as::<_, (Uuid, String, Option<i64>)>(
+            "SELECT replica_id, row_key, sent_hash FROM sync.held ORDER BY 1, 2",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+    };
+    let sent = held().await;
+    assert_eq!(sent.len(), 60);
+    assert!(
+        sent.iter().all(|(_, _, h)| h.is_some()),
+        "every send fingerprints"
+    );
+    sqlx::raw_sql(
+        "UPDATE sync.held SET sent_hash = NULL; DELETE FROM sync.baseline; \
+         INSERT INTO sync.baseline (total) SELECT count(*) FROM sync.held;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let messages = wire.0.lock().unwrap().len();
+    until(&[&server], || async {
+        sqlx::query_scalar::<_, bool>("SELECT ended_at IS NOT NULL FROM sync.baseline")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    })
+    .await;
+    assert_eq!(held().await, sent, "as the sends fingerprinted them");
+    assert_eq!(wire.0.lock().unwrap().len(), messages, "nothing sent");
+    assert_eq!(wire.items(a).len() + wire.items(b).len(), 60);
+}
+
+/// What the retry does to the fingerprints goes on in a transaction of its
+/// own: should it fail, what was set aside is tried again all the same.
+#[sqlx::test(migrations = false)]
+async fn a_retry_tries_again_what_was_set_aside_though_the_fingerprints_fail(pool: PgPool) {
+    let (partition, [a, _]) = world(&pool).await;
+    let server = Server::new(
+        pool.clone(),
+        vec![crate::plan::Audience::new("test", REPLICAS, codecs())],
+        Wire::default(),
+        Anyone::new(pool.clone()),
+        settings(),
+    )
+    .await
+    .unwrap();
+    item(&pool, partition, "an item").await;
+    server.pass_now().await.unwrap();
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM fixture.items")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    // A sweep over, a row left to try again, and another sweep failing to
+    // begin.
+    sqlx::raw_sql(
+        "UPDATE sync.held SET sent_hash = NULL; \
+         UPDATE sync.baseline SET ended_at = now(), missing = 2; \
+         ALTER TABLE sync.baseline ADD CONSTRAINT failing CHECK (ended_at IS NOT NULL) NOT VALID;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sync.quarantine (replica_id, relation, row_key, cause, reason) \
+         VALUES ($1, 'items', $2, 'server', 'a test')",
+    )
+    .bind(a)
+    .bind(id.to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut lock = Lock::take(&pool, LOCK_KEY).await.unwrap().unwrap();
+    server.retry(&mut lock).await.expect("the retry");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM sync.notes WHERE kind = 'retry' AND done_at IS NULL"
+        )
+        .await,
+        1,
+        "the row set aside tried again"
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM sync.baseline WHERE ended_at IS NOT NULL"
+        )
+        .await,
+        1,
+        "no sweep begun"
+    );
+}
+
 /// A row the build cannot encode waits in quarantine; the next process to run
 /// the relay — after a deploy — sends it, with nobody touching the data.
 #[sqlx::test(migrations = false)]

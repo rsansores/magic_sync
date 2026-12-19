@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased
+
+Schemas: server 6, replica 6 (unchanged). Protocol 1 (unchanged). Dashboard
+contract 2 (unchanged: a field added).
+
+- **A fingerprint of what each replica was sent of each row.** `sync.held`
+  gains `sent_hash`: a 64-bit hash (FNV-1a) of the row's canonical form as
+  the relay sent it to that replica — for a table that travels as JSON, the
+  object without its `null` members and the rest by name, each value as
+  sent; for any other, the bytes sent — set by every send. Nothing that is
+  sent changes: the same declaration sends the same bytes, and what the
+  engine declares of an audience is written as before, so no replica is
+  provisioned again by the upgrade (both pinned by tests: the golden
+  messages, and `tests/golden/declared*.txt`). The rows held from before
+  have none, and the relay takes theirs itself: a batch of 5 000 per
+  transaction, as many between two passes as end within a quarter of a
+  second (one, when a batch takes longer), encoded again with the codecs
+  the build declares, sending nothing; it goes
+  on where it stopped after a restart, never overwrites a send's
+  fingerprint, and tries again on its retry timer what it could not encode
+  yet (its table not loading, or a send of the row still to go). A row that
+  will never have one — its replica of no audience, its key no longer
+  parsing, the row gone from the server, or changed with nothing still to
+  send it again — is left without, why recorded beside it
+  (`sync.held.unhashable`), and counted apart. It is the ground
+  a later release stands on to send, after a change of schema, only the rows
+  that would arrive different. The book's *How it works* says the canonical
+  form byte for byte.
+  **Deploy it alone**, with no change to your declarations, codecs or schema
+  in the same deploy (the book's *Upgrading*), and let the fingerprints be
+  taken: `status::Overview::baseline` (`done`, `hashed`, `missing`, `never`
+  by why, `finishes_at`) shows how far the job is, engine-wide; `done` once
+  no row that may still have a fingerprint lacks one.
+  Server schema step 6: `sync.held.sent_hash` and `sync.held.unhashable`,
+  the index `held_unhashed` of the rows without one, and `sync.baseline`; the step counts the rows held
+  and indexes them, which takes as long as reading them once. The server's
+  processes of the earlier build are stopped before it runs; a host with
+  migrations runs `plan::migration(6)`.
+  API: `status::Baseline`, `status::Unhashable`, `status::Overview::baseline`
+  (server).
+
 ## 0.6.0 — 2026-12-01
 
 Schemas: server 5 (unchanged), replica 6. Protocol 1 (unchanged). Dashboard

@@ -2,6 +2,18 @@
 import type { Overview } from '../types.js'
 
 export default {
+  "baseline": {
+    "done": true,
+    "finishes_at": null,
+    "hashed": 0,
+    "missing": 0,
+    "never": {
+      "gone": 0,
+      "no_audience": 0,
+      "stale": 0,
+      "unparsable_key": 0
+    }
+  },
   "contract": 2,
   "health": {
     "failing": {

@@ -51,6 +51,8 @@ compile_error!(
      (one workspace, or one test crate) — build each side in a workspace of its own"
 );
 
+#[cfg(feature = "postgres")]
+mod baseline;
 #[cfg(test)]
 mod conformance;
 mod dialect;
@@ -197,7 +199,7 @@ pub type Conn = sqlx::SqliteConnection;
 /// refuses to run against a database that installed another. It counts the
 /// server's own steps, independent of the replicas' version.
 #[cfg(feature = "postgres")]
-pub const SERVER_SCHEMA_VERSION: i32 = 5;
+pub const SERVER_SCHEMA_VERSION: i32 = 6;
 
 /// The version of the engine's tables on a replica: the replica refuses to
 /// run against a database that installed another. It counts the replica's own
