@@ -550,3 +550,79 @@ async fn a_row_that_cannot_be_encoded_again_waits_for_the_next_sweep(pool: crate
     assert_eq!((done.hashed, done.missing), (24, 0));
     assert!(!again(&mut conn).await.unwrap(), "nothing to sweep again");
 }
+
+/// A held row whose key no longer parses as its table's key holds back no
+/// other: the step fingerprints the rest of its batch, and the sweep goes
+/// past it, counting it missing.
+#[sqlx::test(migrations = false)]
+async fn a_key_that_no_longer_parses_holds_back_no_other_row(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    sqlx::query(
+        "INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence) \
+         SELECT replica_id, relation, 'not|a|key', noted, sequence FROM sync.held \
+          WHERE relation = 'items' LIMIT 1",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sync.baseline SET total = total + 1")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let stepped = world.step(100).await;
+    assert_eq!(
+        (stepped.passed, stepped.hashed, stepped.ended),
+        (25, 24, true)
+    );
+    let after = world.baseline().await;
+    assert_eq!((after.done, after.hashed, after.missing), (false, 24, 1));
+}
+
+/// Another sweep counts from nothing: what the last one went past and
+/// skipped is not read as this one's, so its missing rows are the ones
+/// the last one ended with — a row that lost its fingerprint behind the
+/// sweep included.
+#[sqlx::test(migrations = false)]
+async fn another_sweep_counts_from_nothing(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    let item: Uuid = sqlx::query_scalar("SELECT id FROM fixture.items ORDER BY id LIMIT 1")
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM fixture.items WHERE id = $1")
+        .bind(item)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    assert!(!world.step(10).await.ended);
+    // A row recorded without a fingerprint behind where the sweep is.
+    sqlx::query(
+        "UPDATE sync.held SET sent_hash = NULL \
+          WHERE (relation, row_key, replica_id) = \
+                (SELECT relation, row_key, replica_id FROM sync.held WHERE sent_hash IS NOT NULL \
+                  ORDER BY relation, row_key, replica_id LIMIT 1)",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    while !world.step(10).await.ended {}
+    let after = world.baseline().await;
+    assert_eq!((after.done, after.missing), (false, 4));
+    let mut conn = world.pool.acquire().await.unwrap();
+    assert!(again(&mut conn).await.unwrap());
+    let anew = world.baseline().await;
+    assert_eq!(
+        (anew.done, anew.missing, anew.finishes_at),
+        (false, 4, None),
+        "the sweep about to begin has the four rows ahead of it"
+    );
+    while !world.step(10).await.ended {}
+    let done = world.baseline().await;
+    assert_eq!((done.done, done.missing), (false, 3), "the deleted item's");
+}

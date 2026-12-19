@@ -742,6 +742,10 @@ impl<S: Senders, T: Transport> Server<S, T> {
         let mut refiling = None;
         let mut silenced = Silenced::default();
         let mut judging_kept = false;
+        // Whether the job that fingerprints what was sent before found
+        // nothing to do: it is asked again once the retry may have begun
+        // another sweep, not on every pass.
+        let mut fingerprinting_over = false;
         loop {
             if !lock.still_held().await {
                 tracing::error!("sync: the relay's lock is gone — standing by");
@@ -753,6 +757,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
                 judging_kept = self.keep_judging(&mut lock).await;
             }
             if Instant::now() >= retry_at {
+                fingerprinting_over = false;
                 retry_at = Instant::now()
                     + match self.retry(&mut lock).await {
                         Ok(walk) => {
@@ -785,7 +790,10 @@ impl<S: Senders, T: Transport> Server<S, T> {
             }
             // The fingerprints of rows sent before the engine kept them, a
             // slice at a time between passes: nothing to do once taken.
-            let fingerprinted = self.baseline(&mut lock).await;
+            let mut fingerprinted = 0;
+            if !fingerprinting_over {
+                (fingerprinted, fingerprinting_over) = self.baseline(&mut lock).await;
+            }
             match self.pass(&mut lock).await {
                 Ok(done) => {
                     backoff = self.settings.backoff.first;
@@ -805,9 +813,10 @@ impl<S: Senders, T: Transport> Server<S, T> {
     /// Fingerprints rows sent before the engine kept their fingerprints
     /// ([`crate::baseline`]), as the relay holding `lock`: a batch per
     /// transaction, for [`BASELINE_SLICE`] at most, so a pass waits no longer
-    /// than that. Answers how many held rows it went past; a failure is
-    /// logged, and the next slice takes the same batch again.
-    async fn baseline(&self, lock: &mut Lock) -> usize {
+    /// than that. Answers how many held rows it went past, and whether the
+    /// sweep is over — nothing left to do until another begins; a failure
+    /// is logged, and the next slice takes the same batch again.
+    async fn baseline(&self, lock: &mut Lock) -> (usize, bool) {
         let codecs: Vec<&[Codec<S::Known>]> =
             self.audiences.iter().map(|a| a.codecs.as_slice()).collect();
         let began = Instant::now();
@@ -829,10 +838,11 @@ impl<S: Senders, T: Transport> Server<S, T> {
                         tracing::info!(
                             "sync: fingerprinting what was sent before went over every row"
                         );
-                        break;
+                        return (passed, true);
                     }
+                    // A sweep already over: nothing to do.
                     if stepped.passed == 0 {
-                        break;
+                        return (passed, true);
                     }
                 }
                 Err(e) => {
@@ -841,7 +851,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
                 }
             }
         }
-        passed
+        (passed, false)
     }
 
     /// Keeps what a status judges by, as the relay holding `lock`; answers

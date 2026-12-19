@@ -962,7 +962,7 @@ impl Writer {
         // encoded once in its one snapshot — taken once however many
         // replicas it goes to.
         let mut hashes = Vec::new();
-        let mut hashed: std::collections::HashMap<(String, String), i64> =
+        let mut hashed: std::collections::HashMap<String, std::collections::HashMap<String, i64>> =
             std::collections::HashMap::new();
         let mut gone = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (Ready { replica, mut body }, sequence) in ready.into_iter().zip(drawn) {
@@ -989,9 +989,18 @@ impl Writer {
                         let json = self.json.contains(table.table.as_str());
                         for (key, row) in table.keys.iter().zip(&table.upserts) {
                             let key = key.parts.join("|");
-                            let hash = *hashed
-                                .entry((table.table.clone(), key.clone()))
-                                .or_insert_with(|| crate::baseline::sent_hash(json, row));
+                            let known = hashed
+                                .get(table.table.as_str())
+                                .and_then(|t| t.get(&key))
+                                .copied();
+                            let hash = known.unwrap_or_else(|| {
+                                let hash = crate::baseline::sent_hash(json, row);
+                                hashed
+                                    .entry(table.table.clone())
+                                    .or_default()
+                                    .insert(key.clone(), hash);
+                                hash
+                            });
                             held.0.push(replica);
                             held.1.push(table.table.clone());
                             held.2.push(key);

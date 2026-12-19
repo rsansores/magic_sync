@@ -117,8 +117,9 @@ pub(crate) struct Stepped {
     /// Held rows without a fingerprint it went past.
     pub(crate) passed: usize,
     /// Of those, the ones it fingerprinted: the rest could not be encoded
-    /// again — gone from the server since, or of a replica no audience of
-    /// this build has — and wait for the next sweep.
+    /// again — gone from the server since, keyed as its table no longer
+    /// is, or of a replica no audience of this build has — and wait for
+    /// the next sweep.
     pub(crate) hashed: u64,
     /// It reached the end of the held rows: the sweep is over.
     pub(crate) ended: bool,
@@ -200,7 +201,16 @@ pub(crate) async fn step<P: Sync + 'static>(
         let (Some(planner), Some(codecs)) = (engine.audiences.get(a), codecs.get(a)) else {
             continue;
         };
-        let keys: Vec<String> = keys.into_iter().collect();
+        // A key that no longer parses as the table's key — its type changed
+        // since it was sent — cannot be encoded again: it waits, as a row
+        // that does not encode does, and holds back no other.
+        let keys: Vec<String> = keys
+            .into_iter()
+            .filter(|k| crate::plan::parse_key(&planner.plans[i].key, k).is_ok())
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
         let encoded = planner.encode(conn, codecs, i, &keys, usize::MAX).await?;
         let json = planner.plans[i].encoding == "json";
         for (key, bytes) in encoded.rows {
@@ -263,7 +273,8 @@ pub(crate) async fn step<P: Sync + 'static>(
 pub(crate) async fn again(conn: &mut Conn) -> Result<bool, Error> {
     Ok(sqlx::query(
         "UPDATE sync.baseline SET relation = NULL, row_key = NULL, replica_id = NULL, \
-           total = missing, missing = NULL, began_at = NULL, ended_at = NULL \
+           total = missing, passed = 0, skipped = 0, missing = NULL, began_at = NULL, \
+           ended_at = NULL \
          WHERE ended_at IS NOT NULL AND missing > 0",
     )
     .execute(&mut *conn)
