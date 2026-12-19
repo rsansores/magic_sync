@@ -477,7 +477,8 @@ beside its passes, in a snapshot of its own and no longer than
 and not once a message to the replica, or a later upload from it that let go
 of a row it held, refused one, wrote a setting or answered a wish, moved it
 on: those are dropped, and counted in the replica's status
-(`digests_dropped`).
+(`digests_dropped`). A replica is compared at most once every ten minutes:
+digests that come sooner, or while it is compared, wait until it is due.
 A comparison that runs out of time is logged and shown in the replica's
 status (`compare_failure`) until one reads what the replica holds to the
 end, and the next digests due are compared instead;

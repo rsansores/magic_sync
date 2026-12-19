@@ -963,9 +963,11 @@ within a day of the provisioning they caused are a bug no provisioning cures:
 the server logs them and does not act on them. A digest of a table the server
 neither sends the replica nor holds as a setting — the replica's records, a
 later build's table, one it no longer mirrors — is skipped. Two digests of one table are malformed: none of that `Up`'s digests
-is compared. The server compares a replica's digests at most once every ten
-minutes: those that come sooner are not compared. A replica that skips
-digests loses only this safety net.
+is compared, and an `Up` whose digests name no table it compares leaves
+those it keeps be. The server compares a replica's digests at most once every
+ten minutes: those that come sooner, or while it compares the replica, wait
+until then — the latest of them, as they replace each other. A replica that
+skips digests loses only this safety net.
 
 The server compares them apart from filing the `Up` that carries them: the
 filing keeps them — the latest of each replica — and the server compares
@@ -975,8 +977,8 @@ changes what they are compared with — one that deletes a row the replica
 held, rejects one, writes a row of a setting of its own or answers a wish —
 before it compares them, it does not, and waits for the next; any other `Up`
 leaves them be. A comparison that
-fails or runs out of time is not tried again before the next digests are
-due; nothing the replica sends waits on it.
+fails or runs out of time is not tried again: the digests that come after
+it are compared once due; nothing the replica sends waits on it.
 
 ### A.6 How the server keeps wishes (section 4.5)
 

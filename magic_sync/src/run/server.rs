@@ -181,8 +181,9 @@ pub struct Settings {
     /// server records it holding, in a transaction of its own beside the
     /// passes. Every statement of it is bounded by what is left, so none
     /// outlives it; one that takes longer fails, is logged and shown in a
-    /// status, and the replica's digests are compared again when it next
-    /// sends them, ten minutes after this one at the soonest. What a replica
+    /// status, and the replica's digests are compared again once due, ten
+    /// minutes after this one at the soonest: the latest it sent by then,
+    /// meanwhile included. What a replica
     /// uploads is filed meanwhile all the same. It holds a connection of the
     /// server's pool as long, beside those of the passes and the filings;
     /// no longer than PostgreSQL bounds a statement by (24 days, and some).
@@ -993,7 +994,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
         if let Err(e) = compared {
             tracing::error!(
                 replica = %claimed.replica,
-                "sync: comparing a replica's digests failed — compared again when it next sends them: {e}"
+                "sync: comparing a replica's digests failed — compared again once due: {e}"
             );
             let mut tx = self.begin().await?;
             filing::compare_failed(&mut tx, claimed.replica, &e.to_string()).await?;

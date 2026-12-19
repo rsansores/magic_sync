@@ -844,17 +844,15 @@ async fn a_comparison_failure_stays_shown_until_one_is_compared(pool: crate::DbP
     assert_eq!(
         crate::testkit::compare(&world.pool, &world.codecs, a).await,
         None,
-        "not kept"
+        "not claimed yet"
     );
     assert_eq!(shown().await, (failed.clone(), 2, true), "nor dropped");
 
-    // Compared, and the same.
+    // Compared once due, and the same.
     sqlx::query("UPDATE sync.replicas SET compared_at = NULL")
         .execute(&world.pool)
         .await
         .unwrap();
-    let up = world.saying(a, held().await).await;
-    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
     assert_eq!(
         crate::testkit::compare(&world.pool, &world.codecs, a).await,
         Some(Vec::new())
@@ -946,7 +944,7 @@ async fn digests_that_differ_provision_again_once_a_day_when_compared(pool: crat
 /// A comparison that takes longer than it may is cut short by the database
 /// — nothing of it left running — while the replica's next upload files as
 /// if nothing waited; and it is not tried again before the next digests are
-/// due, whatever comes meanwhile.
+/// due: those that came meanwhile wait, and are compared once due.
 #[sqlx::test(migrations = false)]
 async fn a_comparison_out_of_time_leaves_nothing_running_and_holds_back_no_upload(
     pool: crate::DbPool,
@@ -1014,24 +1012,113 @@ async fn a_comparison_out_of_time_leaves_nothing_running_and_holds_back_no_uploa
 
     assert_eq!(
         world.waiting().await,
-        0,
-        "the digests that came meanwhile are not due"
+        1,
+        "the digests that came meanwhile are kept"
     );
     assert_eq!(
         crate::testkit::compare(&world.pool, &world.codecs, a).await,
         None,
-        "not tried again"
+        "not tried again before they are due"
     );
+    assert_eq!(world.waiting().await, 1, "they wait");
     sqlx::query("UPDATE sync.replicas SET compared_at = now() - interval '11 minutes'")
         .execute(&world.pool)
         .await
         .unwrap();
-    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
     assert_eq!(
         crate::testkit::compare(&world.pool, &world.codecs, a).await,
         Some(Vec::new()),
-        "the next digests due are compared"
+        "compared once due, nothing filed since"
     );
+    assert_eq!(world.waiting().await, 0);
+}
+
+/// Digests that come within ten minutes (`COMPARED`) of a replica's last
+/// comparison are kept, not claimed before they are due — by the relay,
+/// which claims any replica's, nor for this one — and compared once they
+/// are: not lost until the next.
+#[sqlx::test(migrations = false)]
+async fn digests_not_due_wait_until_they_are(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, b] = world.replicas;
+    world.item("one").await;
+    world.pass(&Fake::default()).await;
+    world.acknowledge(a, world.last_sent(a).await).await;
+    world.acknowledge(b, world.last_sent(b).await).await;
+    sqlx::query("UPDATE sync.replicas SET compared_at = now() - interval '5 minutes'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let up = world
+        .saying(a, vec![digest("items", &["not held".to_owned()])])
+        .await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    assert_eq!(world.waiting().await, 1, "kept");
+    let claimed = || async {
+        let mut tx = world.pool.begin().await.unwrap();
+        let claimed = crate::filing::claim(&mut tx, None).await.unwrap();
+        tx.commit().await.unwrap();
+        claimed.map(|claimed| claimed.replica)
+    };
+    assert_eq!(claimed().await, None, "not due: not claimed");
+    assert_eq!(
+        crate::testkit::compare(&world.pool, &world.codecs, a).await,
+        None,
+        "nor for it"
+    );
+    assert_eq!(world.waiting().await, 1, "still waiting");
+
+    // Another replica's due digests are claimed past them.
+    sqlx::query("UPDATE sync.replicas SET compared_at = NULL WHERE replica_id = $1")
+        .bind(b)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let up = world.saying(b, Vec::new()).await;
+    let up = Up {
+        digests: vec![digest("items", &[])],
+        ..up
+    };
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, b, &()).await;
+    assert_eq!(claimed().await, Some(b), "the one due");
+    assert_eq!(world.waiting().await, 1, "a's still waiting");
+
+    sqlx::query("UPDATE sync.replicas SET compared_at = now() - interval '11 minutes'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        crate::testkit::compare(&world.pool, &world.codecs, a).await,
+        Some(vec!["items".to_owned()]),
+        "compared once due"
+    );
+    assert_eq!(world.count(RESYNCS).await, 1);
+    assert_eq!(world.count(DROPPED).await, 0, "none dropped");
+}
+
+/// Digests that name no table the server compares — of a later build's, say
+/// — are nothing to compare: the digests waiting stay, and are compared.
+#[sqlx::test(migrations = false)]
+async fn digests_of_no_table_compared_leave_those_waiting_be(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    world.item("one").await;
+    world.pass(&Fake::default()).await;
+    world.acknowledge(a, world.last_sent(a).await).await;
+    let up = world
+        .saying(a, vec![digest("items", &["not held".to_owned()])])
+        .await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    let up = world
+        .saying(a, vec![digest("of a later build", &["one".to_owned()])])
+        .await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    assert_eq!(
+        crate::testkit::compare(&world.pool, &world.codecs, a).await,
+        Some(vec!["items".to_owned()]),
+        "the digests waiting, compared"
+    );
+    assert_eq!(world.count(RESYNCS).await, 1);
 }
 
 /// Filing an upload with the digests of a replica that holds a million rows

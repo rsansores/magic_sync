@@ -149,8 +149,9 @@ longer than `Settings::compare_timeout`, or the database failed — and
 `compare_failed_at` when, until a comparison reads what the replica holds to
 the end: digests not due yet, dropped out of date, or of no table the
 server compares, leave it shown. Its
-uploads are filed all the same, and its digests are compared again when it
-next sends them.
+uploads are filed all the same, and its digests are compared again once
+due — ten minutes after the comparison that failed at the soonest — the
+latest it sent by then.
 
 Digests are compared only as the server's record stood when they came: once
 the server sent the replica more, or filed a later upload from it that let

@@ -74,8 +74,13 @@ contract 2 (unchanged: fields added).
   out of time is logged, shown in the replica's status until a comparison
   reads what the replica holds to the end — digests not due, or dropped
   out of date, leave it shown — and not tried
-  again before the next digests are due, ten minutes after it at the
-  soonest; nothing the replica uploads waits on it. With a million rows held, an upload with
+  again: the digests that come after it are compared once due, ten minutes
+  after it at the soonest; nothing the replica uploads waits on it. A
+  replica is compared at most once every ten minutes: digests that come
+  sooner, or while it is compared, wait until it is due — the latest
+  replacing those before, in their place — rather than being lost until
+  the next; an upload whose digests name no table the server compares
+  leaves those waiting be. With a million rows held, an upload with
   digests files as fast as one without (2 ms), and the comparison takes
   half a second apart.
   **Behaviour: a host's test that files digests and expects the comparison

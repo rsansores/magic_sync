@@ -165,8 +165,6 @@ struct Standing {
     snapshot: Option<i64>,
     /// And the one that ended it.
     snapshot_end: Option<i64>,
-    /// When its digests were last compared.
-    compared_at: Option<DateTime<Utc>>,
 }
 
 /// The server filing what `sender` uploaded, in the caller's transaction:
@@ -591,7 +589,6 @@ struct Recorded {
     applied_nonce: Option<i64>,
     snapshot: Option<i64>,
     snapshot_end: Option<i64>,
-    compared_at: Option<DateTime<Utc>>,
 }
 
 /// Takes `sender`'s row of the replicas for the caller's transaction, so its
@@ -622,7 +619,7 @@ async fn standing(conn: &mut Conn, sender: Uuid) -> Result<Standing, Error> {
         "SELECT c.last_sequence AS last, c.last_nonce, \
                 CASE WHEN r.applied_epoch = $2 THEN r.applied_sequence END AS applied, \
                 CASE WHEN r.applied_epoch = $2 THEN r.applied_nonce END AS applied_nonce, \
-                c.snapshot_sequence AS snapshot, c.snapshot_end, r.compared_at \
+                c.snapshot_sequence AS snapshot, c.snapshot_end \
            FROM sync.replicas r LEFT JOIN sync.chains c USING (replica_id) \
           WHERE r.replica_id = $1 FOR UPDATE OF r",
     )
@@ -640,7 +637,6 @@ async fn standing(conn: &mut Conn, sender: Uuid) -> Result<Standing, Error> {
         applied: pair(recorded.applied, recorded.applied_nonce),
         snapshot: recorded.snapshot,
         snapshot_end: recorded.snapshot_end,
-        compared_at: recorded.compared_at,
     })
 }
 
@@ -1135,12 +1131,14 @@ impl From<&envelope::Digest> for HeldThere {
 /// due: once the replica has applied every message recorded for it —
 /// `applied`, the last it confirmed, is the last the server sent it; with a
 /// message on its way they would differ for nothing, and the next digests
-/// are compared instead — and no sooner than [`COMPARED`] after the last
-/// comparison. A table this server does not send, nor holds the settings
-/// of — of a later build's, or one it no longer sends — is the replica's own
-/// to hold, and not kept; digests of one table twice are malformed, and
-/// none is. The latest digests of a replica replace any not compared yet,
-/// in their place: digests that keep coming wait no longer for it.
+/// are compared instead. A table this server does not send, nor holds the
+/// settings of — of a later build's, or one it no longer sends — is the
+/// replica's own to hold, and not kept; digests of one table twice are
+/// malformed, and none is; digests of no table it compares are nothing to
+/// compare, and leave those waiting be. The latest digests of a replica
+/// replace any not compared yet, in their place: digests that keep coming
+/// wait no longer for it. Kept however lately the replica was compared, or
+/// while it is: [`claim`] takes them once due.
 async fn keep_digests<P: Sync + 'static>(
     conn: &mut Conn,
     codecs: &[Codec<P>],
@@ -1150,13 +1148,6 @@ async fn keep_digests<P: Sync + 'static>(
     applied: i64,
 ) -> Result<(), Error> {
     if upload.digests.is_empty() {
-        return Ok(());
-    }
-    if standing
-        .compared_at
-        .is_some_and(|at| Utc::now() - at < COMPARED)
-    {
-        tracing::debug!(%replica, "sync: digests compared a moment ago — not again yet");
         return Ok(());
     }
     let mut tables = std::collections::BTreeSet::new();
@@ -1176,6 +1167,12 @@ async fn keep_digests<P: Sync + 'static>(
         .filter(|d| codec_of(codecs, &d.table).is_some_and(|c| c.sent_down() || setting(c)))
         .map(HeldThere::from)
         .collect();
+    // None of a table it compares: nothing to compare, and digests waiting
+    // stay — an empty list would compare nothing in their place.
+    if digests.is_empty() {
+        tracing::debug!(%replica, "sync: digests of no table the server compares — not kept");
+        return Ok(());
+    }
     // Kept with what the server records of the replica as this upload
     // left it — every change of the upload's own before them: compared only
     // while no later upload changed it (see `claim`).
@@ -1272,28 +1269,36 @@ struct Waiting {
 
 /// Claims, in the caller's transaction — one of its own, committed before
 /// they are compared — the digests that waited longest to be compared, of
-/// `only` when given: they leave the queue, and the replica counts as
-/// compared now, so that a comparison that fails is not tried again before
-/// [`COMPARED`] — what the next digests bring is; one that finds them out of
-/// date gives that back ([`compare`]). Digests the replica or the
-/// server moved on from — a later upload from it let go of rows it held
-/// then, refused one, wrote a setting or answered a wish ([`held_changed`]),
-/// or the server
-/// sent it more — leave unclaimed, and the next are compared instead; any
-/// other upload leaves them be, however often it comes. A replica being filed is
-/// passed over, and its digests claimed once its filing is done; `None`
-/// when no digests wait.
+/// `only` when given, of a replica due: not compared within [`COMPARED`],
+/// however often it sends them — a comparison reads what it holds whole.
+/// Digests of a replica not due — compared a moment ago, or being compared
+/// now — are not claimed: they wait, in their place, until it is, and the
+/// latest it sends meanwhile replace them ([`keep_digests`]). Claimed, they
+/// leave the queue, and the replica counts as compared now, so that a
+/// comparison that fails is not tried again before [`COMPARED`] — what the
+/// digests it sends next bring is, once due; one that finds them out of
+/// date gives that back ([`compare`]). Digests the replica or the server
+/// moved on from — a later upload from it let go of rows it held then,
+/// refused one, wrote a setting or answered a wish ([`held_changed`]), or
+/// the server sent it more — leave unclaimed, counted dropped
+/// ([`dropped`]), and the next are compared instead; any other upload
+/// leaves them be, however often it comes. A replica being filed is passed
+/// over, and its digests claimed once its filing is done; `None` when no
+/// digests due wait.
 pub(crate) async fn claim(conn: &mut Conn, only: Option<Uuid>) -> Result<Option<Claimed>, Error> {
     loop {
         let waiting: Option<Waiting> = sqlx::query_as(
             "SELECT d.replica_id, d.applied, d.digests, d.held_changes, r.compared_at, \
                     r.compare_failed_at IS NOT NULL AS failed \
                FROM sync.digests d JOIN sync.replicas r ON r.replica_id = d.replica_id \
-              WHERE $1::uuid IS NULL OR d.replica_id = $1 \
+              WHERE ($1::uuid IS NULL OR d.replica_id = $1) \
+                AND (r.compared_at IS NULL \
+                     OR r.compared_at <= now() - make_interval(secs => $2)) \
               ORDER BY d.received_at LIMIT 1 \
                 FOR UPDATE OF d, r SKIP LOCKED",
         )
         .bind(only)
+        .bind(COMPARED.as_secs_f64())
         .fetch_optional(&mut *conn)
         .await?;
         let Some(Waiting {
@@ -1680,7 +1685,7 @@ pub(crate) async fn compare_failed(conn: &mut Conn, replica: Uuid, why: &str) ->
 /// How long after comparing a replica's digests the server compares them
 /// again, however often it sends them: a comparison reads what it holds
 /// whole.
-const COMPARED: chrono::TimeDelta = chrono::TimeDelta::minutes(10);
+const COMPARED: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// Tables a backlog may name: more than any server mirrors.
 const BACKLOG_TABLES: usize = 1024;
