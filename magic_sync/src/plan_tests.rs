@@ -2536,6 +2536,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0x8a3d_90b7_c465_07f0,
         0x58d1_a267_ae4a_3c3c,
         0xb0ed_c0e6_c5eb_ddf3,
+        0x0a49_d15e_dac7_767b,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -2643,7 +2644,10 @@ async fn a_schema_of_version_5_is_upgraded_keeping_what_replicas_hold(pool: crat
     let mut tx = conn.begin().await.expect("a transaction");
     migrate(&mut tx).await.expect("upgraded");
     tx.commit().await.expect("upgraded");
-    assert_eq!(version(&mut conn).await.unwrap(), Some(6));
+    assert_eq!(
+        version(&mut conn).await.unwrap(),
+        Some(crate::SERVER_SCHEMA_VERSION)
+    );
     let held: Vec<(String, i64, i64, Option<i64>)> = sqlx::query_as(
         "SELECT row_key, noted, sequence, sent_hash FROM sync.held ORDER BY row_key",
     )
@@ -2664,6 +2668,53 @@ async fn a_schema_of_version_5_is_upgraded_keeping_what_replicas_hold(pool: crat
             .await
             .expect("the job");
     assert_eq!(baseline, (3, 0, None, None), "about to begin, three to go");
+}
+
+/// A database of version 6 is brought to 7 keeping what it records of its
+/// replicas: no digests waiting, and no comparison failed.
+#[sqlx::test(migrations = false)]
+async fn a_schema_of_version_6_is_upgraded_keeping_its_replicas(pool: crate::DbPool) {
+    let mut conn = pool.acquire().await.expect("a connection");
+    sqlx::raw_sql("DROP SCHEMA IF EXISTS sync CASCADE")
+        .execute(&mut *conn)
+        .await
+        .expect("drop the schema");
+    for step in 1..=6 {
+        sqlx::raw_sql(&migration(step).expect("a released step"))
+            .execute(&mut *conn)
+            .await
+            .expect("the step");
+    }
+    let replica = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO sync.replicas (replica_id, live, compared_at, last_heard_at) \
+         VALUES ($1, true, now(), now())",
+    )
+    .bind(replica)
+    .execute(&mut *conn)
+    .await
+    .expect("a replica of version 6");
+    let mut tx = conn.begin().await.expect("a transaction");
+    migrate(&mut tx).await.expect("upgraded");
+    tx.commit().await.expect("upgraded");
+    assert_eq!(
+        version(&mut conn).await.unwrap(),
+        Some(crate::SERVER_SCHEMA_VERSION)
+    );
+    let kept: (bool, bool, bool, bool) = sqlx::query_as(
+        "SELECT live, compared_at IS NOT NULL, compare_failed_at IS NULL, compare_failure IS NULL \
+           FROM sync.replicas WHERE replica_id = $1",
+    )
+    .bind(replica)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("kept");
+    assert_eq!(kept, (true, true, true, true));
+    let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM sync.digests")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("the digests waiting");
+    assert_eq!(waiting, 0);
 }
 
 #[sqlx::test(migrations = false)]

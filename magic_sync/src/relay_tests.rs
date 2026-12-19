@@ -2717,6 +2717,9 @@ mod status;
 #[path = "wish_tests.rs"]
 mod wishes;
 
+#[path = "compare_tests.rs"]
+mod compare;
+
 /// Replicas are sent to side by side, as many at once as the relay says and
 /// no more, each its messages one after the other, in order.
 #[sqlx::test(migrations = false)]

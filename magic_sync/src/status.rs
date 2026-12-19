@@ -425,6 +425,13 @@ pub struct ReplicaOverview {
     pub waiting_since: Option<DateTime<Utc>>,
     /// When the server last heard from it: an upload of any kind.
     pub last_heard_at: Option<DateTime<Utc>>,
+    /// Why comparing its digests with what the server records last failed —
+    /// it took longer than `Settings::compare_timeout`, or the database
+    /// failed — while none has been compared since: they are compared again
+    /// when it next sends them. Its uploads are filed all the same.
+    pub compare_failure: Option<String>,
+    /// When that comparison failed.
+    pub compare_failed_at: Option<DateTime<Utc>>,
     /// What it last said it wrote and the server has not filed, per table:
     /// `None` until it says.
     pub backlog: Option<Backlog>,
@@ -1117,6 +1124,8 @@ struct Recorded {
     backlog: Option<sqlx::types::Json<Vec<crate::filing::Said>>>,
     backlog_at: Option<DateTime<Utc>>,
     last_heard_at: Option<DateTime<Utc>>,
+    compare_failure: Option<String>,
+    compare_failed_at: Option<DateTime<Utc>>,
     /// Quiet for longer than it said it would.
     silent: bool,
     filed: Option<sqlx::types::Json<BTreeMap<String, DateTime<Utc>>>>,
@@ -1895,7 +1904,8 @@ impl Engine {
                     r.last_sent_at AS sent_at, r.applied_at, \
                     coalesce({}, false) AS unconfirmed, \
                     r.backlog, r.backlog_at, greatest(r.last_sent_at, r.applied_at) AS waiting_since, \
-                    r.last_heard_at, {} AS silent, r.filed, \
+                    r.last_heard_at, r.compare_failure, r.compare_failed_at, \
+                    {} AS silent, r.filed, \
                     coalesce(q.n, 0) AS quarantined, coalesce(q.fix, 0) AS awaiting, \
                     coalesce(i.n, 0) AS unfiled, \
                     coalesce(o.n, 0) AS owed, \
@@ -1973,6 +1983,8 @@ impl Engine {
                     applied_at: r.applied_at,
                     waiting_since: r.waiting_since.filter(|_| r.unconfirmed),
                     last_heard_at: r.last_heard_at,
+                    compare_failure: r.compare_failure,
+                    compare_failed_at: r.compare_failed_at,
                     backlog,
                     filed: r
                         .filed

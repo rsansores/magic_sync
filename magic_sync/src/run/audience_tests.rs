@@ -467,6 +467,7 @@ async fn digests_are_compared_against_the_replicas_audience(pool: PgPool) {
                 .receive(world.erp, &up.encode_to_vec())
                 .await
                 .unwrap();
+            world.server.compare_now().await.unwrap();
         }
     };
 
@@ -483,6 +484,116 @@ async fn digests_are_compared_against_the_replicas_audience(pool: PgPool) {
 
     say(vec![digest("regions", &[REGION]), digest("districts", &[])]).await;
     assert_eq!(resyncs().await, [world.erp], "it alone provisioned again");
+}
+
+/// A comparison of a replica's digests that takes longer than the server
+/// lets it is logged and shown in a status until one is compared; nothing
+/// of it is left running, the replica's uploads file meanwhile, and its
+/// digests are compared again only once the next are due.
+#[sqlx::test(migrations = false)]
+async fn a_comparison_out_of_time_shows_in_a_status_until_one_is_compared(pool: PgPool) {
+    use crate::envelope::{fingerprint, Digest, Up};
+    let world = World::new(pool).await;
+    world
+        .exec(&format!(
+            "INSERT INTO fixture.regions VALUES ('{REGION}', '{{p}}', 'coast');"
+        ))
+        .await;
+    world.settle().await;
+    let server = Server::with_engine(
+        world.pool.clone(),
+        world.server.engine().clone(),
+        audiences(),
+        world.wire.clone(),
+        Anyone::new(world.pool.clone()),
+        Settings {
+            compare_timeout: std::time::Duration::from_millis(300),
+            ..Settings::default()
+        },
+    )
+    .expect("a server in a hurry");
+    let last: i64 =
+        sqlx::query_scalar("SELECT last_sequence FROM sync.chains WHERE replica_id = $1")
+            .bind(world.erp)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    let up = Up {
+        digests: vec![Digest {
+            table: "regions".to_owned(),
+            count: 1,
+            fingerprint: fingerprint([REGION.to_owned()]),
+        }],
+        ..crate::testkit::confirmation(&world.pool, world.erp, u64::try_from(last).unwrap()).await
+    }
+    .encode_to_vec();
+    let failure = || async {
+        let mut conn = world.pool.acquire().await.unwrap();
+        let overview = world
+            .server
+            .engine()
+            .overview(&mut conn, crate::status::Scope::All, 10)
+            .await
+            .unwrap();
+        let erp = overview
+            .replicas
+            .first
+            .into_iter()
+            .find(|r| r.replica == world.erp)
+            .expect("the ERP");
+        (erp.compare_failure, erp.compare_failed_at.is_some())
+    };
+    let resyncs = "SELECT count(*) FROM sync.notes WHERE kind = 'resync' AND done_at IS NULL";
+    let count = |sql: &'static str| async {
+        sqlx::query_scalar::<_, i64>(sql)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap()
+    };
+
+    server.receive(world.erp, &up).await.unwrap();
+    let mut locker = world.pool.begin().await.unwrap();
+    // What the comparison reads, held from it, as long as it may take.
+    sqlx::query("LOCK TABLE sync.held IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *locker)
+        .await
+        .unwrap();
+    assert_eq!(server.compare_now().await.unwrap(), 1, "one tried");
+    let running: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity \
+          WHERE datname = current_database() AND pid <> pg_backend_pid() \
+            AND backend_type = 'client backend' \
+            AND (state = 'active' OR wait_event_type = 'Lock')",
+    )
+    .fetch_one(&mut *locker)
+    .await
+    .unwrap();
+    assert_eq!(running, 0, "nothing of it left running");
+    locker.rollback().await.unwrap();
+    let (why, failed) = failure().await;
+    assert!(
+        why.as_deref()
+            .is_some_and(|why| why.contains("statement timeout")),
+        "{why:?}"
+    );
+    assert!(failed);
+
+    server.receive(world.erp, &up).await.unwrap();
+    assert_eq!(
+        server.compare_now().await.unwrap(),
+        0,
+        "not again before the next digests are due"
+    );
+    assert!(failure().await.0.is_some(), "shown until one is compared");
+
+    sqlx::query("UPDATE sync.replicas SET compared_at = now() - interval '11 minutes'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    server.receive(world.erp, &up).await.unwrap();
+    assert_eq!(server.compare_now().await.unwrap(), 1);
+    assert_eq!(failure().await, (None, false), "compared since");
+    assert_eq!(count(resyncs).await, 0, "it holds what is recorded");
 }
 
 /// A change of a list is a change of every ERP district that copies its

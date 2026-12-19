@@ -2,8 +2,8 @@
 
 ## 0.7.0 — 2026-12-19
 
-Schemas: server 6, replica 6 (unchanged). Protocol 1 (unchanged). Dashboard
-contract 2 (unchanged: a field added).
+Schemas: server 7, replica 6 (unchanged). Protocol 1 (unchanged). Dashboard
+contract 2 (unchanged: fields added).
 
 - **A fingerprint of what each replica was sent of each row.** `sync.held`
   gains `sent_hash`: a 64-bit hash (FNV-1a) of the row's canonical form as
@@ -40,6 +40,43 @@ contract 2 (unchanged: a field added).
   migrations runs `plan::migration(6)`.
   API: `status::Baseline`, `status::Unhashable`, `status::Overview::baseline`
   (server).
+
+- **Digests are compared apart from the filing that brings them.** The
+  server compared what a replica says it holds with what it records inside
+  the transaction that filed the upload carrying the digests, reading every
+  row it records the replica holding: for a large replica, longer than a
+  host lets a filing take. The statement was cancelled, the whole filing
+  failed — a timeout is transient, so it was not set aside — and the same
+  upload came again, failing the same way, for ever, while the cancelled
+  query could go on running in the database. Now the filing only keeps the
+  digests (`sync.digests`, the latest of each replica) and reads nothing of
+  what the replica holds; the relay compares them beside its passes, a
+  replica at a time: it claims them in a short transaction of its own,
+  counting the replica as compared, then reads what it holds in a
+  `REPEATABLE READ` snapshot, a table at a time in batches of 10 000 keys,
+  every statement bounded by what is left of `Settings::compare_timeout`
+  (a minute), so the database cancels whatever would outlive it. What is
+  compared, and what comes of it, is as before: the same fingerprint, the
+  rows the replica refused left out, settings and answers as the server
+  holds them (skipped while it keeps uploads of them it has not filed), a
+  replica that differs provisioned again — once a day at most — and
+  digests compared only as the record stood when they came: not once the
+  server sent the replica more, nor once it filed a later upload from it,
+  which may let go of rows it held then. A comparison that fails or runs
+  out of time is logged, shown in the replica's status, and not tried
+  again before the next digests are due, ten minutes after it at the
+  soonest; nothing the replica uploads waits on it. With a million rows held, an upload with
+  digests files as fast as one without (2 ms), and the comparison takes
+  half a second apart.
+  **Behaviour: a host's test that files digests and expects the comparison
+  done** — a replica provisioned again — calls `Server::compare_now`
+  first, as it calls `Server::pass_now` for a pass.
+  Server schema step 7: `sync.digests`, and `sync.replicas.compare_failed_at`
+  and `compare_failure`; a host with migrations runs
+  `plan::migration(7)` before the triggers' script.
+  API: `run::server::Settings::compare_timeout`,
+  `run::server::Server::compare_now`,
+  `status::ReplicaOverview::{compare_failure, compare_failed_at}` (server).
 
 ## 0.6.0 — 2026-12-01
 

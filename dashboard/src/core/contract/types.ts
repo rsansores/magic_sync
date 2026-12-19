@@ -178,6 +178,17 @@ waiting_since: string | null,
  */
 last_heard_at: string | null, 
 /**
+ * Why comparing its digests with what the server records last failed —
+ * it took longer than `Settings::compare_timeout`, or the database
+ * failed — while none has been compared since: they are compared again
+ * when it next sends them. Its uploads are filed all the same.
+ */
+compare_failure: string | null, 
+/**
+ * When that comparison failed.
+ */
+compare_failed_at: string | null, 
+/**
  * What it last said it wrote and the server has not filed, per table:
  * `None` until it says.
  */

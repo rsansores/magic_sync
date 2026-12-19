@@ -143,6 +143,12 @@ and a replica heard before then is silent only once it has said nothing
 for its keepalives counted from then: after the server was down, the fleet
 is not taken for silent. A role that reads a status reads `sync.settings`.
 
+A replica's `compare_failure` says why comparing its digests with what the
+server records (see [How it works](../how-it-works.md)) last failed — it took
+longer than `Settings::compare_timeout`, or the database failed — and
+`compare_failed_at` when, until one is compared: its uploads are filed all
+the same, and its digests are compared again when it next sends them.
+
 `engine().states(&mut conn, scope)` answers every replica's state at once,
 and nothing else of them: what a map of the fleet colours its tiles by —
 some 15 ms over 4000 replicas.

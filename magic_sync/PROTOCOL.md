@@ -967,6 +967,14 @@ is compared. The server compares a replica's digests at most once every ten
 minutes: those that come sooner are not compared. A replica that skips
 digests loses only this safety net.
 
+The server compares them apart from filing the `Up` that carries them: the
+filing keeps them — the latest of each replica — and the server compares
+them shortly after, in a time it bounds, as its record stood when they
+came. Once it filed a later `Up` from the replica, or sent it more, before
+it compares them, it does not, and waits for the next. A comparison that
+fails or runs out of time is not tried again before the next digests are
+due; nothing the replica sends waits on it.
+
 ### A.6 How the server keeps wishes (section 4.5)
 
 The server writes a wish of a setting row when its host asks, in the host's

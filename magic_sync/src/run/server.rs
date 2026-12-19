@@ -177,6 +177,14 @@ pub struct Settings {
     /// was heard before: no replica is silent for a time no server
     /// listened. A replica that says none never is.
     pub silent_after_keepalives: NonZeroU32,
+    /// How long comparing one replica's digests may take — reading what the
+    /// server records it holding, in a transaction of its own beside the
+    /// passes. Every statement of it is bounded by what is left, so none
+    /// outlives it; one that takes longer fails, is logged and shown in a
+    /// status, and the replica's digests are compared again when it next
+    /// sends them, ten minutes after this one at the soonest. What a replica
+    /// uploads is filed meanwhile all the same.
+    pub compare_timeout: Duration,
 }
 
 impl Default for Settings {
@@ -201,6 +209,7 @@ impl Default for Settings {
             stuck_after: Duration::from_secs(15 * 60),
             behind_after: crate::BEHIND_AFTER,
             silent_after_keepalives: NonZeroU32::new(3).expect("not zero"),
+            compare_timeout: Duration::from_secs(60),
         }
     }
 }
@@ -220,6 +229,7 @@ impl Settings {
             ("watch_every", self.watch_every),
             ("stuck_after", self.stuck_after),
             ("behind_after", self.behind_after),
+            ("compare_timeout", self.compare_timeout),
         ];
         if let Some((what, _)) = zero.iter().find(|(_, d)| d.is_zero()) {
             return Err(Error::Misuse(format!(
@@ -730,9 +740,21 @@ impl<S: Senders, T: Transport> Server<S, T> {
         Ok(outcome.done + published.sent)
     }
 
-    /// The relay, for as long as this process holds `lock`.
-    async fn lead(&self, mut lock: Lock) {
+    /// The relay, for as long as this process holds `lock`: the passes and
+    /// what runs between them, and beside them the comparison of the digests
+    /// replicas send — on connections of its own, so neither waits on the
+    /// other.
+    async fn lead(&self, lock: Lock) {
         tracing::info!("sync: this process runs the relay");
+        tokio::select! {
+            () = self.steer(lock) => {}
+            () = self.compare_on() => {}
+        }
+    }
+
+    /// The passes, and what runs between them, for as long as this process
+    /// holds `lock`.
+    async fn steer(&self, mut lock: Lock) {
         let mut backoff = self.settings.backoff.first;
         // Due now: taking the lock is usually a deploy, which may have fixed
         // what was set aside. A step that failed is due again after the
@@ -871,6 +893,86 @@ impl<S: Senders, T: Transport> Server<S, T> {
             }
         }
         (passed, Slice::More)
+    }
+
+    /// Compares the digests replicas send as they come, one replica after
+    /// another, for as long as the relay runs; looks again every
+    /// `Settings::idle` when none waits.
+    async fn compare_on(&self) {
+        loop {
+            match self.compare_next().await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => tracing::warn!("sync: digests to compare could not be claimed: {e}"),
+            }
+            tokio::time::sleep(self.settings.idle).await;
+        }
+    }
+
+    /// Compares, now, the digests replicas sent that wait to be compared —
+    /// what the relay does beside its passes — and provisions again a
+    /// replica that holds other than recorded, for a host's tests or a tool;
+    /// answers how many replicas' digests it compared. A comparison that
+    /// fails is logged and shown in a status
+    /// ([`ReplicaOverview::compare_failure`](crate::status::ReplicaOverview::compare_failure)),
+    /// and holds back none of the others.
+    ///
+    /// # Errors
+    ///
+    /// The database failed while claiming digests, or recording that a
+    /// comparison failed.
+    pub async fn compare_now(&self) -> Result<usize, Error> {
+        let mut compared = 0;
+        while self.compare_next().await? {
+            compared += 1;
+        }
+        Ok(compared)
+    }
+
+    /// Compares the digests that waited longest; answers whether any did.
+    async fn compare_next(&self) -> Result<bool, Error> {
+        let claimed = {
+            let mut tx = self.begin().await?;
+            let claimed = filing::claim(&mut tx, None).await?;
+            tx.commit().await?;
+            claimed
+        };
+        let Some(claimed) = claimed else {
+            return Ok(false);
+        };
+        let compared = async {
+            let audience = {
+                let mut tx = self.begin().await?;
+                let audience = self.engine.audience_of(&mut tx, claimed.replica).await?;
+                tx.commit().await?;
+                audience
+            };
+            // No replica of any audience any more: nothing it holds is
+            // recorded.
+            let Some(audience) = audience else {
+                return Ok(());
+            };
+            filing::compare(
+                &self.pool,
+                self.settings.role.as_deref(),
+                &self.audiences[audience].codecs,
+                &claimed,
+                self.settings.compare_timeout,
+            )
+            .await
+            .map(|_| ())
+        }
+        .await;
+        if let Err(e) = compared {
+            tracing::error!(
+                replica = %claimed.replica,
+                "sync: comparing a replica's digests failed — compared again when it next sends them: {e}"
+            );
+            let mut tx = self.begin().await?;
+            filing::compare_failed(&mut tx, claimed.replica, &e.to_string()).await?;
+            tx.commit().await?;
+        }
+        Ok(true)
     }
 
     /// Keeps what a status judges by, as the relay holding `lock`; answers
@@ -1174,7 +1276,7 @@ impl Silenced {
 }
 
 /// A transaction begun with `statement`, that assumes `role` when there is one.
-async fn begin(
+pub(crate) async fn begin(
     pool: &PgPool,
     statement: &'static str,
     role: Option<&str>,

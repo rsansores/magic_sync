@@ -470,6 +470,15 @@ refused, as it does). It only compares once the replica has applied every messag
 for it, so a message on its way is never mistaken for drift. If they differ,
 the replica is provisioned again from scratch.
 
+Reading what a replica holds takes time — seconds for a million rows — so the
+filing of the upload only keeps the digests, and the relay compares them
+beside its passes, in a snapshot of its own and no longer than
+`Settings::compare_timeout` (a minute): as the record stood when they came,
+and not once a later upload from the replica or a message to it moved it on.
+A comparison that runs out of time is logged and shown in the replica's
+status (`compare_failure`), and the next digests due are compared instead;
+what the replica uploads is filed meanwhile all the same.
+
 So even a failure nobody predicted, or one misclassified as harmless, ends with
 the replica holding exactly what it should, without anyone noticing it first.
 

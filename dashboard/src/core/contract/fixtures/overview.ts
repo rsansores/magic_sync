@@ -131,6 +131,8 @@ export default {
         "audience": "test",
         "awaiting_fix": 4,
         "backlog": null,
+        "compare_failed_at": null,
+        "compare_failure": null,
         "failures": 0,
         "filed": [],
         "last_error": null,
@@ -158,6 +160,8 @@ export default {
         "audience": "test",
         "awaiting_fix": 0,
         "backlog": null,
+        "compare_failed_at": null,
+        "compare_failure": null,
         "failures": 1,
         "filed": [],
         "last_error": "00000000-0000-7000-8000-000000000001 unreachable",
@@ -185,6 +189,8 @@ export default {
         "audience": "test",
         "awaiting_fix": 0,
         "backlog": null,
+        "compare_failed_at": null,
+        "compare_failure": null,
         "failures": 0,
         "filed": [
           {
@@ -229,6 +235,8 @@ export default {
             }
           ]
         },
+        "compare_failed_at": null,
+        "compare_failure": null,
         "failures": 0,
         "filed": [],
         "last_error": null,
@@ -256,6 +264,8 @@ export default {
         "audience": "test",
         "awaiting_fix": 0,
         "backlog": null,
+        "compare_failed_at": null,
+        "compare_failure": null,
         "failures": 0,
         "filed": [],
         "last_error": null,
