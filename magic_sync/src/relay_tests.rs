@@ -1163,6 +1163,18 @@ async fn a_replica_that_holds_other_than_recorded_is_provisioned_again(pool: cra
         0,
         "compared a moment ago: not again yet"
     );
+    // They wait until it is due, and the latest replace them.
+    let waiting = "SELECT count(*) FROM sync.digests";
+    assert_eq!(world.count(waiting).await, 1, "kept");
+    let same = digests_of(&[("items", &[one, two])], confirming(last).await);
+    crate::testkit::file(&world.pool, &world.codecs, &same, a, &()).await;
+    sqlx::query("UPDATE sync.replicas SET compared_at = now() - interval '11 minutes'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    crate::testkit::compare(&world.pool, &world.codecs, a).await;
+    assert_eq!(world.count(waiting).await, 0, "compared once due");
+    assert_eq!(world.count(resyncs).await, 0, "the latest, which agree");
 
     // Digests of one table twice are no report.
     file(digests_of(
@@ -2716,6 +2728,9 @@ mod status;
 
 #[path = "wish_tests.rs"]
 mod wishes;
+
+#[path = "compare_tests.rs"]
+mod compare;
 
 /// Replicas are sent to side by side, as many at once as the relay says and
 /// no more, each its messages one after the other, in order.

@@ -223,11 +223,52 @@ pub async fn file<P: Sync + 'static>(
     sender: Uuid,
     known: &P,
 ) {
+    file_apart(pool, codecs, up, sender, known).await;
+    compare(pool, codecs, sender).await;
+}
+
+/// `up` from `sender` filed, and its digests left waiting to be compared.
+#[cfg(feature = "postgres")]
+pub async fn file_apart<P: Sync + 'static>(
+    pool: &crate::DbPool,
+    codecs: &[crate::wire::Codec<P>],
+    up: &crate::envelope::Up,
+    sender: Uuid,
+    known: &P,
+) {
     let mut tx = pool.begin().await.expect("a transaction");
     crate::filing::file(&mut tx, codecs, up, sender, known, i64::MAX)
         .await
         .expect("filed");
     tx.commit().await.expect("committed");
+}
+
+/// The digests `replica` sent that wait, compared as the relay compares
+/// them beside its passes; answers the tables that differed, `None` when
+/// none waited.
+#[cfg(feature = "postgres")]
+pub async fn compare<P: Sync + 'static>(
+    pool: &crate::DbPool,
+    codecs: &[crate::wire::Codec<P>],
+    replica: Uuid,
+) -> Option<Vec<String>> {
+    let mut tx = pool.begin().await.expect("a transaction");
+    let claimed = crate::filing::claim(&mut tx, Some(replica))
+        .await
+        .expect("claimed");
+    tx.commit().await.expect("committed");
+    let claimed = claimed?;
+    Some(
+        crate::filing::compare(
+            pool,
+            None,
+            codecs,
+            &claimed,
+            crate::run::server::Settings::default().compare_timeout,
+        )
+        .await
+        .expect("compared"),
+    )
 }
 
 /// What `replica` says once it applied every message the server sent it up

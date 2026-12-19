@@ -1,5 +1,71 @@
 # Changelog
 
+## Unreleased
+
+Schemas: server 7, replica 6 (unchanged). Protocol 1 (unchanged). Dashboard
+contract 2 (unchanged: fields added).
+
+- **Digests are compared apart from the filing that brings them.** The
+  server compared what a replica says it holds with what it records inside
+  the transaction that filed the upload carrying the digests, reading every
+  row it records the replica holding: for a large replica, longer than a
+  host lets a filing take. The statement was cancelled, the whole filing
+  failed — a timeout is transient, so it was not set aside — and the same
+  upload came again, failing the same way, for ever, while the cancelled
+  query could go on running in the database. Now the filing only keeps the
+  digests (`sync.digests`, the latest of each replica) and reads nothing of
+  what the replica holds; the relay compares them beside its passes, a
+  replica at a time: it claims them in a short transaction of its own,
+  counting the replica as compared, then reads what it holds in a
+  `REPEATABLE READ` snapshot, a table at a time in batches of 10 000 keys,
+  every statement bounded by what is left of `Settings::compare_timeout`
+  (a minute), so the database cancels whatever would outlive it. What is
+  compared, and what comes of it, is as before: the same fingerprint, the
+  rows the replica refused left out, settings and answers as the server
+  holds them (skipped while it keeps uploads of them it has not filed, and
+  the answers while a wish the replica holds changed and the change has
+  not gone), a
+  replica that differs provisioned again — once a day at most — and
+  digests compared only as the record stood when they came: not once the
+  server sent the replica more, nor once it filed a later upload from it
+  that changed what they are compared with — one that let go of a row the
+  replica held, refused one, wrote a row of a setting of its own or answered
+  a wish (`sync.replicas.held_changes`); any other upload, however often a busy
+  replica sends them, leaves them be. Digests dropped so, out of date, are
+  counted in the replica's status (`digests_dropped`, and when last):
+  a count that keeps rising is a replica never compared; digests replaced
+  by later ones are not counted. A comparison that fails or runs
+  out of time is logged, shown in the replica's status until a comparison
+  reads what the replica holds to the end — digests not due, or dropped
+  out of date, leave it shown — and not tried
+  again: the digests that come after it are compared once due, ten minutes
+  after it at the soonest; nothing the replica uploads waits on it. A
+  replica is compared at most once every ten minutes: digests that come
+  sooner, or while it is compared, wait until it is due — the latest
+  replacing those before, in their place — rather than being lost until
+  the next; an upload whose digests name no table the server compares
+  leaves those waiting be. With a million rows held, an upload with
+  digests files as fast as one without (2 ms), and the comparison takes
+  half a second apart.
+  **Behaviour: a host's test that files digests and expects the comparison
+  done** — a replica provisioned again — calls `Server::compare_now`
+  first, as it calls `Server::pass_now` for a pass; so does a host that
+  drives the relay with `pass_now` rather than `Server::run`, which no
+  longer compares anything when an upload is filed. The comparison holds a
+  connection of the server's pool while it runs, beside the passes'.
+  Server schema step 7: `sync.digests`, and `sync.replicas.compare_failed_at`,
+  `compare_failure`, `held_changes`, `digests_dropped` and
+  `digests_dropped_at`; a host with migrations runs
+  `plan::migration(7)` before the triggers' script, and one that grants
+  the engine's role table by table rather than the schema grants it
+  `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `sync.digests` (keeping
+  digests replaces those waiting, which reads them). Digests that cannot be
+  kept are logged and left out, and hold back nothing else an upload says.
+  API: `run::server::Settings::compare_timeout`,
+  `run::server::Server::compare_now`,
+  `status::ReplicaOverview::{compare_failure, compare_failed_at,
+  digests_dropped, digests_dropped_at}` (server).
+
 ## 0.7.0 — 2026-12-19
 
 Schemas: server 6, replica 6 (unchanged). Protocol 1 (unchanged). Dashboard

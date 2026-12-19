@@ -1504,13 +1504,14 @@ async fn what_a_host_spawns_can_be_spawned(pool: PgPool) {
 }
 
 /// Settings a server cannot run with are refused when it is built: a wait
-/// of nothing, which would spin, or give up on what it waits for at once.
+/// of nothing, which would spin, or give up on what it waits for at once;
+/// a comparison longer than the database can bound a statement by.
 #[sqlx::test(migrations = false)]
 async fn a_server_refuses_settings_it_cannot_run_with(pool: PgPool) {
     world(&pool).await;
-    /// A setting made zero.
+    /// A setting made zero, or too long.
     type Zeroed = (&'static str, fn(&mut Settings));
-    let cases: [Zeroed; 9] = [
+    let cases: [Zeroed; 12] = [
         ("idle", |s| s.idle = Duration::ZERO),
         ("send_timeout", |s| s.send_timeout = Duration::ZERO),
         ("unconfirmed_after", |s| {
@@ -1522,6 +1523,11 @@ async fn a_server_refuses_settings_it_cannot_run_with(pool: PgPool) {
         ("watch_every", |s| s.watch_every = Duration::ZERO),
         ("stuck_after", |s| s.stuck_after = Duration::ZERO),
         ("behind_after", |s| s.behind_after = Duration::ZERO),
+        ("compare_timeout", |s| s.compare_timeout = Duration::ZERO),
+        ("compare_timeout", |s| s.compare_timeout = Duration::MAX),
+        ("compare_timeout", |s| {
+            s.compare_timeout = Duration::from_millis(u64::from(i32::MAX.unsigned_abs()) + 1);
+        }),
     ];
     for (what, set) in cases {
         let mut wrong = settings();

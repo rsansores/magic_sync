@@ -85,7 +85,7 @@ pub(super) fn answer(wish: &Wish, outcome: &str, reason: &str) -> Up {
     }
 }
 
-fn screen(replica: Uuid, level: i64) -> Screen {
+pub(super) fn screen(replica: Uuid, level: i64) -> Screen {
     Screen {
         replica_id: replica,
         id: Uuid::from_u128(1),
@@ -706,7 +706,7 @@ fn read_setting(_: &str, bytes: &[u8]) -> Option<(String, i64, i64)> {
     ))
 }
 
-fn write_setting(_: &str, key: &str, level: i64, revision: i64) -> Vec<u8> {
+pub(super) fn write_setting(_: &str, key: &str, level: i64, revision: i64) -> Vec<u8> {
     let (replica, id) = key.split_once('|').expect("a setting's key");
     serde_json::to_vec(&serde_json::json!({
         "replica_id": replica, "id": id,

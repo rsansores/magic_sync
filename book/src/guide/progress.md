@@ -143,6 +143,27 @@ and a replica heard before then is silent only once it has said nothing
 for its keepalives counted from then: after the server was down, the fleet
 is not taken for silent. A role that reads a status reads `sync.settings`.
 
+A replica's `compare_failure` says why comparing its digests with what the
+server records (see [How it works](../how-it-works.md)) last failed — it took
+longer than `Settings::compare_timeout`, or the database failed — and
+`compare_failed_at` when, until a comparison reads what the replica holds to
+the end: digests not due yet, dropped out of date, or of no table the
+server compares, leave it shown. Its
+uploads are filed all the same, and its digests are compared again once
+due — ten minutes after the comparison that failed at the soonest — the
+latest it sent by then.
+
+Digests are compared only as the server's record stood when they came: once
+the server sent the replica more, or filed a later upload from it that let
+go of a row it held, refused one, wrote a row of a setting or answered a
+wish, they are dropped out of date — before they are claimed, as they are
+read, or before a difference they showed is acted on — and the next are
+compared instead. `digests_dropped` counts them, and `digests_dropped_at`
+says when the last were; digests replaced by later ones before they were
+compared are not counted. A count that keeps rising is a replica never
+compared: one so busy that what the server records of it moves on each time
+before its digests are read.
+
 `engine().states(&mut conn, scope)` answers every replica's state at once,
 and nothing else of them: what a map of the fleet colours its tiles by —
 some 15 ms over 4000 replicas.

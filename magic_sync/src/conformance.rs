@@ -1394,6 +1394,9 @@ mod server {
             let up = crate::envelope::Up::decode(bytes.as_slice()).unwrap();
             let (provisioned, confirmed) = (scalar(resyncs).await, scalar(applied).await);
             server.receive(replica, &bytes).await.unwrap();
+            // Its digests compared, as the relay compares them beside its
+            // passes.
+            server.compare_now().await.unwrap();
             let outcomes: Vec<&str> = outcomes.split(',').collect();
             for outcome in &outcomes {
                 match *outcome {
@@ -1969,6 +1972,9 @@ mod server {
             let before = (scalar(quarantined).await, scalar(set_aside).await);
             let up = Up::decode(bytes.as_slice()).unwrap();
             server.receive(replica, &bytes).await.unwrap();
+            // Its digests compared, as the relay compares them beside its
+            // passes.
+            server.compare_now().await.unwrap();
             let outcomes: Vec<&str> = outcomes.split(',').collect();
             for outcome in &outcomes {
                 let holds = match *outcome {

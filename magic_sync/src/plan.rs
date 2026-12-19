@@ -369,6 +369,7 @@ const MIGRATIONS: [&str; crate::SERVER_SCHEMA_VERSION as usize] = [
     include_str!("../sql/postgres/4.sql"),
     include_str!("../sql/postgres/5.sql"),
     include_str!("../sql/postgres/6.sql"),
+    include_str!("../sql/postgres/7.sql"),
 ];
 
 /// The engine's step to `version` of its schema on the server, as one SQL
