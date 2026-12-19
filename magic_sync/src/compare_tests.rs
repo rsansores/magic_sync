@@ -677,6 +677,44 @@ async fn digests_replaced_keep_their_place_among_those_waiting(pool: crate::DbPo
     assert_eq!(claimed.replica, a, "the first that came");
 }
 
+/// Digests the server cannot keep — its role not granted the table, say —
+/// hold back nothing else the upload says: what the replica applied is
+/// filed all the same, and its digests are left out.
+#[sqlx::test(migrations = false)]
+async fn digests_that_cannot_be_kept_hold_back_nothing_else_an_upload_says(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    world.item("one").await;
+    world.pass(&Fake::default()).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION fixture.not_granted() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE EXCEPTION USING ERRCODE = '42501', \
+           MESSAGE = 'permission denied for table digests'; END $$; \
+         CREATE TRIGGER not_granted BEFORE INSERT OR UPDATE ON sync.digests \
+           FOR EACH ROW EXECUTE FUNCTION fixture.not_granted();",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    let last = world.last_sent(a).await;
+    let up = world
+        .saying(a, vec![digest("items", &["not held".to_owned()])])
+        .await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    let applied: Option<i64> =
+        sqlx::query_scalar("SELECT applied_sequence FROM sync.replicas WHERE replica_id = $1")
+            .bind(a)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        applied,
+        Some(i64::try_from(last).unwrap()),
+        "applied, filed"
+    );
+    assert_eq!(world.waiting().await, 0, "the digests left out");
+}
+
 /// A failed comparison stays in the replica's status until a comparison
 /// reads what it holds to the end: digests not due yet, or dropped out of
 /// date — before they are claimed, or as they are read — leave it shown,

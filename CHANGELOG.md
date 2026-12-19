@@ -87,7 +87,11 @@ contract 2 (unchanged: fields added).
   Server schema step 7: `sync.digests`, and `sync.replicas.compare_failed_at`,
   `compare_failure`, `held_changes`, `digests_dropped` and
   `digests_dropped_at`; a host with migrations runs
-  `plan::migration(7)` before the triggers' script.
+  `plan::migration(7)` before the triggers' script, and one that grants
+  the engine's role table by table rather than the schema grants it
+  `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `sync.digests` (keeping
+  digests replaces those waiting, which reads them). Digests that cannot be
+  kept are logged and left out, and hold back nothing else an upload says.
   API: `run::server::Settings::compare_timeout`,
   `run::server::Server::compare_now`,
   `status::ReplicaOverview::{compare_failure, compare_failed_at,

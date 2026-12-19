@@ -501,7 +501,13 @@ async fn said<P: Sync + 'static>(
     }
     gap(conn, sender, standing, upload.gap).await?;
     if let Confirmed::Applied(sequence, _) = confirmed {
-        keep_digests(conn, codecs, sender, standing, upload, sequence).await?;
+        // Apart: digests that cannot be kept — the role not granted their
+        // table, say — hold back nothing else the upload says.
+        crate::row::savepoint(conn).await?;
+        let kept = keep_digests(conn, codecs, sender, standing, upload, sequence).await;
+        if let Err(e) = crate::row::released(conn, kept).await? {
+            tracing::error!(%sender, "sync: a replica's digests could not be kept — not compared: {e}");
+        }
     }
     if let Some(told) = &upload.backlog {
         backlog(conn, sender, told).await?;
@@ -1335,9 +1341,10 @@ pub(crate) async fn claim(conn: &mut Conn, only: Option<Uuid>) -> Result<Option<
 /// each statement bounded by what is left of it, so none outlives it — and
 /// compared only as the server's record stood when they came: a pass that
 /// sent the replica more since, or a later upload from it that changed what
-/// they are compared with ([`held_changed`]), and they are not — nor is the
-/// replica provisioned again for them, and it counts as compared when it
-/// last was. Rows it refused are left out, as it leaves them out. Digests that
+/// they are compared with ([`held_changed`]), and they are dropped — nor is
+/// the replica provisioned again for them. Dropped before they are read to
+/// the end, the replica counts as compared when it last was; dropped once
+/// read, only what they showed is ([`drifted`]): it was compared. Rows it refused are left out, as it leaves them out. Digests that
 /// differ again within a day of the last provisioning they caused are a bug
 /// another one would not cure: logged, not acted on. Transactions of
 /// `pool`'s, as `role` when given; answers the tables that differed.
