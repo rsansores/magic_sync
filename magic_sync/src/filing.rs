@@ -450,8 +450,11 @@ async fn file_tables<P: Sync + 'static>(
             }));
             gone
         };
-        // What the comparison reads of a setting is its rows themselves.
-        if setting(codec) && (!written.is_empty() || !gone.is_empty()) {
+        // What the comparison reads of a setting is its rows themselves, and
+        // of the wishes their answers.
+        if (setting(codec) || codec.table.name == crate::wish::TABLE)
+            && (!written.is_empty() || !gone.is_empty())
+        {
             held_changed(conn, sender).await?;
         }
         filed.push(Filed {
@@ -1182,7 +1185,8 @@ fn setting<P: Sync + 'static>(codec: &Codec<P>) -> bool {
 
 /// What the server compares `replica`'s digests with changed by what it
 /// uploaded — a row it held let go of, a row it refused, a row of a setting
-/// of its own written or deleted — rather than by a message sent it: digests
+/// of its own or an answer to a wish written or deleted — rather than by a
+/// message sent it: digests
 /// it read before are compared no more. Any other upload, however often it
 /// comes, leaves them be.
 async fn held_changed(conn: &mut Conn, replica: Uuid) -> Result<(), Error> {
@@ -1209,7 +1213,7 @@ pub(crate) struct Claimed {
 struct Waiting {
     replica_id: Uuid,
     applied: i64,
-    digests: sqlx::types::Json<Vec<HeldThere>>,
+    digests: sqlx::types::JsonValue,
     held_changes: i64,
     current: bool,
 }
@@ -1220,7 +1224,8 @@ struct Waiting {
 /// compared now, so that a comparison that fails is not tried again before
 /// [`COMPARED`] — what the next digests bring is. Digests the replica or the
 /// server moved on from — a later upload from it let go of rows it held
-/// then, refused one or wrote a setting ([`held_changed`]), or the server
+/// then, refused one, wrote a setting or answered a wish ([`held_changed`]),
+/// or the server
 /// sent it more — leave unclaimed, and the next are compared instead; any
 /// other upload leaves them be, however often it comes. A replica being filed is
 /// passed over, and its digests claimed once its filing is done; `None`
@@ -1259,6 +1264,15 @@ pub(crate) async fn claim(conn: &mut Conn, only: Option<Uuid>) -> Result<Option<
             tracing::debug!(%replica, "sync: digests the replica or the server moved on from — not compared");
             continue;
         }
+        // Kept by a build that kept them otherwise: they leave all the same,
+        // and hold back no other replica's.
+        let digests = match serde_json::from_value(digests) {
+            Ok(digests) => digests,
+            Err(e) => {
+                tracing::error!(%replica, "sync: digests kept as this build does not read them — not compared: {e}");
+                continue;
+            }
+        };
         sqlx::query("UPDATE sync.replicas SET compared_at = now() WHERE replica_id = $1")
             .bind(replica)
             .execute(&mut *conn)
@@ -1266,7 +1280,7 @@ pub(crate) async fn claim(conn: &mut Conn, only: Option<Uuid>) -> Result<Option<
         return Ok(Some(Claimed {
             replica,
             applied,
-            digests: digests.0,
+            digests,
             held_changes,
         }));
     }
@@ -1483,6 +1497,16 @@ async fn drifted(
     differ: Vec<String>,
 ) -> Result<Vec<String>, Error> {
     let replica = claimed.replica;
+    if differ.is_empty() {
+        sqlx::query(
+            "UPDATE sync.replicas SET compare_failed_at = NULL, compare_failure = NULL \
+              WHERE replica_id = $1 AND compare_failed_at IS NOT NULL",
+        )
+        .bind(replica)
+        .execute(&mut *conn)
+        .await?;
+        return Ok(differ);
+    }
     // Under the replica's lock: no filing of it moves on meanwhile.
     let drifted_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         "UPDATE sync.replicas SET compare_failed_at = NULL, compare_failure = NULL \
@@ -1492,9 +1516,6 @@ async fn drifted(
     .fetch_optional(&mut *conn)
     .await?
     .flatten();
-    if differ.is_empty() {
-        return Ok(differ);
-    }
     if !current(conn, claimed).await? {
         tracing::debug!(%replica, "sync: digests that differed, the replica or the server moved on from since — not acted on");
         return Ok(Vec::new());

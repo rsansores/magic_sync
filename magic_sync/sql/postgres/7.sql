@@ -43,6 +43,7 @@ COMMENT ON COLUMN sync.replicas.compare_failure IS
     'Why, while compare_failed_at says it failed.';
 COMMENT ON COLUMN sync.replicas.held_changes IS
     'How many times what the server compares its digests with changed by what it uploaded — a '
-    'row it held let go of, a row it refused, a row of a setting of its own written or deleted '
-    '— rather than by a message sent it: digests read before are compared no more. An upload '
-    'that changes none of it, however often it comes, leaves them be.';
+    'row it held let go of, a row it refused, a row of a setting of its own or an answer to a '
+    'wish written or deleted — rather than by a message sent it: digests read before are '
+    'compared no more. An upload that changes none of it, however often it comes, leaves them '
+    'be.';

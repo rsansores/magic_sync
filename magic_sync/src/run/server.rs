@@ -924,7 +924,8 @@ impl<S: Senders, T: Transport> Server<S, T> {
     /// Compares, now, the digests replicas sent that wait to be compared —
     /// what the relay does beside its passes — and provisions again a
     /// replica that holds other than recorded, for a host's tests or a tool;
-    /// answers how many replicas' digests it compared. A comparison that
+    /// answers how many replicas' digests it took up — compared, failed, or
+    /// found out of date by the time it read them. A comparison that
     /// fails is logged and shown in a status
     /// ([`ReplicaOverview::compare_failure`](crate::status::ReplicaOverview::compare_failure)),
     /// and holds back none of the others.
@@ -946,19 +947,21 @@ impl<S: Senders, T: Transport> Server<S, T> {
         let claimed = {
             let mut tx = self.begin().await?;
             let claimed = filing::claim(&mut tx, None).await?;
+            let claimed = match claimed {
+                Some(claimed) => {
+                    let audience = self.engine.audience_of(&mut tx, claimed.replica).await?;
+                    Some((claimed, audience))
+                }
+                None => None,
+            };
+            // Digests left as out of date leave all the same.
             tx.commit().await?;
             claimed
         };
-        let Some(claimed) = claimed else {
+        let Some((claimed, audience)) = claimed else {
             return Ok(false);
         };
         let compared = async {
-            let audience = {
-                let mut tx = self.begin().await?;
-                let audience = self.engine.audience_of(&mut tx, claimed.replica).await?;
-                tx.commit().await?;
-                audience
-            };
             // No replica of any audience any more: nothing it holds is
             // recorded.
             let Some(audience) = audience else {

@@ -63,8 +63,8 @@ contract 2 (unchanged: fields added).
   digests compared only as the record stood when they came: not once the
   server sent the replica more, nor once it filed a later upload from it
   that changed what they are compared with — one that let go of a row the
-  replica held, refused one, or wrote a row of a setting of its own
-  (`sync.replicas.held_changes`); any other upload, however often a busy
+  replica held, refused one, wrote a row of a setting of its own or answered
+  a wish (`sync.replicas.held_changes`); any other upload, however often a busy
   replica sends them, leaves them be. A comparison that fails or runs
   out of time is logged, shown in the replica's status, and not tried
   again before the next digests are due, ten minutes after it at the

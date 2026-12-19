@@ -85,7 +85,7 @@ pub(super) fn answer(wish: &Wish, outcome: &str, reason: &str) -> Up {
     }
 }
 
-fn screen(replica: Uuid, level: i64) -> Screen {
+pub(super) fn screen(replica: Uuid, level: i64) -> Screen {
     Screen {
         replica_id: replica,
         id: Uuid::from_u128(1),

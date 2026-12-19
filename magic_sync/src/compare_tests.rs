@@ -353,6 +353,69 @@ async fn digests_a_later_setting_moved_on_from_are_not_compared(pool: crate::DbP
     assert_eq!(world.count(RESYNCS).await, 0);
 }
 
+/// A later upload that answers a wish changes what the digests of the
+/// wishes are compared with — their answers: those the replica sent before
+/// are not compared, however they differ.
+#[sqlx::test(migrations = false)]
+async fn digests_a_later_answer_moved_on_from_are_not_compared(pool: crate::DbPool) {
+    let world = super::wishes::world(pool).await;
+    let [a, _] = world.replicas;
+    let mut model = world.follower(a);
+    world.desire(super::wishes::screen(a, 70), None).await;
+    world.catch_up(a, &mut model).await;
+    let wish = super::wishes::held_wishes(&model).remove(0);
+    let mut up = model.digests(&[]);
+    up.digests = vec![digest(crate::wish::TABLE, &["not held".to_owned()])];
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    let answer = super::wishes::answer(&wish, "waiting", "away");
+    crate::testkit::file_apart(&world.pool, &world.codecs, &answer, a, &()).await;
+    assert_eq!(
+        world
+            .count("SELECT count(*) FROM sync.sync_wishes WHERE outcome = 'waiting'")
+            .await,
+        1,
+        "answered"
+    );
+    assert_eq!(
+        crate::testkit::compare(&world.pool, &world.codecs, a).await,
+        None,
+        "not compared"
+    );
+    assert_eq!(world.count(RESYNCS).await, 0);
+}
+
+/// Digests kept as this build does not read them — by another build — leave
+/// when claimed, and hold back no other replica's.
+#[sqlx::test(migrations = false)]
+async fn digests_this_build_does_not_read_hold_back_no_others(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, b] = world.replicas;
+    let up = world.saying(b, Vec::new()).await;
+    let up = Up {
+        digests: vec![digest("items", &[])],
+        ..up
+    };
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, b, &()).await;
+    sqlx::query(
+        "INSERT INTO sync.digests (replica_id, applied, digests, received_at, held_changes) \
+         SELECT $1, (SELECT last_sequence FROM sync.chains WHERE replica_id = $1), \
+                '{\"not\": \"digests\"}', now() - interval '1 hour', held_changes \
+           FROM sync.replicas WHERE replica_id = $1",
+    )
+    .bind(a)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    let mut tx = world.pool.begin().await.unwrap();
+    let claimed = crate::filing::claim(&mut tx, None)
+        .await
+        .expect("claimed")
+        .expect("the other's");
+    tx.commit().await.unwrap();
+    assert_eq!(claimed.replica, b);
+    assert_eq!(world.waiting().await, 0, "both left");
+}
+
 /// Digests that differ, once compared, provision the replica again only as
 /// the server's record stands then: an upload that refused a row it held,
 /// filed between the comparison's read and its provisioning, and they are
