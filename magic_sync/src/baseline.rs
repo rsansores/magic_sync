@@ -33,8 +33,13 @@
 //! build that declares otherwise provisions them again on its first pass —
 //! and records its fingerprint. It sends nothing, and changes nothing a
 //! replica holds. It assumes what the digests do: that a replica holds the
-//! version the server records it holding; a row changed since is sent again
-//! by the pass that plans the change, with the fingerprint of what goes.
+//! version the server records it holding. So it leaves a row whose change
+//! is still to go — the version held is not the row's any more — to the
+//! send that carries it, which fingerprints it; and a row the replica
+//! refused — it holds what the server does not know, and the engine sends
+//! it again whatever it was sent — without one, and not missed. A row that
+//! changes while a step reads it is sent again by the pass that plans the
+//! change, with the fingerprint of what goes.
 //!
 //! [`Codec::json`]: crate::wire::Codec::json
 //! [`Codec::new`]: crate::wire::Codec::new
@@ -111,15 +116,26 @@ type Kept = (
     DateTime<Utc>,
 );
 
+/// A held row without a fingerprint, as a step reads it: its relation,
+/// key and replica, the replica's audience, whether it refused the row and
+/// whether a change of the row is still to go.
+type Held = (String, String, Uuid, Option<String>, bool, bool);
+
+/// The newest change of the held row aliased `h` still to go: the version
+/// the replica holds is older than the row when it is past `h.noted`.
+const PENDING: &str = "(SELECT max(n.id) FROM sync.notes n \
+                        WHERE n.kind = 'row' AND n.relation = h.relation \
+                          AND n.row_key = h.row_key AND n.done_at IS NULL)";
+
 /// What one step of the job did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stepped {
     /// Held rows without a fingerprint it went past.
     pub(crate) passed: usize,
-    /// Of those, the ones it fingerprinted: the rest could not be encoded
-    /// again — gone from the server since, keyed as its table no longer
-    /// is, or of a replica no audience of this build has — and wait for
-    /// the next sweep.
+    /// Of those, the ones it fingerprinted: the rest were refused, wait for
+    /// the send of a change still to go, or could not be encoded again —
+    /// gone from the server since, keyed as its table no longer is, or of a
+    /// replica no audience of this build has — and wait for the next sweep.
     pub(crate) hashed: u64,
     /// It reached the end of the held rows: the sweep is over.
     pub(crate) ended: bool,
@@ -153,19 +169,24 @@ pub(crate) async fn step<P: Sync + 'static>(
             .await?;
     }
     // Past where the sweep is, in the order of the index of the rows
-    // without a fingerprint (`held_unhashed`).
+    // without a fingerprint (`held_unhashed`): each with whether its
+    // replica refused it — what it holds the server does not know — and
+    // whether a change of it is still to go — the version it holds is not
+    // the row's any more.
     let select = format!(
-        "SELECT h.relation, h.row_key, h.replica_id, r.audience \
+        "SELECT h.relation, h.row_key, h.replica_id, r.audience, {} AS refused, {} AS stale \
            FROM sync.held h LEFT JOIN sync.replicas r ON r.replica_id = h.replica_id \
           WHERE h.sent_hash IS NULL {} \
           ORDER BY h.relation, h.row_key, h.replica_id LIMIT $1",
+        crate::plan::REFUSED,
+        crate::plan::stale(PENDING),
         if relation.is_some() {
             "AND (h.relation, h.row_key, h.replica_id) > ($2, $3, $4)"
         } else {
             ""
         }
     );
-    let rows: Vec<(String, String, Uuid, Option<String>)> = {
+    let rows: Vec<Held> = {
         let query = sqlx::query_as(&select).bind(batch);
         let query = match (&relation, &row_key, replica) {
             (Some(relation), Some(row_key), Some(replica)) => {
@@ -177,10 +198,16 @@ pub(crate) async fn step<P: Sync + 'static>(
     };
     // Each row's audience and table, as this build plans them: none for a
     // replica of no audience it declares, or a table that audience no
-    // longer holds — those wait, as rows that do not encode do.
+    // longer holds — those wait, as rows that do not encode do. None for a
+    // row refused, which is left without one and not missed: the engine
+    // sends it again, whatever it was sent; nor for a row whose change is
+    // still to go, which waits for the send that carries it.
     let placed: Vec<Option<(usize, usize)>> = rows
         .iter()
-        .map(|(relation, _, _, audience)| {
+        .map(|(relation, _, _, audience, refused, stale)| {
+            if *refused || *stale {
+                return None;
+            }
             let a = engine
                 .audiences
                 .iter()
@@ -191,7 +218,7 @@ pub(crate) async fn step<P: Sync + 'static>(
     // Each row encoded once per audience that holds it, however many of its
     // replicas do.
     let mut wanted: BTreeMap<(usize, usize), BTreeSet<String>> = BTreeMap::new();
-    for ((_, key, _, _), at) in rows.iter().zip(&placed) {
+    for ((_, key, ..), at) in rows.iter().zip(&placed) {
         if let Some(at) = at {
             wanted.entry(*at).or_default().insert(key.clone());
         }
@@ -238,7 +265,7 @@ pub(crate) async fn step<P: Sync + 'static>(
         }
     }
     let mut update = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for ((relation, key, replica, _), at) in rows.iter().zip(&placed) {
+    for ((relation, key, replica, ..), at) in rows.iter().zip(&placed) {
         let Some(hash) = at.and_then(|(a, i)| hashes.get(&(a, i, key.clone()))) else {
             continue;
         };
@@ -261,21 +288,24 @@ pub(crate) async fn step<P: Sync + 'static>(
     .await?
     .rows_affected();
     let passed = rows.len();
+    let refused = rows.iter().filter(|r| r.4).count();
     let ended = i64::try_from(passed).unwrap_or(i64::MAX) < batch;
     // Where the sweep is: the last row it went past, or where it was.
     let last = rows.last();
-    sqlx::query(
+    sqlx::query(&format!(
         "UPDATE sync.baseline SET relation = $1, row_key = $2, replica_id = $3, \
            hashed = hashed + $4, passed = passed + $5, skipped = skipped + $6, \
            ended_at = CASE WHEN $7 THEN now() END, \
-           missing = CASE WHEN $7 THEN (SELECT count(*) FROM sync.held WHERE sent_hash IS NULL) END",
-    )
+           missing = CASE WHEN $7 THEN (SELECT count(*) FROM sync.held h \
+                                         WHERE h.sent_hash IS NULL AND NOT {}) END",
+        crate::plan::REFUSED
+    ))
     .bind(last.map(|r| r.0.as_str()).or(relation.as_deref()))
     .bind(last.map(|r| r.1.as_str()).or(row_key.as_deref()))
     .bind(last.map(|r| r.2).or(replica))
     .bind(i64::try_from(hashed).unwrap_or(i64::MAX))
     .bind(i64::try_from(passed).unwrap_or(i64::MAX))
-    .bind(i64::try_from(passed - update.0.len()).unwrap_or(i64::MAX))
+    .bind(i64::try_from(passed - refused - update.0.len()).unwrap_or(i64::MAX))
     .bind(ended)
     .execute(&mut *conn)
     .await?;

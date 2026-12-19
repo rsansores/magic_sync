@@ -837,12 +837,14 @@ pub struct Baseline {
     pub done: bool,
     /// Rows the job fingerprinted.
     pub hashed: i64,
-    /// Rows held without a fingerprint: as the job's last sweep over them
-    /// all ended, and at most that many while one goes — a row sent meanwhile has
-    /// its fingerprint before the job reaches it. Those it went over and
-    /// could not encode again — gone from the server since, or of a replica
-    /// no audience declares — it tries again when the relay starts and on
-    /// its retry timer.
+    /// Rows held without a fingerprint, but those their replica refused —
+    /// it holds what the server does not know, and the engine sends them
+    /// again whatever they were sent: as the job's last sweep over them all
+    /// ended, and at most that many while one goes — a row sent meanwhile
+    /// has its fingerprint before the job reaches it. Those it went over
+    /// and could not encode again — gone from the server since, of a
+    /// replica no audience declares, or changed and still to go — it tries
+    /// again when the relay starts and on its retry timer.
     pub missing: i64,
     /// When the job should be done, at the pace it has gone so far: `None`
     /// when it is, or has not begun.

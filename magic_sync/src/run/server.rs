@@ -744,8 +744,10 @@ impl<S: Senders, T: Transport> Server<S, T> {
         let mut judging_kept = false;
         // Whether the job that fingerprints what was sent before found
         // nothing to do: it is asked again once the retry may have begun
-        // another sweep, not on every pass.
+        // another sweep, not on every pass. A slice that failed is due again
+        // after the longest backoff.
         let mut fingerprinting_over = false;
+        let mut fingerprint_at = now;
         loop {
             if !lock.still_held().await {
                 tracing::error!("sync: the relay's lock is gone — standing by");
@@ -796,8 +798,16 @@ impl<S: Senders, T: Transport> Server<S, T> {
                     // of a build that declares otherwise provisions its
                     // replicas again first: nothing to do once taken.
                     let mut fingerprinted = 0;
-                    if !fingerprinting_over {
-                        (fingerprinted, fingerprinting_over) = self.baseline(&mut lock).await;
+                    if !fingerprinting_over && Instant::now() >= fingerprint_at {
+                        let slice;
+                        (fingerprinted, slice) = self.baseline(&mut lock).await;
+                        match slice {
+                            Slice::More => {}
+                            Slice::Over => fingerprinting_over = true,
+                            Slice::Failed => {
+                                fingerprint_at = Instant::now() + self.settings.backoff.max;
+                            }
+                        }
                     }
                     if done == 0 && fingerprinted == 0 {
                         tokio::time::sleep(self.settings.idle).await;
@@ -816,10 +826,11 @@ impl<S: Senders, T: Transport> Server<S, T> {
     /// ([`crate::baseline`]), as the relay holding `lock`: a batch per
     /// transaction, another only while it would end within
     /// [`BASELINE_SLICE`] at the pace of the longest so far, so a pass waits
-    /// no longer than that, or one batch when a batch takes longer. Answers how many held rows it went past, and whether the
-    /// sweep is over — nothing left to do until another begins; a failure
-    /// is logged, and the next slice takes the same batch again.
-    async fn baseline(&self, lock: &mut Lock) -> (usize, bool) {
+    /// no longer than that, or one batch when a batch takes longer. Answers
+    /// how many held rows it went past, and whether there is more to do, the
+    /// sweep is over — nothing left to do until another begins — or a step
+    /// failed: it is logged, and a later slice takes the same batch again.
+    async fn baseline(&self, lock: &mut Lock) -> (usize, Slice) {
         let codecs: Vec<&[Codec<S::Known>]> =
             self.audiences.iter().map(|a| a.codecs.as_slice()).collect();
         let began = Instant::now();
@@ -846,20 +857,20 @@ impl<S: Senders, T: Transport> Server<S, T> {
                         tracing::info!(
                             "sync: fingerprinting what was sent before went over every row"
                         );
-                        return (passed, true);
+                        return (passed, Slice::Over);
                     }
                     // A sweep already over: nothing to do.
                     if stepped.passed == 0 {
-                        return (passed, true);
+                        return (passed, Slice::Over);
                     }
                 }
                 Err(e) => {
                     tracing::warn!("sync: fingerprinting what was sent failed, and goes on: {e}");
-                    break;
+                    return (passed, Slice::Failed);
                 }
             }
         }
-        (passed, false)
+        (passed, Slice::More)
     }
 
     /// Keeps what a status judges by, as the relay holding `lock`; answers
@@ -1179,6 +1190,16 @@ struct Refiling {
 
 /// Done notes pruned a transaction at a time.
 const PRUNED_AT_ONCE: i64 = 10_000;
+
+/// How a slice of the job that fingerprints what was sent before ended.
+enum Slice {
+    /// Its time was up, with more to do.
+    More,
+    /// The sweep is over: nothing to do until another begins.
+    Over,
+    /// A step failed.
+    Failed,
+}
 
 /// How long the relay fingerprints rows sent before the engine kept their
 /// fingerprints between two passes, at most ([`crate::baseline`]).

@@ -506,36 +506,26 @@ async fn a_send_during_the_job_keeps_its_fingerprint(pool: crate::DbPool) {
     );
 }
 
-/// A row the job cannot encode again — gone from the server, its delete
-/// not planned yet — is left without a fingerprint and counted missing;
-/// the sweep goes past it, and the next one, begun on the relay's retry,
-/// takes it once it can.
+/// A row the job cannot encode again — its table not loading, until a
+/// deploy fixes it — is left without a fingerprint and counted missing; the
+/// sweep goes past it, and the next one, begun on the relay's retry, takes
+/// it once it can.
 #[sqlx::test(migrations = false)]
 async fn a_row_that_cannot_be_encoded_again_waits_for_the_next_sweep(pool: crate::DbPool) {
     let world = World::new(pool).await;
     world.rows().await;
     world.settle().await;
     world.as_upgraded().await;
-    let item: (Uuid, String) =
-        sqlx::query_as("SELECT id, name FROM fixture.items ORDER BY id LIMIT 1")
-            .fetch_one(&world.pool)
-            .await
-            .unwrap();
-    sqlx::query("DELETE FROM fixture.items WHERE id = $1")
-        .bind(item.0)
+    sqlx::query("ALTER TABLE fixture.cards RENAME COLUMN memo TO note")
         .execute(&world.pool)
         .await
         .unwrap();
     while !world.step(10).await.ended {}
     let after = world.baseline().await;
     assert!(!after.done);
-    assert_eq!((after.hashed, after.missing), (21, 3));
-    // Back on the server before its change is planned: the next sweep
-    // takes it.
-    sqlx::query("INSERT INTO fixture.items (id, partition_id, name) VALUES ($1, $2, $3)")
-        .bind(item.0)
-        .bind(world.partition)
-        .bind(&item.1)
+    assert_eq!((after.hashed, after.missing), (12, 12));
+    // Fixed: the next sweep takes them.
+    sqlx::query("ALTER TABLE fixture.cards RENAME COLUMN note TO memo")
         .execute(&world.pool)
         .await
         .unwrap();
@@ -543,7 +533,7 @@ async fn a_row_that_cannot_be_encoded_again_waits_for_the_next_sweep(pool: crate
     assert!(again(&mut conn).await.unwrap());
     assert!(!again(&mut conn).await.unwrap(), "once");
     let anew = world.baseline().await;
-    assert_eq!((anew.done, anew.missing), (false, 3));
+    assert_eq!((anew.done, anew.missing), (false, 12));
     while !world.step(10).await.ended {}
     let done = world.baseline().await;
     assert!(done.done);
@@ -651,4 +641,69 @@ async fn a_table_that_does_not_load_holds_back_no_other(pool: crate::DbPool) {
     }
     let after = world.baseline().await;
     assert_eq!((after.done, after.hashed, after.missing), (false, 12, 12));
+}
+
+/// A row its replica refused is left without a fingerprint and not missed —
+/// what it holds the server does not know, and the engine sends it again
+/// whatever it was sent; a row whose change is still to go waits for the
+/// send that carries it, which fingerprints what goes.
+#[sqlx::test(migrations = false)]
+async fn a_row_refused_or_still_to_go_is_not_fingerprinted_as_the_server_has_it(
+    pool: crate::DbPool,
+) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    let refused: (Uuid, String) = sqlx::query_as(
+        "UPDATE sync.held SET refused = sequence \
+          WHERE (relation, row_key, replica_id) = \
+                (SELECT relation, row_key, replica_id FROM sync.held \
+                  WHERE relation = 'cards' ORDER BY row_key, replica_id LIMIT 1) \
+         RETURNING replica_id, row_key",
+    )
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    // A change of an item, noted and not sent yet.
+    let changed: Uuid = sqlx::query_scalar(
+        "UPDATE fixture.items SET name = name || ' (changed)' \
+          WHERE id = (SELECT id FROM fixture.items ORDER BY id LIMIT 1) RETURNING id",
+    )
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    let stepped = world.step(100).await;
+    assert_eq!(
+        (stepped.passed, stepped.hashed, stepped.ended),
+        (24, 20, true)
+    );
+    let held = world.held().await;
+    for ((replica, table, key), hash) in &held {
+        let left = (*replica, key.clone()) == refused || *key == changed.to_string();
+        assert_eq!(hash.is_none(), left, "{table} {key}");
+    }
+    let after = world.baseline().await;
+    assert_eq!(
+        (after.done, after.missing),
+        (false, 3),
+        "the changed item on each replica, not the refused card"
+    );
+    // The change goes, fingerprinted by its send; the next sweep finds
+    // nothing more to take.
+    world.settle().await;
+    let sent = world.wire.rows();
+    for replica in held.keys().map(|k| k.0).collect::<BTreeSet<_>>() {
+        let row = (replica, "items".to_owned(), changed.to_string());
+        assert_eq!(
+            world.held().await[&row],
+            Some(sent_hash(false, &sent[&row])),
+            "{row:?}"
+        );
+    }
+    let mut conn = world.pool.acquire().await.unwrap();
+    assert!(again(&mut conn).await.unwrap());
+    while !world.step(100).await.ended {}
+    let done = world.baseline().await;
+    assert_eq!((done.done, done.missing), (true, 0));
 }

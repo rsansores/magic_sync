@@ -515,8 +515,12 @@ batch takes longer — in the order of an index of just those rows
 declares — the one the replicas were sent with: a build that declares
 otherwise provisions them again on its first pass, fingerprints and all —
 and records the fingerprint, sending nothing. It assumes what the digests do:
-that a replica holds the version the server records it holding; a row
-changed since is sent again by the pass that plans the change, with the
+that a replica holds the version the server records it holding. So a row
+whose change is still to go waits for the send that carries it, which
+fingerprints it; a row the replica refused — it holds what the server does
+not know, and the engine sends it again whatever it was sent — is left
+without one, and not counted missing; and a row that changes while the job
+reads it is sent again by the pass that plans the change, with the
 fingerprint of what goes. Where it is (`sync.baseline`) moves on in the
 transaction that writes the fingerprints, so a relay stopped half-way goes on
 where it stopped, with no row left out and none taken twice; and it writes
