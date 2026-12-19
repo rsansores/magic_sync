@@ -181,7 +181,8 @@ last_heard_at: string | null,
  * Why comparing its digests with what the server records last failed —
  * it took longer than `Settings::compare_timeout`, or the database
  * failed — while no comparison has read what it holds to the end
- * since: digests not due yet, or dropped out of date, leave it shown.
+ * since: digests not due yet, dropped out of date, or of no table it
+ * compares, leave it shown.
  * They are compared again when it next sends them. Its uploads are
  * filed all the same.
  */

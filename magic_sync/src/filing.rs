@@ -1363,9 +1363,9 @@ pub(crate) async fn compare<P: Sync + 'static>(
         role,
     )
     .await?;
-    let differ = differing(&mut tx, codecs, claimed, &deadline).await?;
+    let compared = differing(&mut tx, codecs, claimed, &deadline).await?;
     tx.commit().await?;
-    let Some(differ) = differ else {
+    let Some(Compared { differ, read }) = compared else {
         // Nothing compared: the replica counts as compared when it did,
         // and its next digests are taken; these were dropped out of date,
         // and a failure before stays.
@@ -1380,8 +1380,9 @@ pub(crate) async fn compare<P: Sync + 'static>(
         tx.commit().await?;
         return Ok(Vec::new());
     };
-    // Nothing to act on, nor a failure to clear.
-    if differ.is_empty() && !claimed.failed {
+    // Nothing to act on, nor a failure to clear: none before, or no table
+    // read — every one passed over — which compares nothing.
+    if differ.is_empty() && !(claimed.failed && read) {
         return Ok(differ);
     }
     let mut tx = begin(pool, "BEGIN", role).await?;
@@ -1437,6 +1438,16 @@ async fn current(conn: &mut Conn, claimed: &Claimed) -> Result<bool, Error> {
     Ok(last == Some(claimed.applied) && changes == Some(claimed.held_changes))
 }
 
+/// What a comparison of digests found.
+struct Compared {
+    /// The tables they say otherwise than the server records.
+    differ: Vec<String>,
+    /// Whether it read any table: every one passed over — a setting or the
+    /// answers with uploads of them not filed, a wish changing, a table this
+    /// build no longer sends — compares nothing, and clears no failure.
+    read: bool,
+}
+
 /// The tables `claimed` says otherwise than the server records, read in
 /// the caller's snapshot by `deadline`; `None` when the replica or the server
 /// moved on since they came, and they are not compared.
@@ -1445,7 +1456,7 @@ async fn differing<P: Sync + 'static>(
     codecs: &[Codec<P>],
     claimed: &Claimed,
     deadline: &Deadline,
-) -> Result<Option<Vec<String>>, Error> {
+) -> Result<Option<Compared>, Error> {
     let replica = claimed.replica;
     deadline.bound(conn).await?;
     if !current(conn, claimed).await? {
@@ -1462,6 +1473,7 @@ async fn differing<P: Sync + 'static>(
             .fetch_all(&mut *conn)
             .await?;
     let mut differ = Vec::new();
+    let mut read = false;
     for digest in &claimed.digests {
         // A table this build no longer sends, nor holds as a setting.
         let Some(codec) = codec_of(codecs, &digest.table).filter(|c| c.sent_down() || setting(c))
@@ -1497,6 +1509,7 @@ async fn differing<P: Sync + 'static>(
                 continue;
             }
         }
+        read = true;
         let keys = if setting(codec) {
             deadline.bound(conn).await?;
             codec.versions(conn, Some(replica)).await?
@@ -1528,7 +1541,7 @@ async fn differing<P: Sync + 'static>(
             differ.push(digest.table.clone());
         }
     }
-    Ok(Some(differ))
+    Ok(Some(Compared { differ, read }))
 }
 
 /// The fingerprint of `keys`, taken on a thread of its own: sorting a

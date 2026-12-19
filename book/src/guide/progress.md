@@ -147,7 +147,8 @@ A replica's `compare_failure` says why comparing its digests with what the
 server records (see [How it works](../how-it-works.md)) last failed — it took
 longer than `Settings::compare_timeout`, or the database failed — and
 `compare_failed_at` when, until a comparison reads what the replica holds to
-the end: digests not due yet, or dropped out of date, leave it shown. Its
+the end: digests not due yet, dropped out of date, or of no table the
+server compares, leave it shown. Its
 uploads are filed all the same, and its digests are compared again when it
 next sends them.
 

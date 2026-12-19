@@ -828,6 +828,53 @@ async fn a_comparison_failure_stays_shown_until_one_is_compared(pool: crate::DbP
     assert_eq!(world.count(RESYNCS).await, 0);
 }
 
+/// A comparison that reads nothing — every table of its digests passed
+/// over, here one this build no longer sends — leaves a failure before it
+/// shown: nothing was compared.
+#[sqlx::test(migrations = false)]
+async fn a_comparison_that_reads_nothing_leaves_a_failure_shown(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    world.item("one").await;
+    world.pass(&Fake::default()).await;
+    world.acknowledge(a, world.last_sent(a).await).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    crate::filing::compare_failed(&mut tx, a, "the statement timed out")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("UPDATE sync.replicas SET compared_at = NULL")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let up = world
+        .saying(a, vec![digest("items", &["not held".to_owned()])])
+        .await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    let claimed = crate::filing::claim(&mut tx, Some(a))
+        .await
+        .unwrap()
+        .expect("claimed");
+    tx.commit().await.unwrap();
+    let none: &[Codec<()>] = &[];
+    let differ = crate::filing::compare(&world.pool, None, none, &claimed, Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert!(differ.is_empty());
+    let failure: Option<String> =
+        sqlx::query_scalar("SELECT compare_failure FROM sync.replicas WHERE replica_id = $1")
+            .bind(a)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        failure.as_deref(),
+        Some("the statement timed out"),
+        "still shown"
+    );
+}
+
 /// A replica whose digests differ is provisioned again by the comparison —
 /// not by the filing — and digests that differ again within a day of it are
 /// a bug another provisioning would not cure: logged, not acted on.
