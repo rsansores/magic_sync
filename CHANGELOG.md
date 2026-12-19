@@ -58,7 +58,9 @@ contract 2 (unchanged: fields added).
   (a minute), so the database cancels whatever would outlive it. What is
   compared, and what comes of it, is as before: the same fingerprint, the
   rows the replica refused left out, settings and answers as the server
-  holds them (skipped while it keeps uploads of them it has not filed), a
+  holds them (skipped while it keeps uploads of them it has not filed, and
+  the answers while a wish the replica holds changed and the change has
+  not gone), a
   replica that differs provisioned again — once a day at most — and
   digests compared only as the record stood when they came: not once the
   server sent the replica more, nor once it filed a later upload from it

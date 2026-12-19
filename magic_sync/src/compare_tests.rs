@@ -384,6 +384,97 @@ async fn digests_a_later_answer_moved_on_from_are_not_compared(pool: crate::DbPo
     assert_eq!(world.count(RESYNCS).await, 0);
 }
 
+/// A wish the replica holds, withdrawn — or wished again — on the server
+/// and not sent yet, is answered otherwise than the replica says: its
+/// answers are not compared until the change has gone.
+#[sqlx::test(migrations = false)]
+async fn answers_are_not_compared_while_a_wish_changes(pool: crate::DbPool) {
+    let world = super::wishes::world(pool).await;
+    let [a, _] = world.replicas;
+    let mut model = world.follower(a);
+    world.desire(super::wishes::screen(a, 70), None).await;
+    world.catch_up(a, &mut model).await;
+    assert_eq!(super::wishes::held_wishes(&model).len(), 1);
+    let compared = |mut up: Up| {
+        let world = &world;
+        async move {
+            sqlx::query("UPDATE sync.replicas SET compared_at = NULL")
+                .execute(&world.pool)
+                .await
+                .unwrap();
+            up.digests = vec![digest(crate::wish::TABLE, &["not held".to_owned()])];
+            crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+            crate::testkit::compare(&world.pool, &world.codecs, a).await
+        }
+    };
+    let key = crate::row::Row::key(&super::wishes::screen(a, 0));
+    let mut tx = world.pool.begin().await.unwrap();
+    assert!(
+        crate::wish::withdraw::<crate::conformance::Screen, ()>(&mut tx, &world.codecs, &key)
+            .await
+            .unwrap()
+    );
+    tx.commit().await.unwrap();
+    assert_eq!(
+        compared(model.digests(&[])).await,
+        Some(Vec::new()),
+        "withdrawn: not compared"
+    );
+    assert_eq!(world.count(RESYNCS).await, 0);
+
+    world.desire(super::wishes::screen(a, 80), None).await;
+    world.catch_up(a, &mut model).await;
+    assert_eq!(
+        compared(model.digests(&[])).await,
+        Some(vec![crate::wish::TABLE.to_owned()]),
+        "gone: compared"
+    );
+}
+
+/// Acting on digests that differ waits for the replica no longer than the
+/// comparison may take.
+#[sqlx::test(migrations = false)]
+async fn acting_on_digests_that_differ_waits_no_longer_than_a_comparison_may(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let up = world
+        .saying(a, vec![digest("items", &["not held".to_owned()])])
+        .await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    let claimed = crate::filing::claim(&mut tx, Some(a))
+        .await
+        .unwrap()
+        .expect("claimed");
+    tx.commit().await.unwrap();
+    // A filing of the replica that does not end.
+    let mut filing = world.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM sync.replicas WHERE replica_id = $1 FOR UPDATE")
+        .bind(a)
+        .execute(&mut *filing)
+        .await
+        .unwrap();
+    let compared = tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::filing::compare(
+            &world.pool,
+            None,
+            &world.codecs,
+            &claimed,
+            Duration::from_millis(500),
+        ),
+    )
+    .await
+    .expect("given up in time");
+    let e = compared.expect_err("out of time");
+    assert!(
+        matches!(&e, Error::Database(sqlx::Error::Database(db)) if db.code().as_deref() == Some("57014")),
+        "{e}"
+    );
+    filing.rollback().await.unwrap();
+    assert_eq!(world.count(RESYNCS).await, 0);
+}
+
 /// Digests kept as this build does not read them — by another build — leave
 /// when claimed, and hold back no other replica's.
 #[sqlx::test(migrations = false)]
@@ -614,7 +705,8 @@ async fn a_comparison_out_of_time_leaves_nothing_running_and_holds_back_no_uploa
         .execute(&mut *locker)
         .await
         .unwrap();
-    let timeout = Duration::from_millis(800);
+    // Long enough for the wait to be seen however busy the database is.
+    let timeout = Duration::from_secs(3);
     let comparing = async {
         let compared =
             crate::filing::compare(&world.pool, None, &world.codecs, &claimed, timeout).await;

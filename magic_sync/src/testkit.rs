@@ -264,7 +264,7 @@ pub async fn compare<P: Sync + 'static>(
             None,
             codecs,
             &claimed,
-            std::time::Duration::from_secs(60),
+            crate::run::server::Settings::default().compare_timeout,
         )
         .await
         .expect("compared"),

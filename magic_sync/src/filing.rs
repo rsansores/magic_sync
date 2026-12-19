@@ -755,6 +755,7 @@ async fn rejected<P: Sync + 'static>(
     standing: &Standing,
     rejected: &[envelope::Rejected],
 ) -> Result<(), Error> {
+    let mut refused = false;
     for row in rejected {
         let Some(codec) = codec_of(codecs, &row.table).filter(|c| c.sent_down()) else {
             tracing::error!(%replica, table = stored(&row.table), "upload: a rejection of a table this server does not send — malformed, left out");
@@ -788,7 +789,7 @@ async fn rejected<P: Sync + 'static>(
             tracing::debug!(%replica, table = row.table, key, "upload: a rejection of a version that no longer matters — left out");
             continue;
         }
-        held_changed(conn, replica).await?;
+        refused = true;
         let (cause, said) = if row.held_back {
             ("held_back", "held back")
         } else {
@@ -819,6 +820,9 @@ async fn rejected<P: Sync + 'static>(
                 "sync: a replica could not take a row, or let it go — quarantined until a fix lets it through"
             );
         }
+    }
+    if refused {
+        held_changed(conn, replica).await?;
     }
     Ok(())
 }
@@ -1215,7 +1219,6 @@ struct Waiting {
     applied: i64,
     digests: sqlx::types::JsonValue,
     held_changes: i64,
-    current: bool,
 }
 
 /// Claims, in the caller's transaction — one of its own, committed before
@@ -1233,11 +1236,7 @@ struct Waiting {
 pub(crate) async fn claim(conn: &mut Conn, only: Option<Uuid>) -> Result<Option<Claimed>, Error> {
     loop {
         let waiting: Option<Waiting> = sqlx::query_as(
-            "SELECT d.replica_id, d.applied, d.digests, d.held_changes, \
-                    r.held_changes = d.held_changes \
-                    AND (SELECT c.last_sequence FROM sync.chains c \
-                          WHERE c.replica_id = d.replica_id) IS NOT DISTINCT FROM d.applied \
-                    AS current \
+            "SELECT d.replica_id, d.applied, d.digests, d.held_changes \
                FROM sync.digests d JOIN sync.replicas r ON r.replica_id = d.replica_id \
               WHERE $1::uuid IS NULL OR d.replica_id = $1 \
               ORDER BY d.received_at LIMIT 1 \
@@ -1251,7 +1250,6 @@ pub(crate) async fn claim(conn: &mut Conn, only: Option<Uuid>) -> Result<Option<
             applied,
             digests,
             held_changes,
-            current,
         }) = waiting
         else {
             return Ok(None);
@@ -1260,10 +1258,6 @@ pub(crate) async fn claim(conn: &mut Conn, only: Option<Uuid>) -> Result<Option<
             .bind(replica)
             .execute(&mut *conn)
             .await?;
-        if !current {
-            tracing::debug!(%replica, "sync: digests the replica or the server moved on from — not compared");
-            continue;
-        }
         // Kept by a build that kept them otherwise: they leave all the same,
         // and hold back no other replica's.
         let digests = match serde_json::from_value(digests) {
@@ -1273,16 +1267,21 @@ pub(crate) async fn claim(conn: &mut Conn, only: Option<Uuid>) -> Result<Option<
                 continue;
             }
         };
-        sqlx::query("UPDATE sync.replicas SET compared_at = now() WHERE replica_id = $1")
-            .bind(replica)
-            .execute(&mut *conn)
-            .await?;
-        return Ok(Some(Claimed {
+        let claimed = Claimed {
             replica,
             applied,
             digests,
             held_changes,
-        }));
+        };
+        if !current(conn, &claimed).await? {
+            tracing::debug!(%replica, "sync: digests the replica or the server moved on from — not compared");
+            continue;
+        }
+        sqlx::query("UPDATE sync.replicas SET compared_at = now() WHERE replica_id = $1")
+            .bind(replica)
+            .execute(&mut *conn)
+            .await?;
+        return Ok(Some(claimed));
     }
 }
 
@@ -1318,7 +1317,7 @@ pub(crate) async fn compare<P: Sync + 'static>(
         return Ok(Vec::new());
     };
     let mut tx = begin(pool, "BEGIN", role).await?;
-    let differ = drifted(&mut tx, claimed, differ).await?;
+    let differ = drifted(&mut tx, claimed, differ, &Deadline::after(timeout)?).await?;
     tx.commit().await?;
     Ok(differ)
 }
@@ -1408,6 +1407,26 @@ async fn differing<P: Sync + 'static>(
         let wishes = codec.table.name == crate::wish::TABLE;
         if (setting(codec) || wishes) && kept.contains(&digest.table) {
             continue;
+        }
+        // A wish the replica holds, wished again or withdrawn since: its
+        // answer is read as the server holds it now, and the change has not
+        // gone yet — the next digests are compared instead.
+        if wishes {
+            deadline.bound(conn).await?;
+            let changing: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM sync.held h JOIN sync.notes n \
+                                  ON n.relation = h.relation AND n.row_key = h.row_key \
+                                 WHERE h.replica_id = $1 AND h.relation = $2 \
+                                   AND n.kind IN ('row', 'retry') AND n.done_at IS NULL)",
+            )
+            .bind(replica)
+            .bind(codec.table.name)
+            .fetch_one(&mut *conn)
+            .await?;
+            if changing {
+                tracing::debug!(%replica, "sync: a wish the replica holds changed, and the change has not gone — its answers not compared");
+                continue;
+            }
         }
         let keys = if setting(codec) {
             deadline.bound(conn).await?;
@@ -1507,18 +1526,15 @@ async fn drifted(
     conn: &mut Conn,
     claimed: &Claimed,
     differ: Vec<String>,
+    deadline: &Deadline,
 ) -> Result<Vec<String>, Error> {
     let replica = claimed.replica;
-    // Its chain held as it stands, before the replica's row, so that no pass
-    // sends it more meanwhile; the replica's row written — when there is a
-    // failure to clear, or anything to act on — so that no filing of it
-    // moves on meanwhile either.
-    if !differ.is_empty() {
-        sqlx::query("SELECT 1 FROM sync.chains WHERE replica_id = $1 FOR SHARE")
-            .bind(replica)
-            .execute(&mut *conn)
-            .await?;
-    }
+    // The replica's row written — when there is a failure to clear, or
+    // anything to act on — so that no filing of it moves on meanwhile; then
+    // its chain held as it stands, so that no pass sends it more: in the
+    // order a filing and a pass take them. Waiting no longer than the
+    // comparison may take.
+    deadline.bound(conn).await?;
     let drifted_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         "UPDATE sync.replicas SET compare_failed_at = NULL, compare_failure = NULL \
           WHERE replica_id = $1 AND ($2 OR compare_failed_at IS NOT NULL) RETURNING drifted_at",
@@ -1531,6 +1547,11 @@ async fn drifted(
     if differ.is_empty() {
         return Ok(differ);
     }
+    deadline.bound(conn).await?;
+    sqlx::query("SELECT 1 FROM sync.chains WHERE replica_id = $1 FOR SHARE")
+        .bind(replica)
+        .execute(&mut *conn)
+        .await?;
     if !current(conn, claimed).await? {
         tracing::debug!(%replica, "sync: digests that differed, the replica or the server moved on from since — not acted on");
         return Ok(Vec::new());
@@ -1539,6 +1560,7 @@ async fn drifted(
         tracing::error!(%replica, "sync ALARM: a replica differs again after being provisioned again — a bug no provisioning cures; deploy a fix");
         return Ok(differ);
     }
+    deadline.bound(conn).await?;
     resync(conn, replica).await?;
     sqlx::query("UPDATE sync.replicas SET drifted_at = now() WHERE replica_id = $1")
         .bind(replica)

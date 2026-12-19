@@ -907,17 +907,29 @@ impl<S: Senders, T: Transport> Server<S, T> {
 
     /// Compares the digests replicas send as they come, one replica after
     /// another, for as long as the relay runs; looks again every
-    /// `Settings::idle` when none waits.
+    /// `Settings::idle` when none waits, and after `Settings::backoff` when
+    /// the database failed.
     async fn compare_on(&self) {
+        let mut backoff = self.settings.backoff.first;
         loop {
             match self.compare_next().await {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(e) => tracing::warn!(
-                    "sync: digests could not be claimed, or a failed comparison recorded: {e}"
-                ),
+                Ok(true) => {
+                    backoff = self.settings.backoff.first;
+                    continue;
+                }
+                Ok(false) => {
+                    backoff = self.settings.backoff.first;
+                    tokio::time::sleep(self.settings.idle).await;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "sync: digests could not be claimed, or a failed comparison recorded — \
+                         again in {backoff:?}: {e}"
+                    );
+                    tokio::time::sleep(backoff).await;
+                    backoff = backoff.saturating_mul(2).min(self.settings.backoff.max);
+                }
             }
-            tokio::time::sleep(self.settings.idle).await;
         }
     }
 
