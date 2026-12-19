@@ -626,3 +626,29 @@ async fn another_sweep_counts_from_nothing(pool: crate::DbPool) {
     let done = world.baseline().await;
     assert_eq!((done.done, done.missing), (false, 3), "the deleted item's");
 }
+
+/// A table whose rows do not load — its query failing — holds back no
+/// other: the step fingerprints the other table's rows, its own wait, and
+/// the transaction goes on.
+#[sqlx::test(migrations = false)]
+async fn a_table_that_does_not_load_holds_back_no_other(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    sqlx::query("ALTER TABLE fixture.cards RENAME COLUMN memo TO note")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let stepped = world.step(100).await;
+    assert_eq!(
+        (stepped.passed, stepped.hashed, stepped.ended),
+        (24, 12, true)
+    );
+    let held = world.held().await;
+    for ((_, table, _), hash) in &held {
+        assert_eq!(hash.is_some(), table != "cards", "{table}");
+    }
+    let after = world.baseline().await;
+    assert_eq!((after.done, after.hashed, after.missing), (false, 12, 12));
+}

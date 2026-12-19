@@ -72,7 +72,7 @@ runner logs it every few minutes.
 replicas were sent before the engine kept fingerprints ([How it
 works](../how-it-works.md#fingerprints-of-what-was-sent)): `hashed`, the rows it
 fingerprinted; `missing`, the rows held without one — at most that many while
-it goes, exact once it went over them all; `finishes_at`, when it should be
+it goes, as its last sweep over them all ended once it has; `finishes_at`, when it should be
 done at its pace so far; and `done`. It counts every replica's rows, whatever
 the scope.
 

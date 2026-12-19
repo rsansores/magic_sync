@@ -788,15 +788,17 @@ impl<S: Senders, T: Transport> Server<S, T> {
                     }
                 };
             }
-            // The fingerprints of rows sent before the engine kept them, a
-            // slice at a time between passes: nothing to do once taken.
-            let mut fingerprinted = 0;
-            if !fingerprinting_over {
-                (fingerprinted, fingerprinting_over) = self.baseline(&mut lock).await;
-            }
             match self.pass(&mut lock).await {
                 Ok(done) => {
                     backoff = self.settings.backoff.first;
+                    // The fingerprints of rows sent before the engine kept
+                    // them, a slice at a time after a pass — the first one
+                    // of a build that declares otherwise provisions its
+                    // replicas again first: nothing to do once taken.
+                    let mut fingerprinted = 0;
+                    if !fingerprinting_over {
+                        (fingerprinted, fingerprinting_over) = self.baseline(&mut lock).await;
+                    }
                     if done == 0 && fingerprinted == 0 {
                         tokio::time::sleep(self.settings.idle).await;
                     }

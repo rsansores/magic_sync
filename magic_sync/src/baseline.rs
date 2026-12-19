@@ -211,7 +211,27 @@ pub(crate) async fn step<P: Sync + 'static>(
         if keys.is_empty() {
             continue;
         }
-        let encoded = planner.encode(conn, codecs, i, &keys, usize::MAX).await?;
+        // A table that does not load — its query failing, its codec
+        // missing — holds back no other either: its rows wait, the
+        // transaction kept by the savepoint around it.
+        let mut saved = sqlx::Connection::begin(&mut *conn).await?;
+        let encoded = match planner
+            .encode(&mut saved, codecs, i, &keys, usize::MAX)
+            .await
+        {
+            Ok(encoded) => {
+                saved.commit().await?;
+                encoded
+            }
+            Err(e) => {
+                saved.rollback().await?;
+                tracing::warn!(
+                    table = planner.plans[i].table,
+                    "sync: rows sent could not be encoded again to fingerprint them, and wait: {e}"
+                );
+                continue;
+            }
+        };
         let json = planner.plans[i].encoding == "json";
         for (key, bytes) in encoded.rows {
             hashes.insert((a, i, key), sent_hash(json, &bytes));

@@ -479,7 +479,8 @@ silent: Listed<Silent>, };
  */
 export type Baseline = { 
 /**
- * No row held lacks its fingerprint: `missing` is none.
+ * The job went over every row held without a fingerprint, and took
+ * them all: `missing` is none.
  */
 done: boolean, 
 /**
@@ -487,8 +488,8 @@ done: boolean,
  */
 hashed: number, 
 /**
- * Rows held without a fingerprint: exact once the job went over them
- * all, and at most that many while it goes — a row sent meanwhile has
+ * Rows held without a fingerprint: as the job's last sweep over them
+ * all ended, and at most that many while one goes — a row sent meanwhile has
  * its fingerprint before the job reaches it. Those it went over and
  * could not encode again — gone from the server since, or of a replica
  * no audience declares — it tries again when the relay starts and on
