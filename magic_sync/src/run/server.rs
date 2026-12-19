@@ -183,7 +183,9 @@ pub struct Settings {
     /// outlives it; one that takes longer fails, is logged and shown in a
     /// status, and the replica's digests are compared again when it next
     /// sends them, ten minutes after this one at the soonest. What a replica
-    /// uploads is filed meanwhile all the same.
+    /// uploads is filed meanwhile all the same. It holds a connection of the
+    /// server's pool as long, beside those of the passes and the filings;
+    /// no longer than PostgreSQL bounds a statement by (24 days, and some).
     pub compare_timeout: Duration,
 }
 
@@ -234,6 +236,13 @@ impl Settings {
         if let Some((what, _)) = zero.iter().find(|(_, d)| d.is_zero()) {
             return Err(Error::Misuse(format!(
                 "`{what}` is zero: the server would spin, or give up on what it waits for at once"
+            )));
+        }
+        // PostgreSQL bounds a statement by milliseconds in an `int`.
+        if self.compare_timeout > Duration::from_millis(u64::from(i32::MAX.unsigned_abs())) {
+            return Err(Error::Misuse(format!(
+                "`compare_timeout` is {:?}: longer than PostgreSQL bounds a statement by",
+                self.compare_timeout
             )));
         }
         Ok(())
@@ -672,7 +681,8 @@ impl<S: Senders, T: Transport> Server<S, T> {
 
     /// One pass now, as the relay, for a host's tests or a tool: how many
     /// notes it planned and messages it sent, or `None` when another
-    /// process runs the relay.
+    /// process runs the relay. It compares no digests: that is
+    /// [`compare_now`](Self::compare_now).
     ///
     /// # Errors
     ///
@@ -742,8 +752,8 @@ impl<S: Senders, T: Transport> Server<S, T> {
 
     /// The relay, for as long as this process holds `lock`: the passes and
     /// what runs between them, and beside them the comparison of the digests
-    /// replicas send — on connections of its own, so neither waits on the
-    /// other.
+    /// replicas send — in transactions of its own, one connection of the
+    /// pool at a time, so that neither waits for the other to finish.
     async fn lead(&self, lock: Lock) {
         tracing::info!("sync: this process runs the relay");
         tokio::select! {
@@ -903,7 +913,9 @@ impl<S: Senders, T: Transport> Server<S, T> {
             match self.compare_next().await {
                 Ok(true) => continue,
                 Ok(false) => {}
-                Err(e) => tracing::warn!("sync: digests to compare could not be claimed: {e}"),
+                Err(e) => tracing::warn!(
+                    "sync: digests could not be claimed, or a failed comparison recorded: {e}"
+                ),
             }
             tokio::time::sleep(self.settings.idle).await;
         }

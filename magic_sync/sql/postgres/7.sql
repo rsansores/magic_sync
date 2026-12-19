@@ -8,10 +8,11 @@
 -- that fails is recorded beside the replica and holds back nothing.
 
 CREATE TABLE sync.digests (
-    replica_id  UUID        PRIMARY KEY REFERENCES sync.replicas (replica_id) ON DELETE CASCADE,
-    applied     BIGINT      NOT NULL,
-    digests     JSONB       NOT NULL,
-    received_at TIMESTAMPTZ NOT NULL
+    replica_id   UUID        PRIMARY KEY REFERENCES sync.replicas (replica_id) ON DELETE CASCADE,
+    applied      BIGINT      NOT NULL,
+    digests      JSONB       NOT NULL,
+    received_at  TIMESTAMPTZ NOT NULL,
+    held_changes BIGINT      NOT NULL
 );
 
 COMMENT ON TABLE sync.digests IS
@@ -24,15 +25,24 @@ COMMENT ON COLUMN sync.digests.applied IS
 COMMENT ON COLUMN sync.digests.digests IS
     'What it said it holds, per table: [{table, count, fingerprint}].';
 COMMENT ON COLUMN sync.digests.received_at IS
-    'When the upload that carried them was filed: compared only while it is the last upload '
-    'from the replica the server filed (sync.replicas.last_heard_at).';
+    'When the upload that carried them was filed: the digests that waited longest are compared '
+    'first.';
+COMMENT ON COLUMN sync.digests.held_changes IS
+    'sync.replicas.held_changes when they were kept: compared only while no upload changed what '
+    'they are compared with since.';
 
 ALTER TABLE sync.replicas
     ADD COLUMN compare_failed_at TIMESTAMPTZ,
-    ADD COLUMN compare_failure   TEXT;
+    ADD COLUMN compare_failure   TEXT,
+    ADD COLUMN held_changes      BIGINT NOT NULL DEFAULT 0;
 
 COMMENT ON COLUMN sync.replicas.compare_failed_at IS
     'When comparing its digests last failed — it took longer than the server lets it, or the '
     'database failed: not tried again before the next digests come. NULL once one is compared.';
 COMMENT ON COLUMN sync.replicas.compare_failure IS
     'Why, while compare_failed_at says it failed.';
+COMMENT ON COLUMN sync.replicas.held_changes IS
+    'How many times what the server compares its digests with changed by what it uploaded — a '
+    'row it held let go of, a row it refused, a row of a setting of its own written or deleted '
+    '— rather than by a message sent it: digests read before are compared no more. An upload '
+    'that changes none of it, however often it comes, leaves them be.';

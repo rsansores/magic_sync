@@ -450,6 +450,10 @@ async fn file_tables<P: Sync + 'static>(
             }));
             gone
         };
+        // What the comparison reads of a setting is its rows themselves.
+        if setting(codec) && (!written.is_empty() || !gone.is_empty()) {
+            held_changed(conn, sender).await?;
+        }
         filed.push(Filed {
             table: table.table.clone(),
             written,
@@ -668,7 +672,7 @@ async fn delete<P: Sync + 'static>(
     };
     let kept: Vec<String> = refused.iter().map(|(key, _)| key_text(key)).collect();
     let let_go: Vec<String> = gone.iter().map(key_text).chain(kept.clone()).collect();
-    sqlx::query(
+    let held = sqlx::query(
         "DELETE FROM sync.held \
           WHERE replica_id = $1 AND relation = $2 AND row_key = ANY($3) AND sequence <= $4",
     )
@@ -678,6 +682,9 @@ async fn delete<P: Sync + 'static>(
     .bind(applied)
     .execute(&mut *conn)
     .await?;
+    if held.rows_affected() > 0 {
+        held_changed(conn, sender).await?;
+    }
     sqlx::query(
         "DELETE FROM sync.gone WHERE replica_id = $1 AND relation = $2 AND row_key = ANY($3)",
     )
@@ -778,6 +785,7 @@ async fn rejected<P: Sync + 'static>(
             tracing::debug!(%replica, table = row.table, key, "upload: a rejection of a version that no longer matters — left out");
             continue;
         }
+        held_changed(conn, replica).await?;
         let (cause, said) = if row.held_back {
             ("held_back", "held back")
         } else {
@@ -1148,13 +1156,15 @@ async fn keep_digests<P: Sync + 'static>(
         .filter(|d| codec_of(codecs, &d.table).is_some_and(|c| c.sent_down() || setting(c)))
         .map(HeldThere::from)
         .collect();
-    // Filed with the upload that carried them, when it was heard: compared
-    // only while no later upload from the replica was filed (see `claim`).
+    // Kept with what the server records of the replica as this upload
+    // left it — every change of the upload's own before them: compared only
+    // while no later upload changed it (see `claim`).
     sqlx::query(
-        "INSERT INTO sync.digests (replica_id, applied, digests, received_at) \
-         VALUES ($1, $2, $3, now()) \
+        "INSERT INTO sync.digests (replica_id, applied, digests, received_at, held_changes) \
+         SELECT $1, $2, $3, now(), held_changes FROM sync.replicas WHERE replica_id = $1 \
          ON CONFLICT (replica_id) DO UPDATE SET applied = EXCLUDED.applied, \
-           digests = EXCLUDED.digests, received_at = EXCLUDED.received_at",
+           digests = EXCLUDED.digests, received_at = EXCLUDED.received_at, \
+           held_changes = EXCLUDED.held_changes",
     )
     .bind(replica)
     .bind(applied)
@@ -1170,6 +1180,19 @@ fn setting<P: Sync + 'static>(codec: &Codec<P>) -> bool {
     codec.table.mirror == crate::row::Mirror::Setting
 }
 
+/// What the server compares `replica`'s digests with changed by what it
+/// uploaded — a row it held let go of, a row it refused, a row of a setting
+/// of its own written or deleted — rather than by a message sent it: digests
+/// it read before are compared no more. Any other upload, however often it
+/// comes, leaves them be.
+async fn held_changed(conn: &mut Conn, replica: Uuid) -> Result<(), Error> {
+    sqlx::query("UPDATE sync.replicas SET held_changes = held_changes + 1 WHERE replica_id = $1")
+        .bind(replica)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Digests [`keep_digests`] kept, claimed to be compared.
 #[derive(Debug)]
 pub(crate) struct Claimed {
@@ -1177,7 +1200,7 @@ pub(crate) struct Claimed {
     pub(crate) replica: Uuid,
     applied: i64,
     digests: Vec<HeldThere>,
-    received_at: DateTime<Utc>,
+    held_changes: i64,
 }
 
 /// Digests waiting to be compared, and whether they still say what the
@@ -1187,7 +1210,7 @@ struct Waiting {
     replica_id: Uuid,
     applied: i64,
     digests: sqlx::types::Json<Vec<HeldThere>>,
-    received_at: DateTime<Utc>,
+    held_changes: i64,
     current: bool,
 }
 
@@ -1196,16 +1219,17 @@ struct Waiting {
 /// `only` when given: they leave the queue, and the replica counts as
 /// compared now, so that a comparison that fails is not tried again before
 /// [`COMPARED`] — what the next digests bring is. Digests the replica or the
-/// server moved on from — a later upload from it was filed since, which may
-/// have let go of rows it held then, or the server sent it more — leave
-/// unclaimed, and the next are compared instead. A replica being filed is
+/// server moved on from — a later upload from it let go of rows it held
+/// then, refused one or wrote a setting ([`held_changed`]), or the server
+/// sent it more — leave unclaimed, and the next are compared instead; any
+/// other upload leaves them be, however often it comes. A replica being filed is
 /// passed over, and its digests claimed once its filing is done; `None`
 /// when no digests wait.
 pub(crate) async fn claim(conn: &mut Conn, only: Option<Uuid>) -> Result<Option<Claimed>, Error> {
     loop {
         let waiting: Option<Waiting> = sqlx::query_as(
-            "SELECT d.replica_id, d.applied, d.digests, d.received_at, \
-                    r.last_heard_at IS NOT DISTINCT FROM d.received_at \
+            "SELECT d.replica_id, d.applied, d.digests, d.held_changes, \
+                    r.held_changes = d.held_changes \
                     AND (SELECT c.last_sequence FROM sync.chains c \
                           WHERE c.replica_id = d.replica_id) IS NOT DISTINCT FROM d.applied \
                     AS current \
@@ -1221,7 +1245,7 @@ pub(crate) async fn claim(conn: &mut Conn, only: Option<Uuid>) -> Result<Option<
             replica_id: replica,
             applied,
             digests,
-            received_at,
+            held_changes,
             current,
         }) = waiting
         else {
@@ -1243,7 +1267,7 @@ pub(crate) async fn claim(conn: &mut Conn, only: Option<Uuid>) -> Result<Option<
             replica,
             applied,
             digests: digests.0,
-            received_at,
+            held_changes,
         }));
     }
 }
@@ -1254,8 +1278,9 @@ pub(crate) async fn claim(conn: &mut Conn, only: Option<Uuid>) -> Result<Option<
 /// in a snapshot of their own, in no longer than `timeout` — each statement
 /// bounded by what is left of it, so none outlives it — and compared only
 /// as the server's record stood when they came: a pass that sent the
-/// replica more since, or a later upload from it filed since, and they are
-/// not. Rows it refused are left out, as it leaves them out. Digests that
+/// replica more since, or a later upload from it that changed what they are
+/// compared with ([`held_changed`]), and they are not — nor is the replica
+/// provisioned again for them. Rows it refused are left out, as it leaves them out. Digests that
 /// differ again within a day of the last provisioning they caused are a bug
 /// another one would not cure: logged, not acted on. Transactions of
 /// `pool`'s, as `role` when given; answers the tables that differed.
@@ -1279,7 +1304,7 @@ pub(crate) async fn compare<P: Sync + 'static>(
         return Ok(Vec::new());
     };
     let mut tx = begin(pool, "BEGIN", role).await?;
-    drifted(&mut tx, claimed.replica, &differ).await?;
+    let differ = drifted(&mut tx, claimed, differ).await?;
     tx.commit().await?;
     Ok(differ)
 }
@@ -1293,6 +1318,14 @@ const HELD_BATCH: i64 = 10_000;
 struct Deadline(std::time::Instant);
 
 impl Deadline {
+    /// `timeout` from now.
+    fn after(timeout: std::time::Duration) -> Result<Self, Error> {
+        std::time::Instant::now()
+            .checked_add(timeout)
+            .map(Deadline)
+            .ok_or_else(|| Error::Misuse(format!("a comparison may take {timeout:?}: too long")))
+    }
+
     /// The statements that follow in the caller's transaction — until the
     /// next bound — may run until the deadline, and a millisecond at least.
     async fn bound(&self, conn: &mut Conn) -> Result<(), Error> {
@@ -1309,6 +1342,20 @@ impl Deadline {
     }
 }
 
+/// Whether `claimed` still say what the replica holds as the server records
+/// it, in the caller's transaction: the server sent it nothing since, and no
+/// upload of it changed what they are compared with ([`held_changed`]).
+async fn current(conn: &mut Conn, claimed: &Claimed) -> Result<bool, Error> {
+    let (last, changes): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT (SELECT last_sequence FROM sync.chains WHERE replica_id = $1), \
+                (SELECT held_changes FROM sync.replicas WHERE replica_id = $1)",
+    )
+    .bind(claimed.replica)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(last == Some(claimed.applied) && changes == Some(claimed.held_changes))
+}
+
 /// The tables `claimed` says otherwise than the server records, read in
 /// the caller's snapshot by `timeout`; `None` when the replica or the server
 /// moved on since they came, and they are not compared.
@@ -1319,16 +1366,9 @@ async fn differing<P: Sync + 'static>(
     timeout: std::time::Duration,
 ) -> Result<Option<Vec<String>>, Error> {
     let replica = claimed.replica;
-    let deadline = Deadline(std::time::Instant::now() + timeout);
+    let deadline = Deadline::after(timeout)?;
     deadline.bound(conn).await?;
-    let (last, heard): (Option<i64>, Option<DateTime<Utc>>) = sqlx::query_as(
-        "SELECT (SELECT last_sequence FROM sync.chains WHERE replica_id = $1), \
-                (SELECT last_heard_at FROM sync.replicas WHERE replica_id = $1)",
-    )
-    .bind(replica)
-    .fetch_one(&mut *conn)
-    .await?;
-    if last != Some(claimed.applied) || heard != Some(claimed.received_at) {
+    if !current(conn, claimed).await? {
         tracing::debug!(%replica, "sync: digests the replica or the server moved on from — not compared");
         return Ok(None);
     }
@@ -1358,12 +1398,15 @@ async fn differing<P: Sync + 'static>(
             deadline.bound(conn).await?;
             codec.versions(conn, Some(replica)).await?
         } else {
-            let keys = held_keys(conn, replica, codec.table.name, &deadline).await?;
+            let mut keys = held_keys(conn, replica, codec.table.name, &deadline).await?;
             if wishes {
+                let batch = usize::try_from(HELD_BATCH).unwrap_or(usize::MAX);
                 let mut answered = Vec::with_capacity(keys.len());
-                for batch in keys.chunks(usize::try_from(HELD_BATCH).unwrap_or(usize::MAX)) {
+                while !keys.is_empty() {
+                    let rest = keys.split_off(keys.len().min(batch));
                     deadline.bound(conn).await?;
-                    answered.extend(crate::wish::answers(conn, batch.to_vec()).await?);
+                    answered.extend(crate::wish::answers(conn, keys).await?);
+                    keys = rest;
                 }
                 answered
             } else {
@@ -1406,37 +1449,41 @@ async fn held_keys(
             ""
         };
         let sql = format!(
-            "SELECT row_key, {REFUSED} FROM sync.held h \
-              WHERE replica_id = $1 AND relation = $2 {past} \
+            "SELECT row_key FROM sync.held h \
+              WHERE replica_id = $1 AND relation = $2 {past} AND NOT {REFUSED} \
               ORDER BY row_key LIMIT $3"
         );
-        let mut read = sqlx::query_as(&sql)
+        let mut read = sqlx::query_scalar(&sql)
             .bind(replica)
             .bind(table)
             .bind(HELD_BATCH);
         if let Some(after) = &after {
             read = read.bind(after);
         }
-        let batch: Vec<(String, bool)> = read.fetch_all(&mut *conn).await?;
+        let batch: Vec<String> = read.fetch_all(&mut *conn).await?;
         let whole = i64::try_from(batch.len()).unwrap_or(i64::MAX) >= HELD_BATCH;
-        after = batch.last().map(|(key, _)| key.clone());
-        keys.extend(
-            batch
-                .into_iter()
-                .filter(|(_, refused)| !refused)
-                .map(|(key, _)| key),
-        );
+        after = batch.last().cloned();
+        keys.extend(batch);
         if !whole {
             return Ok(keys);
         }
     }
 }
 
-/// What a comparison of `replica`'s digests found: the tables in `differ`
-/// differ, and it is provisioned again — but within a day of the last time
-/// they did, a bug no provisioning cures, which is logged instead. Compared,
-/// a failure before is behind it.
-async fn drifted(conn: &mut Conn, replica: Uuid, differ: &[String]) -> Result<(), Error> {
+/// What a comparison of `claimed` found: the tables in `differ` differ,
+/// and the replica is provisioned again — unless the server sent it more,
+/// or an upload of it changed what they were compared with, since the
+/// comparison read them ([`current`]: what it found is out of date, and the
+/// next digests say), or within a day of the last time they differed, a bug
+/// no provisioning cures, which is logged instead. Compared, a failure
+/// before is behind it. Answers the tables that differ still.
+async fn drifted(
+    conn: &mut Conn,
+    claimed: &Claimed,
+    differ: Vec<String>,
+) -> Result<Vec<String>, Error> {
+    let replica = claimed.replica;
+    // Under the replica's lock: no filing of it moves on meanwhile.
     let drifted_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         "UPDATE sync.replicas SET compare_failed_at = NULL, compare_failure = NULL \
           WHERE replica_id = $1 RETURNING drifted_at",
@@ -1446,18 +1493,22 @@ async fn drifted(conn: &mut Conn, replica: Uuid, differ: &[String]) -> Result<()
     .await?
     .flatten();
     if differ.is_empty() {
-        return Ok(());
+        return Ok(differ);
+    }
+    if !current(conn, claimed).await? {
+        tracing::debug!(%replica, "sync: digests that differed, the replica or the server moved on from since — not acted on");
+        return Ok(Vec::new());
     }
     if drifted_at.is_some_and(|at| Utc::now() - at < chrono::Duration::days(1)) {
         tracing::error!(%replica, "sync ALARM: a replica differs again after being provisioned again — a bug no provisioning cures; deploy a fix");
-        return Ok(());
+        return Ok(differ);
     }
     resync(conn, replica).await?;
     sqlx::query("UPDATE sync.replicas SET drifted_at = now() WHERE replica_id = $1")
         .bind(replica)
         .execute(&mut *conn)
         .await?;
-    Ok(())
+    Ok(differ)
 }
 
 /// Comparing `replica`'s digests failed, for `why`: recorded beside it, for

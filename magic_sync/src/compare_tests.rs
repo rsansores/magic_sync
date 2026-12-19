@@ -176,8 +176,9 @@ async fn a_comparison_in_batches_fingerprints_as_the_replica_does(pool: crate::D
 
 /// Digests are compared as the server's record stood when they came: once
 /// the server sent the replica more — before they are claimed or after —
-/// or filed a later upload from it, which may have let go of rows it held
-/// then, they are not, however they differ.
+/// or filed a later upload from it that refused a row it held, they are
+/// not, however they differ; a later upload that changes nothing of it, as
+/// a replica that uploads often sends many, leaves them be.
 #[sqlx::test(migrations = false)]
 async fn digests_the_server_or_the_replica_moved_on_from_are_not_compared(pool: crate::DbPool) {
     let world = world(pool).await;
@@ -215,7 +216,7 @@ async fn digests_the_server_or_the_replica_moved_on_from_are_not_compared(pool: 
         .unwrap()
         .expect("claimed");
     tx.commit().await.unwrap();
-    world.item("two").await;
+    let two = world.item("two").await;
     world.pass(&wire).await;
     let differ = crate::filing::compare(
         &world.pool,
@@ -229,28 +230,195 @@ async fn digests_the_server_or_the_replica_moved_on_from_are_not_compared(pool: 
     assert!(differ.is_empty(), "not compared: {differ:?}");
     assert_eq!(world.count(RESYNCS).await, 0);
 
-    // A later upload filed first.
+    // A later upload that refused a row it held, filed first.
     world.acknowledge(a, world.last_sent(a).await).await;
     again().await;
     let up = world.saying(a, differing()).await;
     crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
-    let later = world.saying(a, Vec::new()).await;
+    let mut later = world.saying(a, Vec::new()).await;
+    later.rejected = vec![crate::envelope::Rejected {
+        held_back: false,
+        table: "items".to_owned(),
+        key: Some(crate::envelope::Key {
+            parts: vec![two.to_string()],
+        }),
+        reason: "refused".to_owned(),
+        epoch: world.epoch().await.to_string(),
+        sequence: world.last_sent(a).await,
+    }];
     crate::testkit::file_apart(&world.pool, &world.codecs, &later, a, &()).await;
+    assert_eq!(world.count(REFUSED).await, 1, "refused");
     assert_eq!(
         crate::testkit::compare(&world.pool, &world.codecs, a).await,
         None
     );
     assert_eq!(world.count(RESYNCS).await, 0);
 
-    // As they stand, they differ.
+    // Later uploads that change nothing of it, filed first: compared as
+    // they stand, and they differ.
     again().await;
     let up = world.saying(a, differing()).await;
     crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    for _ in 0..3 {
+        let later = world.saying(a, Vec::new()).await;
+        crate::testkit::file_apart(&world.pool, &world.codecs, &later, a, &()).await;
+    }
     assert_eq!(
         crate::testkit::compare(&world.pool, &world.codecs, a).await,
         Some(vec!["items".to_owned()])
     );
     assert_eq!(world.count(RESYNCS).await, 1, "provisioned again");
+}
+
+/// Refused rows of the replica's, as `sync.held` records them.
+const REFUSED: &str = "SELECT count(*) FROM sync.held WHERE refused IS NOT NULL";
+
+/// A later upload that lets go of a row the replica held changes what its
+/// digests are compared with: those it sent before are not compared,
+/// however they differ.
+#[sqlx::test(migrations = false)]
+async fn digests_a_later_delete_moved_on_from_are_not_compared(pool: crate::DbPool) {
+    let world = super::world_of(pool, true).await;
+    let [a, _] = world.replicas;
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO fixture.pads (replica_id, id, partition_id, title, seen) \
+         VALUES ($1, $2, $3, 'mine', 0)",
+    )
+    .bind(a)
+    .bind(id)
+    .bind(world.partition)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    world.pass(&Fake::default()).await;
+    world.acknowledge(a, world.last_sent(a).await).await;
+    let held = "SELECT count(*) FROM sync.held WHERE relation = 'pads'";
+    assert_eq!(world.count(held).await, 2, "held by both");
+    let up = world
+        .saying(a, vec![digest("items", &["not held".to_owned()])])
+        .await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    let mut delete = world.saying(a, Vec::new()).await;
+    delete.tables = vec![crate::envelope::Table {
+        table: "pads".to_owned(),
+        deletes: vec![crate::envelope::Key {
+            parts: vec![a.to_string(), id.to_string()],
+        }],
+        ..crate::envelope::Table::default()
+    }];
+    crate::testkit::file_apart(&world.pool, &world.codecs, &delete, a, &()).await;
+    assert_eq!(
+        world.count(held).await,
+        1,
+        "let go of by the one that deleted it"
+    );
+    assert_eq!(
+        crate::testkit::compare(&world.pool, &world.codecs, a).await,
+        None,
+        "not compared"
+    );
+    assert_eq!(world.count(RESYNCS).await, 0);
+}
+
+/// A later upload that writes a row of a setting of the replica's own
+/// changes what its digests are compared with — the setting's rows
+/// themselves: those it sent before are not compared, however they differ.
+#[sqlx::test(migrations = false)]
+async fn digests_a_later_setting_moved_on_from_are_not_compared(pool: crate::DbPool) {
+    let world = super::wishes::world(pool).await;
+    let [a, _] = world.replicas;
+    let mut model = world.follower(a);
+    world.catch_up(a, &mut model).await;
+    let mut up = model.digests(&[]);
+    up.digests = vec![digest("screens", &["not held".to_owned()])];
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    let mut holder = crate::model::Holder::default();
+    holder.write(
+        &("screens".to_owned(), format!("{a}|{}", Uuid::from_u128(1))),
+        40,
+    );
+    let written = holder.up(super::wishes::write_setting).expect("its write");
+    crate::testkit::file_apart(&world.pool, &world.codecs, &written, a, &()).await;
+    assert_eq!(
+        world.count("SELECT count(*) FROM fixture.screens").await,
+        1,
+        "filed"
+    );
+    assert_eq!(
+        crate::testkit::compare(&world.pool, &world.codecs, a).await,
+        None,
+        "not compared"
+    );
+    assert_eq!(world.count(RESYNCS).await, 0);
+}
+
+/// Digests that differ, once compared, provision the replica again only as
+/// the server's record stands then: an upload that refused a row it held,
+/// filed between the comparison's read and its provisioning, and they are
+/// not acted on.
+#[sqlx::test(migrations = false)]
+async fn digests_that_differ_are_not_acted_on_once_moved_on_from(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let one = world.item("one").await;
+    world.pass(&Fake::default()).await;
+    world.acknowledge(a, world.last_sent(a).await).await;
+    let up = world
+        .saying(a, vec![digest("items", &["not held".to_owned()])])
+        .await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    let claimed = crate::filing::claim(&mut tx, Some(a))
+        .await
+        .unwrap()
+        .expect("claimed");
+    tx.commit().await.unwrap();
+    let mut refusing = world.saying(a, Vec::new()).await;
+    refusing.rejected = vec![crate::envelope::Rejected {
+        held_back: false,
+        table: "items".to_owned(),
+        key: Some(crate::envelope::Key {
+            parts: vec![one.to_string()],
+        }),
+        reason: "refused".to_owned(),
+        epoch: world.epoch().await.to_string(),
+        sequence: world.last_sent(a).await,
+    }];
+
+    // A filing of the replica under way: it holds the replica's row.
+    let mut filing = world.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM sync.replicas WHERE replica_id = $1 FOR UPDATE")
+        .bind(a)
+        .execute(&mut *filing)
+        .await
+        .unwrap();
+    let comparing = crate::filing::compare(
+        &world.pool,
+        None,
+        &world.codecs,
+        &claimed,
+        Duration::from_secs(60),
+    );
+    let filed = async {
+        // Read, the comparison waits to provision on the replica's row.
+        for _ in 0..2000 {
+            let waiting = "SELECT count(*) FROM pg_stat_activity \
+                            WHERE datname = current_database() AND wait_event_type = 'Lock'";
+            if world.count(waiting).await > 0 {
+                crate::filing::file(&mut filing, &world.codecs, &refusing, a, &(), i64::MAX)
+                    .await
+                    .expect("filed");
+                return filing.commit().await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the comparison never waited");
+    };
+    let (differ, ()) = tokio::join!(comparing, filed);
+    assert_eq!(differ.unwrap(), Vec::<String>::new(), "not acted on");
+    assert_eq!(world.count(REFUSED).await, 1, "refused");
+    assert_eq!(world.count(RESYNCS).await, 0, "not provisioned again");
 }
 
 /// A replica whose digests differ is provisioned again by the comparison —
@@ -322,7 +490,8 @@ async fn a_comparison_out_of_time_leaves_nothing_running_and_holds_back_no_uploa
     };
     let filing = async {
         for _ in 0..2000 {
-            let waiting = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'";
+            let waiting = "SELECT count(*) FROM pg_stat_activity \
+                            WHERE datname = current_database() AND wait_event_type = 'Lock'";
             if world.count(waiting).await > 0 {
                 crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
                 return std::time::Instant::now();

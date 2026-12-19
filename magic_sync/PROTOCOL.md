@@ -970,8 +970,11 @@ digests loses only this safety net.
 The server compares them apart from filing the `Up` that carries them: the
 filing keeps them — the latest of each replica — and the server compares
 them shortly after, in a time it bounds, as its record stood when they
-came. Once it filed a later `Up` from the replica, or sent it more, before
-it compares them, it does not, and waits for the next. A comparison that
+came. Once it sent the replica more, or filed a later `Up` from it that
+changes what they are compared with — one that deletes a row the replica
+held, rejects one, or writes a row of a setting of its own — before it
+compares them, it does not, and waits for the next; any other `Up` leaves
+them be. A comparison that
 fails or runs out of time is not tried again before the next digests are
 due; nothing the replica sends waits on it.
 
