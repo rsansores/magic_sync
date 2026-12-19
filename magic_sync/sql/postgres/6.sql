@@ -5,13 +5,20 @@
 -- carries; the rows recorded before have none, and the relay takes theirs a
 -- batch at a time beside its passes, sending nothing (`sync.baseline`).
 
-ALTER TABLE sync.held ADD COLUMN sent_hash BIGINT;
+ALTER TABLE sync.held ADD COLUMN sent_hash BIGINT, ADD COLUMN unhashable TEXT;
 
 COMMENT ON COLUMN sync.held.sent_hash IS
     'FNV-1a, 64 bits, of the canonical form of the row as the engine sent it the replica: '
     'for a table that travels as JSON, the object without its null members, the rest by '
     'name, each value as sent; for any other, the bytes sent. NULL for a row sent before '
     'the engine kept it, until the baseline job takes it.';
+COMMENT ON COLUMN sync.held.unhashable IS
+    'Why the baseline job left the row without a fingerprint that it will never have, as its '
+    'last sweep found it: no_audience (its replica is of no audience declared, or that '
+    'audience holds no such table), unparsable_key (its key no longer parses as its '
+    'table''s), gone (the row is gone from the server, and the replica did not refuse its '
+    'delete), stale (it changed since it was sent, and no send of it is still to go). NULL '
+    'otherwise. Read only while sent_hash is NULL.';
 
 -- The rows without a fingerprint, in the order the job goes over them: all
 -- of them once, few or none once it is done.
@@ -31,9 +38,14 @@ CREATE TABLE sync.baseline (
     hashed     BIGINT      NOT NULL DEFAULT 0,
     began_at   TIMESTAMPTZ,
     ended_at   TIMESTAMPTZ,
-    missing    BIGINT
+    missing    BIGINT,
+    no_audience    BIGINT NOT NULL DEFAULT 0,
+    unparsable_key BIGINT NOT NULL DEFAULT 0,
+    gone           BIGINT NOT NULL DEFAULT 0,
+    stale          BIGINT NOT NULL DEFAULT 0
 );
-INSERT INTO sync.baseline (total) SELECT count(*) FROM sync.held;
+INSERT INTO sync.baseline (total)
+SELECT count(*) FROM sync.held WHERE NOT coalesce(refused >= sequence, false);
 
 COMMENT ON TABLE sync.baseline IS
     'Where the job that fingerprints the rows sent before sync.held.sent_hash stands: one row.';
@@ -41,12 +53,15 @@ COMMENT ON COLUMN sync.baseline.relation IS
     'The last row the sweep went past, with row_key and replica_id: it goes on after it. NULL '
     'before it begins.';
 COMMENT ON COLUMN sync.baseline.total IS
-    'Rows without a fingerprint when the sweep began.';
+    'Rows without a fingerprint when the sweep began, but those their replica refused.';
 COMMENT ON COLUMN sync.baseline.passed IS
-    'Rows without a fingerprint the sweep went past.';
+    'Rows without a fingerprint the sweep went past, but those their replica refused.';
 COMMENT ON COLUMN sync.baseline.skipped IS
-    'Of those, rows it could not fingerprint: gone from the server since, or of no audience '
-    'it declares. The next sweep tries them again.';
+    'Of those, rows it could not fingerprint yet: their table not loading, a row not encoding, '
+    'a send of the row still to go. The next sweep tries them again.';
+COMMENT ON COLUMN sync.baseline.no_audience IS
+    'Of those, rows it left without a fingerprint for good, by why (sync.held.unhashable); '
+    'unparsable_key, gone and stale likewise.';
 COMMENT ON COLUMN sync.baseline.hashed IS
     'Rows the job fingerprinted, every sweep.';
 COMMENT ON COLUMN sync.baseline.began_at IS
@@ -54,4 +69,5 @@ COMMENT ON COLUMN sync.baseline.began_at IS
 COMMENT ON COLUMN sync.baseline.ended_at IS
     'When the sweep went past the last row. NULL while it goes on.';
 COMMENT ON COLUMN sync.baseline.missing IS
-    'Rows without a fingerprint when the sweep ended. NULL while it goes on.';
+    'Rows without a fingerprint when the sweep ended, but those their replica refused and those '
+    'it left without one for good. NULL while it goes on.';

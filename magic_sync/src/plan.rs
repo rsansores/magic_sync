@@ -323,6 +323,8 @@ pub(crate) enum Change {
 pub(crate) struct Encoded {
     pub(crate) rows: BTreeMap<String, Vec<u8>>,
     pub(crate) failed: BTreeMap<String, String>,
+    /// Of those that cannot go, the ones not in the snapshot.
+    pub(crate) absent: BTreeSet<String>,
 }
 
 /// A row the engine could not send a replica, and why.
@@ -4175,10 +4177,12 @@ impl Planner {
         // The plan read it in this snapshot: a row not there is a bug, set
         // aside like one.
         for key in keys {
-            if !out.rows.contains_key(key) {
-                out.failed
-                    .entry(key.clone())
-                    .or_insert_with(|| "the plan's snapshot has no such row".to_owned());
+            if !out.rows.contains_key(key) && !out.failed.contains_key(key) {
+                out.absent.insert(key.clone());
+                out.failed.insert(
+                    key.clone(),
+                    "the plan's snapshot has no such row".to_owned(),
+                );
             }
         }
         Ok(out)

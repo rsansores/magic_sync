@@ -828,28 +828,65 @@ pub struct Overview {
 /// fingerprints: the relay takes them a batch at a time beside its passes,
 /// sending nothing. Every row sent since has its fingerprint from the send.
 /// Engine-wide: it counts every replica's rows, whatever the scope.
+///
+/// A row its replica refused is counted nowhere: what it holds the server
+/// does not know, and the engine sends it again whatever it was sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[non_exhaustive]
 pub struct Baseline {
     /// The job went over every row held without a fingerprint, and took
-    /// them all: `missing` is none.
+    /// every one that can have one: `missing` is none. The rows in `never`
+    /// do not hold it back.
     pub done: bool,
     /// Rows the job fingerprinted.
     pub hashed: i64,
-    /// Rows held without a fingerprint, but those their replica refused —
-    /// it holds what the server does not know, and the engine sends them
-    /// again whatever they were sent: exact once the job went over them all,
-    /// and at most that many while a sweep goes — a row sent meanwhile has
-    /// its fingerprint before the job reaches it. Those it went over and
-    /// could not encode again — gone from the server since, of a replica no
-    /// audience declares, or changed since they were sent — it tries again
-    /// when the relay starts and on its retry timer, unless a send
-    /// fingerprints them first.
+    /// Rows held without a fingerprint that may still have one: exact once
+    /// the job went over them all, and at most that many while a sweep goes
+    /// — a row sent meanwhile has its fingerprint before the job reaches it.
+    /// Those it went over and could not fingerprint yet — their table not
+    /// loading, a row not encoding, a send of the row still to go, which
+    /// fingerprints it — it tries again when the relay starts and on its
+    /// retry timer, unless a send fingerprints them first.
     pub missing: i64,
+    /// Rows held without a fingerprint that will never have one, by why:
+    /// as the job found them, so far in a sweep under way.
+    pub never: Unhashable,
     /// When the job should be done, at the pace it has gone so far: `None`
     /// when it is, or has not begun.
     pub finishes_at: Option<DateTime<Utc>>,
+}
+
+/// The rows held that the job that fingerprints what was sent before left
+/// without a fingerprint for good, by why — each counted once, under the
+/// first of these that holds. None holds `Baseline::done` back. A row sent
+/// again has its fingerprint from the send, and leaves these; and another
+/// sweep, begun while rows are `missing`, looks at them again.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[non_exhaustive]
+pub struct Unhashable {
+    /// Its replica is of no audience this build declares, or its audience
+    /// holds no such table: nothing the engine plans sends it.
+    pub no_audience: i64,
+    /// Its key no longer parses as its table's key: its type changed since
+    /// it was sent.
+    pub unparsable_key: i64,
+    /// The row is gone from the server, and its replica did not refuse its
+    /// delete: what goes of it is a delete, if anything.
+    pub gone: i64,
+    /// It changed since it was sent, and no change of it, retry, setting
+    /// aside or provisioning of its replica is still to be planned: the
+    /// engine does not send it again until it changes again.
+    pub stale: i64,
+}
+
+impl Unhashable {
+    /// Every row counted, whatever why.
+    #[must_use]
+    pub fn total(&self) -> i64 {
+        self.no_audience + self.unparsable_key + self.gone + self.stale
+    }
 }
 
 /// [`Engine::states`]: where every replica of a scope stands, in one word
@@ -2151,6 +2188,7 @@ pub(crate) mod tests {
             (Silent::docs(), Silent::decl(&cfg)),
             (TableFiled::docs(), TableFiled::decl(&cfg)),
             (Health::docs(), Health::decl(&cfg)),
+            (Unhashable::docs(), Unhashable::decl(&cfg)),
             (Baseline::docs(), Baseline::decl(&cfg)),
             (Overview::docs(), Overview::decl(&cfg)),
             (Listing::docs(), Listing::decl(&cfg)),

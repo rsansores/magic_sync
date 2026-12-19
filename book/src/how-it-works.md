@@ -516,18 +516,38 @@ declares — the one the replicas were sent with: a build that declares
 otherwise provisions them again on its first pass, fingerprints and all —
 and records the fingerprint, sending nothing. It assumes what the digests do:
 that a replica holds the version the server records it holding. So a row
-whose change is still to go waits for the send that carries it, which
-fingerprints it; a row the replica refused — it holds what the server does
-not know, and the engine sends it again whatever it was sent — is left
-without one, and not counted missing; and both are asked again as a
-fingerprint is written, so a row that changes while the job reads it is left
-to the pass that plans the change too. Where it is (`sync.baseline`) moves on in the
-transaction that writes the fingerprints, so a relay stopped half-way goes on
-where it stopped, with no row left out and none taken twice; and it writes
-only a fingerprint still missing, so it never overwrites a send's. A row it
-cannot encode again — gone from the server, its delete not planned yet — is
-left without one, and tried again when the relay starts and on its retry
-timer. The overview shows how far it is (`overview.baseline`).
+the replica refused — it holds what the server does not know, and the engine
+sends it again whatever it was sent — is left without one, and counted
+nowhere; and a row changed since it was sent waits for the send that carries
+the change, which fingerprints it, while a plan is still to send it: a change
+of it not done yet (parked ones included), its replica's provisioning not done
+yet, or the row set aside for its replica. Where it is (`sync.baseline`) moves
+on in the transaction that writes the fingerprints, so a relay stopped
+half-way goes on where it stopped, with no row left out and none taken twice;
+and it writes only a fingerprint still missing, so it never overwrites a
+send's. A row it cannot encode again yet — its table not loading, the row not
+encoding — is left without one and counted missing, and tried again when the
+relay starts and on its retry timer.
+
+Some rows will never have one, and the job is done without them: it records
+why beside each (`sync.held.unhashable`), and the overview counts them apart
+(`overview.baseline.never`), each under the first of these that holds:
+
+- **`no_audience`** — its replica is of no audience the build declares, or its
+  audience holds no such table: nothing the engine plans sends it.
+- **`unparsable_key`** — its key no longer parses as its table's key.
+- **`gone`** — the row is gone from the server, and its replica did not refuse
+  its delete: what goes of it is a delete, if anything.
+- **`stale`** — it changed since it was sent, and nothing is still to plan it
+  again: the planner sends a row to a replica that holds an older version of
+  it only as it plans a change of it, and that change was planned without
+  sending it there. It is not sent again until it changes again.
+
+Each is asked again as it is written, so a row that changes while the job
+reads it is left to the pass that plans the change. A row sent again leaves
+them, fingerprinted by its send; and another sweep — begun while rows are
+missing — looks at them all again. The overview shows how far the job is
+(`overview.baseline`).
 
 ### Progress: what each replica holds, honestly
 

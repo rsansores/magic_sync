@@ -62,7 +62,10 @@ message the same — would fingerprint the new encoding for rows the replicas
 hold in the old, and a declaration changed provisions every replica of its
 audience again. A later release compares the fingerprints to send only the
 rows that would arrive different, and relies on them being taken first: wait
-until `overview.baseline.done`.
+until `overview.baseline.done`. The rows counted in `overview.baseline.never`
+— a replica of no audience, a key that no longer parses, a row gone from the
+server, a row changed and not to be sent again — never will be, and do not
+hold it back.
 
 ## Your declarations
 

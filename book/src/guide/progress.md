@@ -71,10 +71,13 @@ runner logs it every few minutes.
 `overview.baseline` is how far the relay is in fingerprinting the rows
 replicas were sent before the engine kept fingerprints ([How it
 works](../how-it-works.md#fingerprints-of-what-was-sent)): `hashed`, the rows it
-fingerprinted; `missing`, the rows held without one, but those their
-replica refused (the engine sends them again whatever they were sent) — at
-most that many while it goes, exact once it went over them all; `finishes_at`, when it should be done at its pace so far; and `done`. It
-counts every replica's rows, whatever the scope.
+fingerprinted; `missing`, the rows held without one that may still have
+one — at most that many while it goes, exact once it went over them all;
+`never`, the rows that never will, by why (`no_audience`, `unparsable_key`,
+`gone`, `stale`); `finishes_at`, when it should be done at its pace so far;
+and `done`, once none is missing — the rows in `never` do not hold it back.
+A row its replica refused is counted nowhere: the engine sends it again
+whatever it was sent. It counts every replica's rows, whatever the scope.
 
 ## How far along one replica is
 

@@ -196,13 +196,26 @@ impl World {
         .collect()
     }
 
+    /// Why each held row the job left without a fingerprint for good is,
+    /// in the order of the rows.
+    async fn unhashable(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT unhashable FROM sync.held WHERE unhashable IS NOT NULL \
+              ORDER BY relation, row_key, replica_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
     /// The held rows as a database brought to schema 6 has them: none
     /// fingerprinted, and the job about to begin.
     async fn as_upgraded(&self) {
         sqlx::raw_sql(
             "UPDATE sync.held SET sent_hash = NULL; \
              DELETE FROM sync.baseline; \
-             INSERT INTO sync.baseline (total) SELECT count(*) FROM sync.held;",
+             INSERT INTO sync.baseline (total) SELECT count(*) FROM sync.held \
+              WHERE NOT coalesce(refused >= sequence, false);",
         )
         .execute(&self.pool)
         .await
@@ -543,7 +556,7 @@ async fn a_row_that_cannot_be_encoded_again_waits_for_the_next_sweep(pool: crate
 
 /// A held row whose key no longer parses as its table's key holds back no
 /// other: the step fingerprints the rest of its batch, and the sweep goes
-/// past it, counting it missing.
+/// past it, leaving it without one for good — not missing.
 #[sqlx::test(migrations = false)]
 async fn a_key_that_no_longer_parses_holds_back_no_other_row(pool: crate::DbPool) {
     let world = World::new(pool).await;
@@ -568,7 +581,15 @@ async fn a_key_that_no_longer_parses_holds_back_no_other_row(pool: crate::DbPool
         (25, 24, true)
     );
     let after = world.baseline().await;
-    assert_eq!((after.done, after.hashed, after.missing), (false, 24, 1));
+    assert_eq!((after.done, after.hashed, after.missing), (true, 24, 0));
+    assert_eq!(
+        after.never,
+        crate::status::Unhashable {
+            unparsable_key: 1,
+            ..Default::default()
+        }
+    );
+    assert_eq!(world.unhashable().await, vec!["unparsable_key".to_owned()]);
 }
 
 /// Another sweep counts from nothing: what the last one went past and
@@ -704,10 +725,10 @@ async fn a_row_refused_or_still_to_go_is_not_fingerprinted_as_the_server_has_it(
         );
     }
     let mut conn = world.pool.acquire().await.unwrap();
-    assert!(again(&mut conn).await.unwrap());
-    while !world.step(100).await.ended {}
-    let done = world.baseline().await;
-    assert_eq!((done.done, done.missing), (true, 0));
+    assert!(
+        !again(&mut conn).await.unwrap(),
+        "nothing left that may still have one"
+    );
 }
 
 /// Another sweep that goes past rows their replicas refused before the rows
@@ -743,11 +764,12 @@ async fn a_sweep_past_refused_rows_is_not_done_before_the_rest(pool: crate::DbPo
 }
 
 /// A row whose change was planned and done without reaching its replica —
-/// it keeps an older version — is not fingerprinted as the server has it:
-/// the version it holds is older than the row whether the change is still
-/// to go or not.
+/// it keeps an older version, and no plan is to send it again — is not
+/// fingerprinted as the server has it, and never will be: it is counted
+/// apart, and the job is done without it. A send of it, after it changes
+/// again, fingerprints it.
 #[sqlx::test(migrations = false)]
-async fn a_row_changed_since_it_was_sent_is_not_fingerprinted_as_it_is(pool: crate::DbPool) {
+async fn a_row_changed_since_it_was_sent_and_not_sent_again_is_left_for_good(pool: crate::DbPool) {
     let world = World::new(pool).await;
     world.rows().await;
     world.settle().await;
@@ -767,5 +789,261 @@ async fn a_row_changed_since_it_was_sent_is_not_fingerprinted_as_it_is(pool: cra
     for ((_, table, key), hash) in &world.held().await {
         assert_eq!(hash.is_none(), *key == changed.to_string(), "{table} {key}");
     }
-    assert_eq!(world.baseline().await.missing, 3);
+    let after = world.baseline().await;
+    assert_eq!((after.done, after.missing, after.hashed), (true, 0, 21));
+    assert_eq!(
+        after.never,
+        crate::status::Unhashable {
+            stale: 3,
+            ..Default::default()
+        }
+    );
+    let mut conn = world.pool.acquire().await.unwrap();
+    assert!(!again(&mut conn).await.unwrap(), "nothing missing");
+    // It changes again, and its send fingerprints it.
+    sqlx::query("UPDATE fixture.items SET name = name || ' again' WHERE id = $1")
+        .bind(changed)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.settle().await;
+    let sent = world.baseline().await;
+    assert_eq!((sent.done, sent.missing, sent.never.total()), (true, 0, 0));
+    assert!(world.held().await.values().all(Option::is_some));
+}
+
+/// A row changed since it was sent waits — counted missing, not left for
+/// good — while a plan is still to send it again: a change of it not done
+/// yet, its replica's provisioning not done yet, or the row set aside for
+/// its replica, which the retry carries.
+#[sqlx::test(migrations = false)]
+async fn a_row_changed_since_it_was_sent_waits_while_a_plan_is_to_send_it(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    let changed: Uuid = sqlx::query_scalar(
+        "UPDATE fixture.items SET name = name || ' (changed)' \
+          WHERE id = (SELECT id FROM fixture.items ORDER BY id LIMIT 1) RETURNING id",
+    )
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sync.notes SET done_at = now() WHERE done_at IS NULL")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let replicas: Vec<Uuid> =
+        sqlx::query_scalar("SELECT replica_id FROM sync.replicas ORDER BY replica_id")
+            .fetch_all(&world.pool)
+            .await
+            .unwrap();
+    // The first replica to be provisioned again; the row set aside for the
+    // second; nothing for the third.
+    sqlx::query("INSERT INTO sync.notes (kind, replica_id) VALUES ('resync', $1)")
+        .bind(replicas[0])
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO sync.quarantine (replica_id, relation, row_key, cause, reason) \
+         VALUES ($1, 'items', $2, 'server', 'a test')",
+    )
+    .bind(replicas[1])
+    .bind(changed.to_string())
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    while !world.step(100).await.ended {}
+    let after = world.baseline().await;
+    assert_eq!((after.done, after.missing), (false, 2));
+    assert_eq!(
+        after.never,
+        crate::status::Unhashable {
+            stale: 1,
+            ..Default::default()
+        },
+        "the third replica's"
+    );
+    // A change of the row noted, not planned yet: every replica's waits,
+    // the next sweep finds.
+    sqlx::query("DELETE FROM sync.quarantine")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sync.notes SET done_at = now() WHERE kind = 'resync'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE fixture.items SET name = name || ' again' WHERE id = $1")
+        .bind(changed)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let mut conn = world.pool.acquire().await.unwrap();
+    assert!(again(&mut conn).await.unwrap());
+    assert_eq!(
+        world.unhashable().await,
+        Vec::<String>::new(),
+        "looked at again"
+    );
+    while !world.step(100).await.ended {}
+    let anew = world.baseline().await;
+    assert_eq!((anew.done, anew.missing, anew.never.total()), (false, 3, 0));
+}
+
+/// A row gone from the server — its delete planned without taking it from
+/// its replica, which did not refuse it — is left without a fingerprint for
+/// good: counted apart, not missing.
+#[sqlx::test(migrations = false)]
+async fn a_row_gone_from_the_server_is_left_for_good(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    sqlx::query(
+        "DELETE FROM fixture.items WHERE id = (SELECT id FROM fixture.items ORDER BY id LIMIT 1)",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    // Its delete still to go: it waits.
+    while !world.step(100).await.ended {}
+    let waiting = world.baseline().await;
+    assert_eq!(
+        (waiting.done, waiting.missing, waiting.never.gone),
+        (false, 3, 0)
+    );
+    sqlx::query("UPDATE sync.notes SET done_at = now() WHERE done_at IS NULL")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let mut conn = world.pool.acquire().await.unwrap();
+    assert!(again(&mut conn).await.unwrap());
+    while !world.step(100).await.ended {}
+    let after = world.baseline().await;
+    assert_eq!((after.done, after.missing, after.hashed), (true, 0, 21));
+    assert_eq!(
+        after.never,
+        crate::status::Unhashable {
+            gone: 3,
+            ..Default::default()
+        }
+    );
+}
+
+/// A row of a replica no audience of this build declares, or of a table
+/// its audience does not hold, is left without a fingerprint for good:
+/// nothing the engine plans sends it.
+#[sqlx::test(migrations = false)]
+async fn a_row_of_no_audience_is_left_for_good(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    sqlx::query(
+        "INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence) \
+         SELECT DISTINCT ON (row_key) $1, 'items', row_key, noted, sequence FROM sync.held \
+          WHERE relation = 'items' \
+         UNION ALL \
+         SELECT replica_id, 'undeclared', row_key, noted, sequence FROM sync.held \
+          WHERE relation = 'cards'",
+    )
+    .bind(Uuid::now_v7())
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sync.baseline SET total = total + 16")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    while !world.step(10).await.ended {}
+    let after = world.baseline().await;
+    assert_eq!((after.done, after.missing, after.hashed), (true, 0, 24));
+    assert_eq!(
+        after.never,
+        crate::status::Unhashable {
+            no_audience: 16,
+            ..Default::default()
+        }
+    );
+}
+
+/// The job is done once the only rows without a fingerprint are those that
+/// will never have one — each counted under its why — and those their
+/// replicas refused; and not before, while one that may still have one is
+/// ahead of the sweep.
+#[sqlx::test(migrations = false)]
+async fn the_job_is_done_while_only_rows_that_never_will_are_left(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    // One card refused; an item gone and another changed, their notes done
+    // without a send; a key that no longer parses; a replica of no audience.
+    sqlx::query(
+        "UPDATE sync.held SET refused = sequence \
+          WHERE (relation, row_key, replica_id) = \
+                (SELECT relation, row_key, replica_id FROM sync.held \
+                  WHERE relation = 'cards' ORDER BY row_key, replica_id LIMIT 1)",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "DELETE FROM fixture.items WHERE id = (SELECT id FROM fixture.items ORDER BY id LIMIT 1)",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE fixture.items SET name = name || ' (changed)' \
+          WHERE id = (SELECT id FROM fixture.items ORDER BY id DESC LIMIT 1)",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sync.notes SET done_at = now() WHERE done_at IS NULL")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence) \
+         SELECT replica_id, relation, 'not|a|key', noted, sequence FROM sync.held \
+          WHERE relation = 'items' LIMIT 1",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence) \
+         SELECT $1, relation, row_key, noted, sequence FROM sync.held \
+          WHERE relation = 'cards' LIMIT 1",
+    )
+    .bind(Uuid::now_v7())
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    world.as_upgraded().await;
+    // Half-way, not done: rows that may still have one are ahead.
+    world.step(10).await;
+    let midway = world.baseline().await;
+    assert!(!midway.done);
+    assert!(midway.missing > 0);
+    while !world.step(10).await.ended {}
+    let after = world.baseline().await;
+    assert_eq!((after.done, after.missing), (true, 0));
+    assert_eq!(
+        after.never,
+        crate::status::Unhashable {
+            no_audience: 1,
+            unparsable_key: 1,
+            gone: 3,
+            stale: 3,
+        }
+    );
+    assert_eq!(after.hashed, 26 - 1 - 8);
+    let mut conn = world.pool.acquire().await.unwrap();
+    assert!(!again(&mut conn).await.unwrap(), "nothing to sweep again");
+    assert_eq!(world.baseline().await, after, "and stays done");
 }
