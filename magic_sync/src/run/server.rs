@@ -910,10 +910,25 @@ impl<S: Senders, T: Transport> Server<S, T> {
         self.engine.observe(&mut tx).await?;
         let unparked = relay::unpark(&mut tx).await?;
         let retried = relay::retry_quarantine(&mut tx).await?;
-        if crate::baseline::again(&mut tx).await? {
-            tracing::info!("sync: fingerprinting again the rows sent that could not be");
-        }
         tx.commit().await?;
+        // The fingerprints in a transaction of their own: what goes wrong
+        // there holds back nothing set aside.
+        let again = async {
+            let mut tx = lock.fenced("BEGIN", self.settings.role.as_deref()).await?;
+            let again = crate::baseline::again(&mut tx).await?;
+            tx.commit().await?;
+            Ok::<_, Error>(again)
+        }
+        .await;
+        match again {
+            Ok(true) => {
+                tracing::info!("sync: fingerprinting again the rows sent that could not be");
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                "sync: beginning another sweep of the fingerprints failed, and waits for the next retry: {e}"
+            ),
+        }
         if unparked + retried > 0 {
             tracing::info!(unparked, retried, "sync: trying again what was set aside");
         }

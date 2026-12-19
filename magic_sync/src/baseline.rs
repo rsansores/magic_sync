@@ -160,6 +160,14 @@ const PLANNED_AGAIN: &str = "(EXISTS (SELECT 1 FROM sync.notes n \
                                 WHERE q.replica_id = h.replica_id AND q.relation = h.relation \
                                   AND q.row_key = h.row_key))";
 
+/// Whether the replica of the held row aliased `h` is to be provisioned
+/// again: every row its rules send it goes again, with its fingerprint,
+/// and what it holds now may not be what this build would send — a build
+/// that declares otherwise asks for it. Its rows wait for it.
+const PROVISIONING: &str = "EXISTS (SELECT 1 FROM sync.notes n \
+                              WHERE n.kind = 'resync' AND n.replica_id = h.replica_id \
+                                AND n.done_at IS NULL)";
+
 /// Why a held row is left without a fingerprint for good: as
 /// `sync.held.unhashable` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,11 +265,12 @@ pub(crate) async fn step<P: Sync + 'static>(
     // without a fingerprint (`held_unhashed`): each with whether its
     // replica refused it — what it holds the server does not know —
     // whether it changed since it was sent — the version it holds is not
-    // the row's any more — and if so, whether a plan is to send it again.
+    // the row's any more — and if so, whether a plan is to send it again;
+    // or whether its replica is to be provisioned again, which sends it.
     let stale = crate::plan::stale(NEWEST);
     let select = format!(
         "SELECT h.relation, h.row_key, h.replica_id, r.audience, {} AS refused, \
-                {stale} AS stale, {stale} AND {PLANNED_AGAIN} AS awaited \
+                {stale} AS stale, {stale} AND {PLANNED_AGAIN} OR {PROVISIONING} AS awaited \
            FROM sync.held h LEFT JOIN sync.replicas r ON r.replica_id = h.replica_id \
           WHERE h.sent_hash IS NULL {} \
           ORDER BY h.relation, h.row_key, h.replica_id LIMIT $1",
@@ -391,7 +400,7 @@ pub(crate) async fn step<P: Sync + 'static>(
         "UPDATE sync.held h SET sent_hash = u.h \
            FROM unnest($1::uuid[], $2::text[], $3::text[], $4::bigint[]) AS u(r, t, k, h) \
           WHERE h.replica_id = u.r AND h.relation = u.t AND h.row_key = u.k \
-            AND h.sent_hash IS NULL AND NOT {} AND NOT {stale}",
+            AND h.sent_hash IS NULL AND NOT {} AND NOT {stale} AND NOT {PROVISIONING}",
         crate::plan::REFUSED,
     ))
     .bind(&update.0)

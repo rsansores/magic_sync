@@ -856,7 +856,11 @@ async fn a_row_changed_since_it_was_sent_waits_while_a_plan_is_to_send_it(pool: 
     .unwrap();
     while !world.step(100).await.ended {}
     let after = world.baseline().await;
-    assert_eq!((after.done, after.missing), (false, 2));
+    assert_eq!(
+        (after.done, after.missing),
+        (false, 9),
+        "every row of the first replica, the changed one of the second"
+    );
     assert_eq!(
         after.never,
         crate::status::Unhashable {
@@ -1121,4 +1125,40 @@ async fn a_key_not_written_as_the_engine_writes_it_is_unparsable(pool: crate::Db
             ..Default::default()
         }
     );
+}
+
+/// The rows of a replica to be provisioned again wait for it, changed or
+/// not: what it holds may not be what this build sends — a build that
+/// declares otherwise asks for it — and the provisioning sends every one
+/// of them, with its fingerprint.
+#[sqlx::test(migrations = false)]
+async fn the_rows_of_a_replica_to_be_provisioned_again_wait_for_it(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    let replica: Uuid =
+        sqlx::query_scalar("SELECT replica_id FROM sync.replicas ORDER BY replica_id LIMIT 1")
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO sync.notes (kind, replica_id) VALUES ('resync', $1)")
+        .bind(replica)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    while !world.step(100).await.ended {}
+    for ((holder, table, key), hash) in &world.held().await {
+        assert_eq!(hash.is_none(), *holder == replica, "{table} {key}");
+    }
+    let after = world.baseline().await;
+    assert_eq!(
+        (after.done, after.missing, after.never.total()),
+        (false, 8, 0)
+    );
+    // Provisioned, every row of it fingerprinted by the send.
+    world.settle().await;
+    let done = world.baseline().await;
+    assert_eq!((done.done, done.missing), (true, 0));
+    assert!(world.held().await.values().all(Option::is_some));
 }

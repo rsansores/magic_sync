@@ -521,7 +521,9 @@ sends it again whatever it was sent — is left without one, and counted
 nowhere; and a row changed since it was sent waits for the send that carries
 the change, which fingerprints it, while a plan is still to send it: a change
 of it not done yet (parked ones included), its replica's provisioning not done
-yet, or the row set aside for its replica. Where it is (`sync.baseline`) moves
+yet, or the row set aside for its replica. Every row of a replica to be
+provisioned again waits as well, changed or not: the provisioning sends it
+again, and what the replica holds may not be what this build sends. Where it is (`sync.baseline`) moves
 on in the transaction that writes the fingerprints, so a relay stopped
 half-way goes on where it stopped, with no row left out and none taken twice;
 and it writes only a fingerprint still missing, so it never overwrites a
