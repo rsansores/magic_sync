@@ -689,9 +689,11 @@ async fn a_row_refused_or_still_to_go_is_not_fingerprinted_as_the_server_has_it(
         (false, 3),
         "the changed item on each replica, not the refused card"
     );
-    // The change goes, fingerprinted by its send; the next sweep finds
-    // nothing more to take.
+    // The change goes, fingerprinted by its send: done, before any sweep
+    // again, which finds nothing more to take.
     world.settle().await;
+    let sent_since = world.baseline().await;
+    assert_eq!((sent_since.done, sent_since.missing), (true, 0));
     let sent = world.wire.rows();
     for replica in held.keys().map(|k| k.0).collect::<BTreeSet<_>>() {
         let row = (replica, "items".to_owned(), changed.to_string());
@@ -706,4 +708,64 @@ async fn a_row_refused_or_still_to_go_is_not_fingerprinted_as_the_server_has_it(
     while !world.step(100).await.ended {}
     let done = world.baseline().await;
     assert_eq!((done.done, done.missing), (true, 0));
+}
+
+/// Another sweep that goes past rows their replicas refused before the rows
+/// it is for is not done until it went past those: a refused row is counted
+/// neither missing nor gone past.
+#[sqlx::test(migrations = false)]
+async fn a_sweep_past_refused_rows_is_not_done_before_the_rest(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    // Every card refused — first in the sweep's order — and the items not
+    // loading, so the first sweep ends with them missing.
+    sqlx::query("UPDATE sync.held SET refused = sequence WHERE relation = 'cards'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE fixture.items RENAME COLUMN name TO title")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    while !world.step(100).await.ended {}
+    assert_eq!(world.baseline().await.missing, 12);
+    let mut conn = world.pool.acquire().await.unwrap();
+    assert!(again(&mut conn).await.unwrap());
+    assert_eq!(world.step(12).await.passed, 12, "the refused cards");
+    let midway = world.baseline().await;
+    assert_eq!(
+        (midway.done, midway.missing),
+        (false, 12),
+        "the items still ahead"
+    );
+}
+
+/// A row whose change was planned and done without reaching its replica —
+/// it keeps an older version — is not fingerprinted as the server has it:
+/// the version it holds is older than the row whether the change is still
+/// to go or not.
+#[sqlx::test(migrations = false)]
+async fn a_row_changed_since_it_was_sent_is_not_fingerprinted_as_it_is(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    let changed: Uuid = sqlx::query_scalar(
+        "UPDATE fixture.items SET name = name || ' (changed)' \
+          WHERE id = (SELECT id FROM fixture.items ORDER BY id LIMIT 1) RETURNING id",
+    )
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sync.notes SET done_at = now() WHERE done_at IS NULL")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    while !world.step(100).await.ended {}
+    for ((_, table, key), hash) in &world.held().await {
+        assert_eq!(hash.is_none(), *key == changed.to_string(), "{table} {key}");
+    }
+    assert_eq!(world.baseline().await.missing, 3);
 }

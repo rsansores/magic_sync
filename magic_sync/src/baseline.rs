@@ -37,9 +37,9 @@
 //! is still to go — the version held is not the row's any more — to the
 //! send that carries it, which fingerprints it; and a row the replica
 //! refused — it holds what the server does not know, and the engine sends
-//! it again whatever it was sent — without one, and not missed. A row that
-//! changes while a step reads it is sent again by the pass that plans the
-//! change, with the fingerprint of what goes.
+//! it again whatever it was sent — without one, and not missed. Both are
+//! asked again as a fingerprint is written, so a row that changes while a
+//! step reads it is left to the pass that plans the change too.
 //!
 //! [`Codec::json`]: crate::wire::Codec::json
 //! [`Codec::new`]: crate::wire::Codec::new
@@ -121,11 +121,13 @@ type Kept = (
 /// whether a change of the row is still to go.
 type Held = (String, String, Uuid, Option<String>, bool, bool);
 
-/// The newest change of the held row aliased `h` still to go: the version
-/// the replica holds is older than the row when it is past `h.noted`.
-const PENDING: &str = "(SELECT max(n.id) FROM sync.notes n \
-                        WHERE n.kind = 'row' AND n.relation = h.relation \
-                          AND n.row_key = h.row_key AND n.done_at IS NULL)";
+/// The newest change noted of the held row aliased `h`, done or not, as
+/// the relay and the planner look it up: the version the replica holds is
+/// older than the row when it is past `h.noted` — a change still to go, or
+/// one planned that left the replica its version.
+const NEWEST: &str = "(SELECT max(n.id) FROM sync.notes n \
+                       WHERE n.kind = 'row' AND n.relation = h.relation \
+                         AND n.row_key = h.row_key)";
 
 /// What one step of the job did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +181,7 @@ pub(crate) async fn step<P: Sync + 'static>(
           WHERE h.sent_hash IS NULL {} \
           ORDER BY h.relation, h.row_key, h.replica_id LIMIT $1",
         crate::plan::REFUSED,
-        crate::plan::stale(PENDING),
+        crate::plan::stale(NEWEST),
         if relation.is_some() {
             "AND (h.relation, h.row_key, h.replica_id) > ($2, $3, $4)"
         } else {
@@ -274,12 +276,16 @@ pub(crate) async fn step<P: Sync + 'static>(
         update.2.push(key.as_str());
         update.3.push(*hash);
     }
-    let hashed = sqlx::query(
+    // Asked again as it is written: a change committed since the rows were
+    // read — whose row may be what was encoded — or a refusal, leaves it.
+    let hashed = sqlx::query(&format!(
         "UPDATE sync.held h SET sent_hash = u.h \
            FROM unnest($1::uuid[], $2::text[], $3::text[], $4::bigint[]) AS u(r, t, k, h) \
           WHERE h.replica_id = u.r AND h.relation = u.t AND h.row_key = u.k \
-            AND h.sent_hash IS NULL",
-    )
+            AND h.sent_hash IS NULL AND NOT {} AND NOT {}",
+        crate::plan::REFUSED,
+        crate::plan::stale(NEWEST),
+    ))
     .bind(&update.0)
     .bind(&update.1)
     .bind(&update.2)
@@ -304,7 +310,9 @@ pub(crate) async fn step<P: Sync + 'static>(
     .bind(last.map(|r| r.1.as_str()).or(row_key.as_deref()))
     .bind(last.map(|r| r.2).or(replica))
     .bind(i64::try_from(hashed).unwrap_or(i64::MAX))
-    .bind(i64::try_from(passed).unwrap_or(i64::MAX))
+    // A refused row is not counted gone past, as it is not counted missing:
+    // what is left of a sweep is what it began with less what it counted.
+    .bind(i64::try_from(passed - refused).unwrap_or(i64::MAX))
     .bind(i64::try_from(passed - refused - update.0.len()).unwrap_or(i64::MAX))
     .bind(ended)
     .execute(&mut *conn)
@@ -342,7 +350,17 @@ pub(crate) async fn read(conn: &mut Conn) -> Result<crate::status::Baseline, Err
     .fetch_one(&mut *conn)
     .await?;
     if ended_at.is_some() {
-        let missing = missing.unwrap_or_default();
+        // What the sweep left, as it is now: a row it waited on the send of
+        // has its fingerprint once sent, before any sweep again.
+        let mut missing = missing.unwrap_or_default();
+        if missing > 0 {
+            missing = sqlx::query_scalar(&format!(
+                "SELECT count(*) FROM sync.held h WHERE h.sent_hash IS NULL AND NOT {}",
+                crate::plan::REFUSED
+            ))
+            .fetch_one(&mut *conn)
+            .await?;
+        }
         return Ok(crate::status::Baseline {
             done: missing == 0,
             hashed,

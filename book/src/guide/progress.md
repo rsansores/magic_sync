@@ -73,8 +73,7 @@ replicas were sent before the engine kept fingerprints ([How it
 works](../how-it-works.md#fingerprints-of-what-was-sent)): `hashed`, the rows it
 fingerprinted; `missing`, the rows held without one, but those their
 replica refused (the engine sends them again whatever they were sent) — at
-most that many while it goes, as its last sweep over them all ended once it
-has; `finishes_at`, when it should be done at its pace so far; and `done`. It
+most that many while it goes, exact once it went over them all; `finishes_at`, when it should be done at its pace so far; and `done`. It
 counts every replica's rows, whatever the scope.
 
 ## How far along one replica is

@@ -519,9 +519,9 @@ that a replica holds the version the server records it holding. So a row
 whose change is still to go waits for the send that carries it, which
 fingerprints it; a row the replica refused — it holds what the server does
 not know, and the engine sends it again whatever it was sent — is left
-without one, and not counted missing; and a row that changes while the job
-reads it is sent again by the pass that plans the change, with the
-fingerprint of what goes. Where it is (`sync.baseline`) moves on in the
+without one, and not counted missing; and both are asked again as a
+fingerprint is written, so a row that changes while the job reads it is left
+to the pass that plans the change too. Where it is (`sync.baseline`) moves on in the
 transaction that writes the fingerprints, so a relay stopped half-way goes on
 where it stopped, with no row left out and none taken twice; and it writes
 only a fingerprint still missing, so it never overwrites a send's. A row it
