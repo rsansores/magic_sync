@@ -180,14 +180,31 @@ last_heard_at: string | null,
 /**
  * Why comparing its digests with what the server records last failed —
  * it took longer than `Settings::compare_timeout`, or the database
- * failed — while none has been compared since: they are compared again
- * when it next sends them. Its uploads are filed all the same.
+ * failed — while no comparison has read what it holds to the end
+ * since: digests not due yet, or dropped out of date, leave it shown.
+ * They are compared again when it next sends them. Its uploads are
+ * filed all the same.
  */
 compare_failure: string | null, 
 /**
  * When that comparison failed.
  */
 compare_failed_at: string | null, 
+/**
+ * Digests of it kept to be compared and dropped out of date: the
+ * server sent it more, or a later upload of it changed what they are
+ * compared with — let go of a row it held, refused one, wrote a row of
+ * a setting or answered a wish — before they were compared, or before a
+ * difference they showed was acted on. Digests replaced by later ones
+ * are not counted. A count that keeps rising is a replica never
+ * compared: one so busy that what the server records of it moves on
+ * each time before its digests are read.
+ */
+digests_dropped: number, 
+/**
+ * When digests of it were last dropped out of date.
+ */
+digests_dropped_at: string | null, 
 /**
  * What it last said it wrote and the server has not filed, per table:
  * `None` until it says.

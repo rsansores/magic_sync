@@ -63,6 +63,8 @@ function replica(i: number, scenario: Scenario): ReplicaOverview {
     last_heard_at: ago(i % 4),
     compare_failure: null,
     compare_failed_at: null,
+    digests_dropped: 0,
+    digests_dropped_at: null,
     backlog: null,
     filed: [{ table: 'receipts', last_filed_at: ago(2 + i) }],
     wishes: { pending: 0, waiting: 0, refused: 0, superseded: 0 },

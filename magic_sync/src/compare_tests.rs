@@ -9,6 +9,9 @@ use std::time::Duration;
 
 const RESYNCS: &str = "SELECT count(*) FROM sync.notes WHERE kind = 'resync' AND done_at IS NULL";
 
+/// Digests dropped out of date, over every replica.
+const DROPPED: &str = "SELECT sum(digests_dropped)::int8 FROM sync.replicas";
+
 /// The digest of `keys` of `table`, as a replica reports it.
 fn digest(table: &str, keys: &[String]) -> Digest {
     Digest {
@@ -204,6 +207,7 @@ async fn digests_the_server_or_the_replica_moved_on_from_are_not_compared(pool: 
     );
     assert_eq!(world.waiting().await, 0, "and left");
     assert_eq!(world.count(RESYNCS).await, 0);
+    assert_eq!(world.count(DROPPED).await, 1, "dropped out of date");
 
     // Sent more once claimed, before it reads.
     world.acknowledge(a, world.last_sent(a).await).await;
@@ -236,6 +240,7 @@ async fn digests_the_server_or_the_replica_moved_on_from_are_not_compared(pool: 
         0,
         "nor counted compared: its next digests are taken"
     );
+    assert_eq!(world.count(DROPPED).await, 2, "dropped as they were read");
 
     // A later upload that refused a row it held, filed first.
     world.acknowledge(a, world.last_sent(a).await).await;
@@ -260,6 +265,7 @@ async fn digests_the_server_or_the_replica_moved_on_from_are_not_compared(pool: 
         None
     );
     assert_eq!(world.count(RESYNCS).await, 0);
+    assert_eq!(world.count(DROPPED).await, 3);
 
     // Later uploads that change nothing of it, filed first: compared as
     // they stand, and they differ.
@@ -275,6 +281,7 @@ async fn digests_the_server_or_the_replica_moved_on_from_are_not_compared(pool: 
         Some(vec!["items".to_owned()])
     );
     assert_eq!(world.count(RESYNCS).await, 1, "provisioned again");
+    assert_eq!(world.count(DROPPED).await, 3, "compared: none dropped");
 }
 
 /// Refused rows of the replica's, as `sync.held` records them.
@@ -596,6 +603,7 @@ async fn digests_that_differ_are_not_acted_on_once_moved_on_from(pool: crate::Db
     assert_eq!(differ.unwrap(), Vec::<String>::new(), "not acted on");
     assert_eq!(world.count(REFUSED).await, 1, "refused");
     assert_eq!(world.count(RESYNCS).await, 0, "not provisioned again");
+    assert_eq!(world.count(DROPPED).await, 1, "dropped out of date");
 }
 
 /// Digests that differ are not acted on once a pass that was recording more
@@ -645,6 +653,7 @@ async fn digests_that_differ_are_not_acted_on_once_a_pass_sent_more(pool: crate:
     let (differ, ()) = tokio::join!(comparing, committed);
     assert_eq!(differ.unwrap(), Vec::<String>::new(), "not acted on");
     assert_eq!(world.count(RESYNCS).await, 0, "not provisioned again");
+    assert_eq!(world.count(DROPPED).await, 1, "dropped out of date");
 }
 
 /// Digests that keep coming keep their place among those waiting: the
@@ -658,6 +667,7 @@ async fn digests_replaced_keep_their_place_among_those_waiting(pool: crate::DbPo
         crate::testkit::file_apart(&world.pool, &world.codecs, &up, replica, &()).await;
     }
     assert_eq!(world.waiting().await, 2);
+    assert_eq!(world.count(DROPPED).await, 0, "replaced, not dropped");
     let mut tx = world.pool.begin().await.unwrap();
     let claimed = crate::filing::claim(&mut tx, None)
         .await
@@ -665,6 +675,119 @@ async fn digests_replaced_keep_their_place_among_those_waiting(pool: crate::DbPo
         .expect("one");
     tx.commit().await.unwrap();
     assert_eq!(claimed.replica, a, "the first that came");
+}
+
+/// A failed comparison stays in the replica's status until a comparison
+/// reads what it holds to the end: digests not due yet, or dropped out of
+/// date — before they are claimed, or as they are read — leave it shown,
+/// and are counted dropped there, when they last were.
+#[sqlx::test(migrations = false)]
+async fn a_comparison_failure_stays_shown_until_one_is_compared(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let wire = Fake::default();
+    world.item("one").await;
+    world.pass(&wire).await;
+    world.acknowledge(a, world.last_sent(a).await).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    crate::filing::compare_failed(&mut tx, a, "the statement timed out")
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("UPDATE sync.replicas SET compared_at = NULL")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let shown = || async {
+        let overview = world.overview(crate::status::Scope::All).await;
+        let replica = overview
+            .replicas
+            .first
+            .into_iter()
+            .find(|r| r.replica == a)
+            .expect("the replica");
+        (
+            replica.compare_failure,
+            replica.digests_dropped,
+            replica.digests_dropped_at.is_some(),
+        )
+    };
+    let failed = Some("the statement timed out".to_owned());
+    assert_eq!(shown().await, (failed.clone(), 0, false));
+    let held = || async {
+        let keys: Vec<String> = sqlx::query_scalar(
+            "SELECT row_key FROM sync.held WHERE replica_id = $1 AND relation = 'items'",
+        )
+        .bind(a)
+        .fetch_all(&world.pool)
+        .await
+        .unwrap();
+        vec![digest("items", &keys)]
+    };
+
+    // Sent more before they are claimed.
+    let up = world.saying(a, held().await).await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    world.item("two").await;
+    world.pass(&wire).await;
+    assert_eq!(
+        crate::testkit::compare(&world.pool, &world.codecs, a).await,
+        None
+    );
+    assert_eq!(shown().await, (failed.clone(), 1, true), "dropped");
+
+    // Sent more once claimed, as they are read.
+    world.acknowledge(a, world.last_sent(a).await).await;
+    let up = world.saying(a, held().await).await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    let claimed = crate::filing::claim(&mut tx, Some(a))
+        .await
+        .unwrap()
+        .expect("claimed");
+    tx.commit().await.unwrap();
+    world.item("three").await;
+    world.pass(&wire).await;
+    let differ = crate::filing::compare(
+        &world.pool,
+        None,
+        &world.codecs,
+        &claimed,
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    assert!(differ.is_empty(), "not compared: {differ:?}");
+    assert_eq!(shown().await, (failed.clone(), 2, true), "dropped");
+
+    // Not due: compared a moment ago.
+    world.acknowledge(a, world.last_sent(a).await).await;
+    sqlx::query("UPDATE sync.replicas SET compared_at = now()")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let up = world.saying(a, held().await).await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    assert_eq!(
+        crate::testkit::compare(&world.pool, &world.codecs, a).await,
+        None,
+        "not kept"
+    );
+    assert_eq!(shown().await, (failed.clone(), 2, true), "nor dropped");
+
+    // Compared, and the same.
+    sqlx::query("UPDATE sync.replicas SET compared_at = NULL")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let up = world.saying(a, held().await).await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    assert_eq!(
+        crate::testkit::compare(&world.pool, &world.codecs, a).await,
+        Some(Vec::new())
+    );
+    assert_eq!(shown().await, (None, 2, true), "compared since");
+    assert_eq!(world.count(RESYNCS).await, 0);
 }
 
 /// A replica whose digests differ is provisioned again by the comparison —

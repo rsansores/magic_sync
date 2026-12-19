@@ -26,6 +26,8 @@ export default {
         },
         "compare_failed_at": null,
         "compare_failure": null,
+        "digests_dropped": 0,
+        "digests_dropped_at": null,
         "failures": 0,
         "filed": [],
         "last_error": null,

@@ -36,11 +36,14 @@ COMMENT ON COLUMN sync.digests.held_changes IS
 ALTER TABLE sync.replicas
     ADD COLUMN compare_failed_at TIMESTAMPTZ,
     ADD COLUMN compare_failure   TEXT,
-    ADD COLUMN held_changes      BIGINT NOT NULL DEFAULT 0;
+    ADD COLUMN held_changes      BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN digests_dropped    BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN digests_dropped_at TIMESTAMPTZ;
 
 COMMENT ON COLUMN sync.replicas.compare_failed_at IS
     'When comparing its digests last failed — it took longer than the server lets it, or the '
-    'database failed: not tried again before the next digests come. NULL once one is compared.';
+    'database failed: not tried again before the next digests come. NULL once a comparison '
+    'reads what it holds to the end; digests not due, or dropped out of date, leave it be.';
 COMMENT ON COLUMN sync.replicas.compare_failure IS
     'Why, while compare_failed_at says it failed.';
 COMMENT ON COLUMN sync.replicas.held_changes IS
@@ -48,4 +51,12 @@ COMMENT ON COLUMN sync.replicas.held_changes IS
     'row it held let go of, a row it refused, a row of a setting of its own or an answer to a '
     'wish written or deleted — rather than by a message sent it: digests read before are '
     'compared no more. An upload that changes none of it, however often it comes, leaves them '
-    'be.';
+    'be. Kept by the filing itself, at each place that changes any of it; no trigger.';
+COMMENT ON COLUMN sync.replicas.digests_dropped IS
+    'Digests of it kept to be compared and dropped out of date — the server sent it more, or an '
+    'upload of it changed what they are compared with (held_changes), before they were claimed, '
+    'while they were read, or before a difference they showed was acted on. Digests replaced by '
+    'later ones, or not kept at all, are not counted. A replica whose count keeps rising is '
+    'never compared.';
+COMMENT ON COLUMN sync.replicas.digests_dropped_at IS
+    'When digests of it were last dropped out of date.';

@@ -2536,7 +2536,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0x8a3d_90b7_c465_07f0,
         0x58d1_a267_ae4a_3c3c,
         0xb0ed_c0e6_c5eb_ddf3,
-        0x8284_d4da_113f_8a70,
+        0x608a_d287_6f11_952d,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -2701,15 +2701,16 @@ async fn a_schema_of_version_6_is_upgraded_keeping_its_replicas(pool: crate::DbP
         version(&mut conn).await.unwrap(),
         Some(crate::SERVER_SCHEMA_VERSION)
     );
-    let kept: (bool, bool, bool, bool) = sqlx::query_as(
-        "SELECT live, compared_at IS NOT NULL, compare_failed_at IS NULL, compare_failure IS NULL \
+    let kept: (bool, bool, bool, bool, i64, bool) = sqlx::query_as(
+        "SELECT live, compared_at IS NOT NULL, compare_failed_at IS NULL, compare_failure IS NULL, \
+                digests_dropped, digests_dropped_at IS NULL \
            FROM sync.replicas WHERE replica_id = $1",
     )
     .bind(replica)
     .fetch_one(&mut *conn)
     .await
     .expect("kept");
-    assert_eq!(kept, (true, true, true, true));
+    assert_eq!(kept, (true, true, true, true, 0, true));
     let waiting: i64 = sqlx::query_scalar("SELECT count(*) FROM sync.digests")
         .fetch_one(&mut *conn)
         .await

@@ -427,11 +427,24 @@ pub struct ReplicaOverview {
     pub last_heard_at: Option<DateTime<Utc>>,
     /// Why comparing its digests with what the server records last failed —
     /// it took longer than `Settings::compare_timeout`, or the database
-    /// failed — while none has been compared since: they are compared again
-    /// when it next sends them. Its uploads are filed all the same.
+    /// failed — while no comparison has read what it holds to the end
+    /// since: digests not due yet, or dropped out of date, leave it shown.
+    /// They are compared again when it next sends them. Its uploads are
+    /// filed all the same.
     pub compare_failure: Option<String>,
     /// When that comparison failed.
     pub compare_failed_at: Option<DateTime<Utc>>,
+    /// Digests of it kept to be compared and dropped out of date: the
+    /// server sent it more, or a later upload of it changed what they are
+    /// compared with — let go of a row it held, refused one, wrote a row of
+    /// a setting or answered a wish — before they were compared, or before a
+    /// difference they showed was acted on. Digests replaced by later ones
+    /// are not counted. A count that keeps rising is a replica never
+    /// compared: one so busy that what the server records of it moves on
+    /// each time before its digests are read.
+    pub digests_dropped: i64,
+    /// When digests of it were last dropped out of date.
+    pub digests_dropped_at: Option<DateTime<Utc>>,
     /// What it last said it wrote and the server has not filed, per table:
     /// `None` until it says.
     pub backlog: Option<Backlog>,
@@ -1126,6 +1139,8 @@ struct Recorded {
     last_heard_at: Option<DateTime<Utc>>,
     compare_failure: Option<String>,
     compare_failed_at: Option<DateTime<Utc>>,
+    digests_dropped: i64,
+    digests_dropped_at: Option<DateTime<Utc>>,
     /// Quiet for longer than it said it would.
     silent: bool,
     filed: Option<sqlx::types::Json<BTreeMap<String, DateTime<Utc>>>>,
@@ -1905,6 +1920,7 @@ impl Engine {
                     coalesce({}, false) AS unconfirmed, \
                     r.backlog, r.backlog_at, greatest(r.last_sent_at, r.applied_at) AS waiting_since, \
                     r.last_heard_at, r.compare_failure, r.compare_failed_at, \
+                    r.digests_dropped, r.digests_dropped_at, \
                     {} AS silent, r.filed, \
                     coalesce(q.n, 0) AS quarantined, coalesce(q.fix, 0) AS awaiting, \
                     coalesce(i.n, 0) AS unfiled, \
@@ -1985,6 +2001,8 @@ impl Engine {
                     last_heard_at: r.last_heard_at,
                     compare_failure: r.compare_failure,
                     compare_failed_at: r.compare_failed_at,
+                    digests_dropped: r.digests_dropped,
+                    digests_dropped_at: r.digests_dropped_at,
                     backlog,
                     filed: r
                         .filed

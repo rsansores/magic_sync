@@ -1193,11 +1193,41 @@ fn setting<P: Sync + 'static>(codec: &Codec<P>) -> bool {
 /// message sent it: digests
 /// it read before are compared no more. Any other upload, however often it
 /// comes, leaves them be.
+///
+/// `sync.replicas.held_changes` is kept by hand, here, with no trigger
+/// behind it: whatever a filing changes of what [`differing`] reads of a
+/// replica calls this in the same transaction, or digests read before it
+/// would be compared with what they never saw, and the replica provisioned
+/// again for nothing. Those places are:
+/// - [`file_tables`]: a row of a setting of the replica's own, or of the
+///   wishes (whose answers are compared), written or deleted;
+/// - [`delete`]: a row `sync.held` records the replica holding let go of —
+///   deleted by it, or a delete of it refused;
+/// - [`rejected`]: a row the replica refused, which a comparison leaves out.
+///
+/// A place added that changes `sync.held`, the rows of a setting, or the
+/// wishes, on behalf of an upload, is added here.
 async fn held_changed(conn: &mut Conn, replica: Uuid) -> Result<(), Error> {
     sqlx::query("UPDATE sync.replicas SET held_changes = held_changes + 1 WHERE replica_id = $1")
         .bind(replica)
         .execute(&mut *conn)
         .await?;
+    Ok(())
+}
+
+/// Digests of `replica` kept to be compared and dropped out of date — the
+/// server sent it more, or an upload of it changed what they are compared
+/// with ([`held_changed`]), before they were claimed, while they were read,
+/// or before a difference they showed was acted on: counted, for a status
+/// to show; a replica whose count keeps rising is never compared. Digests
+/// replaced by later ones, or not kept at all, are not dropped.
+async fn dropped(conn: &mut Conn, replica: Uuid) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE sync.replicas SET digests_dropped = digests_dropped + 1,                 digests_dropped_at = now()           WHERE replica_id = $1",
+    )
+    .bind(replica)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -1287,6 +1317,7 @@ pub(crate) async fn claim(conn: &mut Conn, only: Option<Uuid>) -> Result<Option<
         };
         if !current(conn, &claimed).await? {
             tracing::debug!(%replica, "sync: digests the replica or the server moved on from — not compared");
+            dropped(conn, replica).await?;
             continue;
         }
         sqlx::query("UPDATE sync.replicas SET compared_at = now() WHERE replica_id = $1")
@@ -1329,7 +1360,8 @@ pub(crate) async fn compare<P: Sync + 'static>(
     tx.commit().await?;
     let Some(differ) = differ else {
         // Nothing compared: the replica counts as compared when it did,
-        // and its next digests are taken.
+        // and its next digests are taken; these were dropped out of date,
+        // and a failure before stays.
         let mut tx = begin(pool, "BEGIN", role).await?;
         deadline.bound(&mut tx).await?;
         sqlx::query("UPDATE sync.replicas SET compared_at = $2 WHERE replica_id = $1")
@@ -1337,6 +1369,7 @@ pub(crate) async fn compare<P: Sync + 'static>(
             .bind(claimed.compared_before)
             .execute(&mut *tx)
             .await?;
+        dropped(&mut tx, claimed.replica).await?;
         tx.commit().await?;
         return Ok(Vec::new());
     };
@@ -1548,9 +1581,11 @@ async fn held_keys(
 /// and the replica is provisioned again — unless the server sent it more,
 /// or an upload of it changed what they were compared with, since the
 /// comparison read them ([`current`]: what it found is out of date, and the
-/// next digests say), or within a day of the last time they differed, a bug
-/// no provisioning cures, which is logged instead. Compared, a failure
-/// before is behind it. Answers the tables that differ still.
+/// next digests say: they are dropped), or within a day of the last time
+/// they differed, a bug no provisioning cures, which is logged instead.
+/// Read to the end, the comparison completed — even when what it found is
+/// then dropped — and a failure before is behind it. Answers the tables
+/// that differ still.
 async fn drifted(
     conn: &mut Conn,
     claimed: &Claimed,
@@ -1583,6 +1618,7 @@ async fn drifted(
         .await?;
     if !current(conn, claimed).await? {
         tracing::debug!(%replica, "sync: digests that differed, the replica or the server moved on from since — not acted on");
+        dropped(conn, replica).await?;
         return Ok(Vec::new());
     }
     if drifted_at.is_some_and(|at| Utc::now() - at < chrono::Duration::days(1)) {
@@ -1599,7 +1635,9 @@ async fn drifted(
 }
 
 /// Comparing `replica`'s digests failed, for `why`: recorded beside it, for
-/// a status to show, until one is compared.
+/// a status to show, until a comparison reads what it holds to the end
+/// ([`drifted`]): digests not due yet, or dropped out of date before they
+/// are read, leave it shown, and another failure takes its place.
 pub(crate) async fn compare_failed(conn: &mut Conn, replica: Uuid, why: &str) -> Result<(), Error> {
     sqlx::query(
         "UPDATE sync.replicas SET compare_failed_at = now(), compare_failure = $2 \

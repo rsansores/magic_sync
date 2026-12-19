@@ -67,8 +67,13 @@ contract 2 (unchanged: fields added).
   that changed what they are compared with — one that let go of a row the
   replica held, refused one, wrote a row of a setting of its own or answered
   a wish (`sync.replicas.held_changes`); any other upload, however often a busy
-  replica sends them, leaves them be. A comparison that fails or runs
-  out of time is logged, shown in the replica's status, and not tried
+  replica sends them, leaves them be. Digests dropped so, out of date, are
+  counted in the replica's status (`digests_dropped`, and when last):
+  a count that keeps rising is a replica never compared; digests replaced
+  by later ones are not counted. A comparison that fails or runs
+  out of time is logged, shown in the replica's status until a comparison
+  reads what the replica holds to the end — digests not due, or dropped
+  out of date, leave it shown — and not tried
   again before the next digests are due, ten minutes after it at the
   soonest; nothing the replica uploads waits on it. With a million rows held, an upload with
   digests files as fast as one without (2 ms), and the comparison takes
@@ -80,11 +85,13 @@ contract 2 (unchanged: fields added).
   longer compares anything when an upload is filed. The comparison holds a
   connection of the server's pool while it runs, beside the passes'.
   Server schema step 7: `sync.digests`, and `sync.replicas.compare_failed_at`,
-  `compare_failure` and `held_changes`; a host with migrations runs
+  `compare_failure`, `held_changes`, `digests_dropped` and
+  `digests_dropped_at`; a host with migrations runs
   `plan::migration(7)` before the triggers' script.
   API: `run::server::Settings::compare_timeout`,
   `run::server::Server::compare_now`,
-  `status::ReplicaOverview::{compare_failure, compare_failed_at}` (server).
+  `status::ReplicaOverview::{compare_failure, compare_failed_at,
+  digests_dropped, digests_dropped_at}` (server).
 
 ## 0.6.0 — 2026-12-01
 

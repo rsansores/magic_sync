@@ -476,9 +476,11 @@ beside its passes, in a snapshot of its own and no longer than
 `Settings::compare_timeout` (a minute): as the record stood when they came,
 and not once a message to the replica, or a later upload from it that let go
 of a row it held, refused one, wrote a setting or answered a wish, moved it
-on.
+on: those are dropped, and counted in the replica's status
+(`digests_dropped`).
 A comparison that runs out of time is logged and shown in the replica's
-status (`compare_failure`), and the next digests due are compared instead;
+status (`compare_failure`) until one reads what the replica holds to the
+end, and the next digests due are compared instead;
 what the replica uploads is filed meanwhile all the same.
 
 So even a failure nobody predicted, or one misclassified as harmless, ends with
