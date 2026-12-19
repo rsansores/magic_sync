@@ -836,9 +836,11 @@ async fn rejected<P: Sync + 'static>(
 /// since — or taken back by it, which the replica could not carry out, or
 /// swept by the end of its snapshot, which it could not either — a row it
 /// was to let go of noted as it was then. Answers whether it was — and
-/// whether that changed what the server records, which a refusal recorded
-/// before, filed again, does not; `None` for any other row the message did
-/// not concern.
+/// whether that changed what a comparison reads ([`held_keys`]: the rows
+/// held, but those refused), which only a row held and counted, now
+/// refused, does: not a refusal recorded before, filed again, nor a row
+/// recorded held again, refused, that the comparison never counted; `None`
+/// for any other row the message did not concern.
 async fn refuse(
     conn: &mut Conn,
     replica: Uuid,
@@ -847,19 +849,20 @@ async fn refuse(
     key: &str,
     sequence: i64,
 ) -> Result<Option<bool>, Error> {
-    let held: Option<i64> = sqlx::query_scalar(
-        "SELECT sequence FROM sync.held \
-          WHERE replica_id = $1 AND relation = $2 AND row_key = $3 FOR UPDATE",
-    )
+    let held: Option<(i64, bool)> = sqlx::query_as(&format!(
+        "SELECT sequence, {REFUSED} FROM sync.held h \
+          WHERE replica_id = $1 AND relation = $2 AND row_key = $3 FOR UPDATE"
+    ))
     .bind(replica)
     .bind(table)
     .bind(key)
     .fetch_optional(&mut *conn)
     .await?;
     match held {
-        Some(carried) if carried != sequence => Ok(None),
-        Some(_) => {
-            let changed = sqlx::query(
+        Some((carried, _)) if carried != sequence => Ok(None),
+        // Refused from now on, if it was not: counted no more.
+        Some((_, refused)) => {
+            sqlx::query(
                 "UPDATE sync.held SET refused = $4 \
                   WHERE replica_id = $1 AND relation = $2 AND row_key = $3 \
                     AND refused IS DISTINCT FROM $4",
@@ -870,7 +873,7 @@ async fn refuse(
             .bind(sequence)
             .execute(&mut *conn)
             .await?;
-            Ok(Some(changed.rows_affected() > 0))
+            Ok(Some(!refused))
         }
         // It keeps the row it was to let go of, as it was noted then.
         None => {
@@ -888,16 +891,33 @@ async fn refuse(
             if noted.is_none() && standing.snapshot_end != Some(sequence) {
                 return Ok(None);
             }
-            sqlx::query(
+            // Held again, refused: a row the comparison did not count, and
+            // counts no more than before.
+            let held = sqlx::query(
                 "INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence, refused) \
                  VALUES ($1, $2, $3, $5, $4, $4) \
-                 ON CONFLICT (replica_id, relation, row_key) DO UPDATE SET refused = EXCLUDED.refused",
+                 ON CONFLICT (replica_id, relation, row_key) DO NOTHING",
             )
             .bind(replica)
             .bind(table)
             .bind(key)
             .bind(sequence)
             .bind(noted.unwrap_or_default())
+            .execute(&mut *conn)
+            .await?;
+            if held.rows_affected() > 0 {
+                return Ok(Some(false));
+            }
+            // A pass sent it the row again meanwhile, and recorded it held:
+            // refused all the same, which may change what a comparison reads.
+            sqlx::query(
+                "UPDATE sync.held SET refused = $4 \
+                  WHERE replica_id = $1 AND relation = $2 AND row_key = $3",
+            )
+            .bind(replica)
+            .bind(table)
+            .bind(key)
+            .bind(sequence)
             .execute(&mut *conn)
             .await?;
             Ok(Some(true))
@@ -1212,8 +1232,9 @@ fn setting<P: Sync + 'static>(codec: &Codec<P>) -> bool {
 ///   wishes (whose answers are compared), written or deleted;
 /// - [`delete`]: a row `sync.held` records the replica holding let go of —
 ///   deleted by it, or a delete of it refused;
-/// - [`rejected`]: a row the replica refused, which a comparison leaves out
-///   — not one refused already, filed again.
+/// - [`rejected`]: a row the replica held, counted, that it refused, which a
+///   comparison leaves out — not one refused already, filed again, nor one
+///   it was to let go of, held again refused, which no comparison counted.
 ///
 /// A place added that changes `sync.held`, the rows of a setting, or the
 /// wishes, on behalf of an upload, is added here.

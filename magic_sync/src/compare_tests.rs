@@ -319,6 +319,62 @@ async fn a_refusal_filed_again_leaves_digests_be(pool: crate::DbPool) {
     assert_eq!(world.count(DROPPED).await, 0);
 }
 
+/// A sweep the replica refuses — the end of a snapshot that did not name a
+/// row it holds — records the row held again, refused: a row no comparison
+/// counted before, nor counts now. Digests kept before the refusal is
+/// filed are compared all the same.
+#[sqlx::test(migrations = false)]
+async fn a_refused_sweep_leaves_digests_be(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let one = world.item("one").await;
+    world.pass(&Fake::default()).await;
+    let up = world.saying(a, Vec::new()).await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    world
+        .exec(
+            "DELETE FROM fixture.items WHERE id = $1 AND partition_id = $2 AND $3 <> ''",
+            one,
+            "x",
+        )
+        .await;
+    sqlx::query("INSERT INTO sync.notes (kind, replica_id) VALUES ('resync', $1)")
+        .bind(a)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.pass(&Fake::default()).await;
+    let end: i64 = sqlx::query_scalar("SELECT snapshot_end FROM sync.chains WHERE replica_id = $1")
+        .bind(a)
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(world.held(a).await, 0, "swept, as the server sees it");
+    let up = world
+        .saying(a, vec![digest("items", &["not held".to_owned()])])
+        .await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    let mut refusing = world.saying(a, Vec::new()).await;
+    refusing.rejected = vec![crate::envelope::Rejected {
+        held_back: false,
+        table: "items".to_owned(),
+        key: Some(crate::envelope::Key {
+            parts: vec![one.to_string()],
+        }),
+        reason: "refused".to_owned(),
+        epoch: world.epoch().await.to_string(),
+        sequence: u64::try_from(end).unwrap(),
+    }];
+    crate::testkit::file_apart(&world.pool, &world.codecs, &refusing, a, &()).await;
+    assert_eq!(world.count(REFUSED).await, 1, "held again, refused");
+    assert_eq!(
+        crate::testkit::compare(&world.pool, &world.codecs, a).await,
+        Some(vec!["items".to_owned()]),
+        "compared"
+    );
+    assert_eq!(world.count(DROPPED).await, 0);
+}
+
 /// Refused rows of the replica's, as `sync.held` records them.
 const REFUSED: &str = "SELECT count(*) FROM sync.held WHERE refused IS NOT NULL";
 
