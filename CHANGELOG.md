@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — 2026-12-19
 
 Schemas: server 6, replica 6 (unchanged). Protocol 1 (unchanged). Dashboard
 contract 2 (unchanged: a field added).
