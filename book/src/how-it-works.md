@@ -535,11 +535,12 @@ why beside each (`sync.held.unhashable`), and the overview counts them apart
 
 - **`no_audience`** — its replica is of no audience the build declares, or its
   audience holds no such table: nothing the engine plans sends it.
-- **`unparsable_key`** — its key no longer parses as its table's key.
+- **`unparsable_key`** — its key no longer parses as its table's key, or not
+  as the engine writes one (its type changed since it was sent).
 - **`gone`** — the row is gone from the server, and its replica did not refuse
   its delete: what goes of it is a delete, if anything.
 - **`stale`** — it changed since it was sent, and nothing is still to plan it
-  again: the planner sends a row to a replica that holds an older version of
+  again, whether it encodes now or not: the planner sends a row to a replica that holds an older version of
   it only as it plans a change of it, and that change was planned without
   sending it there. It is not sent again until it changes again.
 

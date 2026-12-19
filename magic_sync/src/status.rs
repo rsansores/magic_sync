@@ -869,8 +869,8 @@ pub struct Unhashable {
     /// Its replica is of no audience this build declares, or its audience
     /// holds no such table: nothing the engine plans sends it.
     pub no_audience: i64,
-    /// Its key no longer parses as its table's key: its type changed since
-    /// it was sent.
+    /// Its key no longer parses as its table's key, or not as the engine
+    /// writes one: its type changed since it was sent.
     pub unparsable_key: i64,
     /// The row is gone from the server, and its replica did not refuse its
     /// delete: what goes of it is a delete, if anything.

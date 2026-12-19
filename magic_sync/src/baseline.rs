@@ -299,8 +299,12 @@ pub(crate) async fn step<P: Sync + 'static>(
             else {
                 return Fate::Never(Never::NoAudience);
             };
-            if crate::plan::parse_key(&engine.audiences[a].plans[i].key, key).is_err() {
-                return Fate::Never(Never::UnparsableKey);
+            // A key that parses but is not written as the engine writes
+            // its key — a type changed since it was sent, `007` now a
+            // number — is another row's on the server: unreadable as well.
+            match crate::plan::parse_key(&engine.audiences[a].plans[i].key, key) {
+                Ok(parsed) if crate::row::key_text(&parsed) == *key => {}
+                _ => return Fate::Never(Never::UnparsableKey),
             }
             if *awaited {
                 return Fate::Waits;
@@ -357,12 +361,15 @@ pub(crate) async fn step<P: Sync + 'static>(
         let (relation, key, replica, _, _, stale, _) = row;
         if let Fate::Hashed(a, i) = *fate {
             let at = (a, i, key.clone());
+            // A row changed since it was sent with no plan to send it again
+            // never has one, whether it encodes now or not: it is told
+            // apart only when it is gone.
             *fate = if absent.contains(&at) {
                 Fate::Never(Never::Gone)
-            } else if !hashes.contains_key(&at) {
-                Fate::Waits
             } else if *stale {
                 Fate::Never(Never::Stale)
+            } else if !hashes.contains_key(&at) {
+                Fate::Waits
             } else {
                 update.0.push(*replica);
                 update.1.push(relation.as_str());

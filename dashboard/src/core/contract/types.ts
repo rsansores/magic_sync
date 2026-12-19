@@ -484,8 +484,8 @@ export type Unhashable = {
  */
 no_audience: number, 
 /**
- * Its key no longer parses as its table's key: its type changed since
- * it was sent.
+ * Its key no longer parses as its table's key, or not as the engine
+ * writes one: its type changed since it was sent.
  */
 unparsable_key: number, 
 /**

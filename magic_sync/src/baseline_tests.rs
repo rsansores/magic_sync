@@ -1047,3 +1047,78 @@ async fn the_job_is_done_while_only_rows_that_never_will_are_left(pool: crate::D
     assert!(!again(&mut conn).await.unwrap(), "nothing to sweep again");
     assert_eq!(world.baseline().await, after, "and stays done");
 }
+
+/// A row changed since it was sent with nothing to send it again is left
+/// for good whether it encodes now or not: its table not loading does not
+/// keep it missing, nor the job from being done.
+#[sqlx::test(migrations = false)]
+async fn a_row_changed_and_not_sent_again_is_left_for_good_though_it_does_not_encode(
+    pool: crate::DbPool,
+) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    let changed: Uuid = sqlx::query_scalar(
+        "UPDATE fixture.items SET name = name || ' (changed)' \
+          WHERE id = (SELECT id FROM fixture.items ORDER BY id LIMIT 1) RETURNING id",
+    )
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sync.notes SET done_at = now() WHERE done_at IS NULL")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    // Only its rows without a fingerprint, and its table not loading.
+    sqlx::raw_sql(&format!(
+        "UPDATE sync.held SET sent_hash = NULL WHERE row_key = '{changed}'; \
+         UPDATE sync.baseline SET total = 3; \
+         ALTER TABLE fixture.items RENAME COLUMN name TO title;"
+    ))
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    while !world.step(100).await.ended {}
+    let after = world.baseline().await;
+    assert_eq!((after.done, after.missing), (true, 0));
+    assert_eq!(
+        after.never,
+        crate::status::Unhashable {
+            stale: 3,
+            ..Default::default()
+        }
+    );
+}
+
+/// A key that parses but is not written as the engine writes its table's
+/// key — a type changed since it was sent — is another row's on the
+/// server: it is counted unreadable, not gone.
+#[sqlx::test(migrations = false)]
+async fn a_key_not_written_as_the_engine_writes_it_is_unparsable(pool: crate::DbPool) {
+    let world = World::new(pool).await;
+    world.rows().await;
+    world.settle().await;
+    world.as_upgraded().await;
+    sqlx::query(
+        "INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence) \
+         SELECT replica_id, relation, upper(row_key), noted, sequence FROM sync.held \
+          WHERE relation = 'items' LIMIT 1",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sync.baseline SET total = total + 1")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    while !world.step(100).await.ended {}
+    let after = world.baseline().await;
+    assert_eq!((after.done, after.missing, after.hashed), (true, 0, 24));
+    assert_eq!(
+        after.never,
+        crate::status::Unhashable {
+            unparsable_key: 1,
+            ..Default::default()
+        }
+    );
+}
