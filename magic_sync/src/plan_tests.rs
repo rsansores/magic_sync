@@ -2536,7 +2536,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0x8a3d_90b7_c465_07f0,
         0x58d1_a267_ae4a_3c3c,
         0xb0ed_c0e6_c5eb_ddf3,
-        0x91c6_8fa1_9a33_ab00,
+        0x383b_bae1_2172_9dc3,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {

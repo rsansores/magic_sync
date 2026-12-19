@@ -947,21 +947,21 @@ impl<S: Senders, T: Transport> Server<S, T> {
         let claimed = {
             let mut tx = self.begin().await?;
             let claimed = filing::claim(&mut tx, None).await?;
-            let claimed = match claimed {
-                Some(claimed) => {
-                    let audience = self.engine.audience_of(&mut tx, claimed.replica).await?;
-                    Some((claimed, audience))
-                }
-                None => None,
-            };
-            // Digests left as out of date leave all the same.
             tx.commit().await?;
             claimed
         };
-        let Some((claimed, audience)) = claimed else {
+        let Some(claimed) = claimed else {
             return Ok(false);
         };
+        // Claimed first, apart: a replica whose audience cannot be told
+        // fails its own comparison, and holds back no other's.
         let compared = async {
+            let audience = {
+                let mut tx = self.begin().await?;
+                let audience = self.engine.audience_of(&mut tx, claimed.replica).await?;
+                tx.commit().await?;
+                audience
+            };
             // No replica of any audience any more: nothing it holds is
             // recorded.
             let Some(audience) = audience else {

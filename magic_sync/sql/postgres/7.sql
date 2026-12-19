@@ -25,8 +25,8 @@ COMMENT ON COLUMN sync.digests.applied IS
 COMMENT ON COLUMN sync.digests.digests IS
     'What it said it holds, per table: [{table, count, fingerprint}].';
 COMMENT ON COLUMN sync.digests.received_at IS
-    'When the upload that carried them was filed: the digests that waited longest are compared '
-    'first.';
+    'When the first digests of the replica still waiting were filed — later ones replace them '
+    'in their place: the digests that waited longest are compared first.';
 COMMENT ON COLUMN sync.digests.held_changes IS
     'sync.replicas.held_changes when they were kept: compared only while no upload changed what '
     'they are compared with since.';

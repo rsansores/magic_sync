@@ -1123,7 +1123,8 @@ impl From<&envelope::Digest> for HeldThere {
 /// comparison. A table this server does not send, nor holds the settings
 /// of — of a later build's, or one it no longer sends — is the replica's own
 /// to hold, and not kept; digests of one table twice are malformed, and
-/// none is. The latest digests of a replica replace any not compared yet.
+/// none is. The latest digests of a replica replace any not compared yet,
+/// in their place: digests that keep coming wait no longer for it.
 async fn keep_digests<P: Sync + 'static>(
     conn: &mut Conn,
     codecs: &[Codec<P>],
@@ -1166,8 +1167,7 @@ async fn keep_digests<P: Sync + 'static>(
         "INSERT INTO sync.digests (replica_id, applied, digests, received_at, held_changes) \
          SELECT $1, $2, $3, now(), held_changes FROM sync.replicas WHERE replica_id = $1 \
          ON CONFLICT (replica_id) DO UPDATE SET applied = EXCLUDED.applied, \
-           digests = EXCLUDED.digests, received_at = EXCLUDED.received_at, \
-           held_changes = EXCLUDED.held_changes",
+           digests = EXCLUDED.digests, held_changes = EXCLUDED.held_changes",
     )
     .bind(replica)
     .bind(applied)
@@ -1389,6 +1389,7 @@ async fn differing<P: Sync + 'static>(
     // What the server keeps of the replica's uploads, unfiled until a fix:
     // a setting or the answers it has not filed all of are not compared,
     // as the replica leaves out a table of which it wrote what is not filed.
+    deadline.bound(conn).await?;
     let kept: Vec<String> =
         sqlx::query_scalar("SELECT DISTINCT relation FROM sync.inbox WHERE replica_id = $1")
             .bind(replica)
@@ -1428,7 +1429,7 @@ async fn differing<P: Sync + 'static>(
             }
         };
         let count = keys.len() as u64;
-        if count != digest.count || envelope::fingerprint(keys) != digest.fingerprint {
+        if count != digest.count || fingerprint(keys).await? != digest.fingerprint {
             tracing::error!(
                 %replica,
                 table = digest.table,
@@ -1440,6 +1441,17 @@ async fn differing<P: Sync + 'static>(
         }
     }
     Ok(Some(differ))
+}
+
+/// The fingerprint of `keys`, taken on a thread of its own: sorting a
+/// million keys holds back nothing the caller's task runs beside it.
+async fn fingerprint(keys: Vec<String>) -> Result<u64, Error> {
+    tokio::task::spawn_blocking(move || envelope::fingerprint(keys))
+        .await
+        .map_err(|e| match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(e) => Error::Misuse(format!("the fingerprint was not taken: {e}")),
+        })
 }
 
 /// The keys of the rows of `table` the server records `replica` holding,
@@ -1497,25 +1509,28 @@ async fn drifted(
     differ: Vec<String>,
 ) -> Result<Vec<String>, Error> {
     let replica = claimed.replica;
-    if differ.is_empty() {
-        sqlx::query(
-            "UPDATE sync.replicas SET compare_failed_at = NULL, compare_failure = NULL \
-              WHERE replica_id = $1 AND compare_failed_at IS NOT NULL",
-        )
-        .bind(replica)
-        .execute(&mut *conn)
-        .await?;
-        return Ok(differ);
+    // Its chain held as it stands, before the replica's row, so that no pass
+    // sends it more meanwhile; the replica's row written — when there is a
+    // failure to clear, or anything to act on — so that no filing of it
+    // moves on meanwhile either.
+    if !differ.is_empty() {
+        sqlx::query("SELECT 1 FROM sync.chains WHERE replica_id = $1 FOR SHARE")
+            .bind(replica)
+            .execute(&mut *conn)
+            .await?;
     }
-    // Under the replica's lock: no filing of it moves on meanwhile.
     let drifted_at: Option<DateTime<Utc>> = sqlx::query_scalar(
         "UPDATE sync.replicas SET compare_failed_at = NULL, compare_failure = NULL \
-          WHERE replica_id = $1 RETURNING drifted_at",
+          WHERE replica_id = $1 AND ($2 OR compare_failed_at IS NOT NULL) RETURNING drifted_at",
     )
     .bind(replica)
+    .bind(!differ.is_empty())
     .fetch_optional(&mut *conn)
     .await?
     .flatten();
+    if differ.is_empty() {
+        return Ok(differ);
+    }
     if !current(conn, claimed).await? {
         tracing::debug!(%replica, "sync: digests that differed, the replica or the server moved on from since — not acted on");
         return Ok(Vec::new());

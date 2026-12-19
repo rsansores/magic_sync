@@ -484,6 +484,75 @@ async fn digests_that_differ_are_not_acted_on_once_moved_on_from(pool: crate::Db
     assert_eq!(world.count(RESYNCS).await, 0, "not provisioned again");
 }
 
+/// Digests that differ are not acted on once a pass that was recording more
+/// for the replica as the comparison read them commits: the provisioning
+/// waits for it, and finds them out of date.
+#[sqlx::test(migrations = false)]
+async fn digests_that_differ_are_not_acted_on_once_a_pass_sent_more(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    world.item("one").await;
+    world.pass(&Fake::default()).await;
+    world.acknowledge(a, world.last_sent(a).await).await;
+    let up = world
+        .saying(a, vec![digest("items", &["not held".to_owned()])])
+        .await;
+    crate::testkit::file_apart(&world.pool, &world.codecs, &up, a, &()).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    let claimed = crate::filing::claim(&mut tx, Some(a))
+        .await
+        .unwrap()
+        .expect("claimed");
+    tx.commit().await.unwrap();
+
+    // A pass recording more for the replica, not committed yet.
+    world.item("two").await;
+    let relay = world.relay();
+    let mut pass = world.pool.begin_with(super::SNAPSHOT).await.unwrap();
+    relay.record(&mut pass).await.unwrap();
+    let comparing = crate::filing::compare(
+        &world.pool,
+        None,
+        &world.codecs,
+        &claimed,
+        Duration::from_secs(60),
+    );
+    let committed = async {
+        for _ in 0..2000 {
+            let waiting = "SELECT count(*) FROM pg_stat_activity \
+                            WHERE datname = current_database() AND wait_event_type = 'Lock'";
+            if world.count(waiting).await > 0 {
+                return pass.commit().await.unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the comparison never waited");
+    };
+    let (differ, ()) = tokio::join!(comparing, committed);
+    assert_eq!(differ.unwrap(), Vec::<String>::new(), "not acted on");
+    assert_eq!(world.count(RESYNCS).await, 0, "not provisioned again");
+}
+
+/// Digests that keep coming keep their place among those waiting: the
+/// latest replace them, and are compared as soon as the first would have.
+#[sqlx::test(migrations = false)]
+async fn digests_replaced_keep_their_place_among_those_waiting(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, b] = world.replicas;
+    for replica in [a, b, a] {
+        let up = world.saying(replica, vec![digest("items", &[])]).await;
+        crate::testkit::file_apart(&world.pool, &world.codecs, &up, replica, &()).await;
+    }
+    assert_eq!(world.waiting().await, 2);
+    let mut tx = world.pool.begin().await.unwrap();
+    let claimed = crate::filing::claim(&mut tx, None)
+        .await
+        .expect("claimed")
+        .expect("one");
+    tx.commit().await.unwrap();
+    assert_eq!(claimed.replica, a, "the first that came");
+}
+
 /// A replica whose digests differ is provisioned again by the comparison —
 /// not by the filing — and digests that differ again within a day of it are
 /// a bug another provisioning would not cure: logged, not acted on.
