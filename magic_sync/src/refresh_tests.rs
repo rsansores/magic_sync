@@ -345,6 +345,8 @@ struct World {
     batch: i64,
     /// Whether the replicas keep a row the server lets go of.
     keeps: fn(&str, &[u8]) -> bool,
+    /// Whether the replicas refuse a row the server sends.
+    refuses: fn(&str, &[u8]) -> bool,
 }
 
 async fn world(pool: crate::DbPool) -> World {
@@ -395,6 +397,7 @@ async fn world(pool: crate::DbPool) -> World {
         sent: Sent::default(),
         batch: 3,
         keeps: |_, _| false,
+        refuses: |_, _| false,
     };
     // Every partition: lists, and cards on them, with codes.
     for (p, partition) in partitions.into_iter().enumerate() {
@@ -553,6 +556,7 @@ impl World {
                     &bytes,
                     &Rules {
                         keeps: self.keeps,
+                        refuses: self.refuses,
                         ..Rules::ANY
                     },
                 );
@@ -2449,6 +2453,49 @@ async fn a_row_kept_after_catching_up_is_not_shown_lagging(pool: crate::DbPool) 
         .await;
     assert_eq!(refused, 1, "held refused");
     assert_eq!(world.lagging().await[&replica], [], "nothing to go again");
+}
+
+/// A row a replica refused is not shown lagging, nor brings a catch-up:
+/// what goes of it is the row as it is, once the replica takes it.
+#[sqlx::test(migrations = false)]
+async fn a_row_refused_is_not_shown_lagging(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let partition = world.partitions[0];
+    let [replica, _] = world.of(partition).await[..] else {
+        panic!("two replicas")
+    };
+    // It refuses a tag renamed, before it says any version.
+    world.refuses =
+        |table, bytes| table == "tags" && TagRow::decode(bytes).is_ok_and(|t| t.name == "refused");
+    world
+        .exec(&format!(
+            "UPDATE fixture.tags SET name = 'refused' \
+              WHERE partition_id = '{partition}' AND name = 'tag 1'"
+        ))
+        .await;
+    world.settle().await;
+    // It read what it holds at a version it was sent at by no one; then
+    // it catches up.
+    world.says(replica, &[("tags", "1")]).await;
+    world.settle().await;
+    world.says(replica, &[("tags", "2")]).await;
+    world.settle().await;
+    assert_eq!(
+        world.lagging().await[&replica],
+        [],
+        "the refused row is no lagged one"
+    );
 }
 
 /// The server's side of the world, as a host builds it: a build of the

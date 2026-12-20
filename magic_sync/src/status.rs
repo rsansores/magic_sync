@@ -2127,21 +2127,21 @@ impl Engine {
             .into_iter()
             .map(|(replica, table, version)| ((replica, table), version))
             .collect();
-        let lagged: Vec<(Uuid, String, i64)> = sqlx::query_as(
-            "SELECT replica_id, relation, count(*) FROM sync.held \
-              WHERE replica_id = ANY($1) AND lagged GROUP BY 1, 2",
-        )
+        let lagged: Vec<(Uuid, String, i64)> = sqlx::query_as(&format!(
+            "SELECT replica_id, relation, count(*) FROM sync.held h \
+              WHERE replica_id = ANY($1) AND lagged AND NOT {REFUSED} GROUP BY 1, 2"
+        ))
         .bind(&ids)
         .fetch_all(&mut *conn)
         .await?;
         // And what it was sent before it said a version it showed it read
         // otherwise.
-        let misread: Vec<(Uuid, String, i64)> = sqlx::query_as(
+        let misread: Vec<(Uuid, String, i64)> = sqlx::query_as(&format!(
             "SELECT a.replica_id, a.relation, \
                     (SELECT count(*) FROM sync.held h WHERE h.replica_id = a.replica_id \
-                        AND h.relation = a.relation AND h.lagged IS NULL) \
-               FROM sync.accepted a WHERE a.replica_id = ANY($1) AND a.misread",
-        )
+                        AND h.relation = a.relation AND h.lagged IS NULL AND NOT {REFUSED}) \
+               FROM sync.accepted a WHERE a.replica_id = ANY($1) AND a.misread"
+        ))
         .bind(&ids)
         .fetch_all(&mut *conn)
         .await?;

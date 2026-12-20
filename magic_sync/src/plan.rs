@@ -2017,21 +2017,21 @@ impl Engine {
                 continue;
             }
             // One under way for it begins again.
-            sqlx::query(
+            sqlx::query(&format!(
                 "WITH c AS (SELECT c.* FROM unnest($1::uuid[], $2::text[]) AS c(r, t) \
                                JOIN sync.accepted a ON a.replica_id = c.r AND a.relation = c.t \
                              WHERE EXISTS (SELECT 1 FROM sync.held h \
                                             WHERE h.replica_id = c.r AND h.relation = c.t \
-                                              AND h.lagged) \
+                                              AND h.lagged AND NOT {REFUSED}) \
                                 OR a.misread AND EXISTS (SELECT 1 FROM sync.held h \
                                             WHERE h.replica_id = c.r AND h.relation = c.t \
-                                              AND h.lagged IS NULL)), \
+                                              AND h.lagged IS NULL AND NOT {REFUSED})), \
                       ended AS (UPDATE sync.notes n SET done_at = now() FROM c \
                                  WHERE n.kind = 'refresh' AND n.replica_id = c.r \
                                    AND n.relation = c.t AND n.done_at IS NULL) \
                  INSERT INTO sync.notes (kind, relation, audience, replica_id) \
-                 SELECT 'refresh', c.t, $3, c.r FROM c",
-            )
+                 SELECT 'refresh', c.t, $3, c.r FROM c"
+            ))
             .bind(&caught.0)
             .bind(&caught.1)
             .bind(planner.name)
