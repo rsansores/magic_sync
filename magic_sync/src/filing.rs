@@ -524,11 +524,13 @@ async fn said<P: Sync + 'static>(
 }
 
 /// What a replica says of the version of each table's mapping — of the
-/// tables `codecs` send down — kept, each one changed (from the empty one,
-/// the first time) marked for the relay
-/// to look at ([`crate::plan::Engine::caught_up`]): the relay, of whatever
-/// build files this, judges by what it declares. A table it does not say is
-/// as it was.
+/// tables `codecs` send down — kept, each one said the first time or
+/// changed marked for the relay to look at
+/// ([`crate::plan::Engine::caught_up`]): the relay, of whatever build files
+/// this, judges by what it declares. The first one said is kept beside the
+/// version declared as the relay last ran ([`crate::plan::Shapes`]): what
+/// the replica was sent before it said any was sent at that one. A table it
+/// does not say is as it was.
 async fn versions<P: Sync + 'static>(
     conn: &mut Conn,
     codecs: &[Codec<P>],
@@ -545,8 +547,13 @@ async fn versions<P: Sync + 'static>(
         .map(|v| (v.table.as_str(), v.version.as_str()))
         .unzip();
     sqlx::query(
-        "INSERT INTO sync.accepted (replica_id, relation, version, pending) \
-         SELECT DISTINCT ON (t) $1, t, v, v <> '' FROM unnest($2::text[], $3::text[]) AS s(t, v) \
+        "INSERT INTO sync.accepted (replica_id, relation, version, pending, first_version, \
+                                    first_declared) \
+         SELECT DISTINCT ON (t) $1, t, v, true, v, \
+                coalesce((SELECT d.tables -> 'tables' -> t ->> 'version' \
+                                 FROM sync.replicas r JOIN sync.audiences d ON d.name = r.audience \
+                                WHERE r.replica_id = $1), '') \
+           FROM unnest($2::text[], $3::text[]) AS s(t, v) \
           ORDER BY t \
          ON CONFLICT (replica_id, relation) DO UPDATE SET version = EXCLUDED.version, \
            said_at = now(), pending = true \

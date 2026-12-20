@@ -126,13 +126,24 @@ a `magic_sync` replica says what its codecs declare, the same list as the
 server's. A replica that says nothing is of the empty version.
 
 - A refresh goes only to the replicas of the version the server declares.
-  One of another is sent nothing of it, and keeps the fingerprints of what
-  it was sent.
+  One of another is sent nothing of it: what would arrive different is
+  marked (`sync.held.lagged`), and it keeps the fingerprints of what it was
+  sent.
 - A change sent meanwhile to a replica of another version goes as ever, and
-  is marked (`sync.held.lagged`): the replica may have read it otherwise.
+  is marked too: the replica may have read it otherwise.
 - Once the replica says it maps the table at the version declared — its
-  build updated — that table is refreshed for it alone: the rows whose bytes
-  differ from what it was sent, and the ones marked.
+  build updated — and holds rows marked, that table is refreshed for it
+  alone: the rows marked, and any whose bytes differ from what it was sent.
+- What a replica is sent before it says any version — a new replica's
+  snapshot, sent before its first acknowledgement — was sent at the version
+  the server declared then. Read at the first version the replica says, or
+  at the one the server declares when it looks, it needs nothing: a new
+  replica of the current build is not sent its snapshot again, and a row
+  whose bytes differ since goes as any. Read at another, all of it is
+  marked, and goes again once the replica catches up.
+- A replica that never says versions — an earlier build, or one of your
+  own that does not send them yet — is of the empty version: it is sent no
+  refresh of a table whose version you declare.
 
 So the order of a deploy does not matter for what each replica ends up
 holding: update the replicas first, and the server's refresh finds them of

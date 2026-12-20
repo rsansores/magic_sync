@@ -139,20 +139,26 @@ added).
   lane with what it applied, the version of each table's mapping (`Up`'s
   new field `versions`, protocol 1 unchanged: a field added; PROTOCOL.md
   5.2 and A.7, and the conformance list); one that says nothing is of the
-  empty version. A refresh skips a replica of another version than the one
-  declared, and a change sent to one is marked (`sync.held.lagged`); once
-  it says it is of the version declared, that table is refreshed for it
-  alone — the rows whose bytes differ from what it was sent, and the ones
-  marked. `Settings::schema_version` (0 by default) is the host's schema
-  version: a relay of a lower one than the relay that last ran stands by
-  rather than take the lock — no refresh back and forth while two builds
-  run — unless `Settings::allow_rollback`. A replica's main-lane message
+  empty version. A refresh sends nothing to a replica of another version
+  than the one declared: it marks what would arrive different
+  (`sync.held.lagged`), as it marks a change sent to one; once it says it
+  is of the version declared, that table is refreshed for it alone — the
+  rows marked, and any whose bytes differ from what it was sent. What a
+  replica is sent before it says any version — a new one's snapshot — was
+  sent at the version declared then: read at the first it says, or at the
+  one declared now, nothing of it goes again (a new replica of the current
+  build is not sent its snapshot twice); read at another, all of it does
+  once it catches up. `Settings::schema_version` (0 by
+  default) is the host's schema version: a relay of a lower one than the
+  relay that last ran stands by rather than take the lock — no refresh
+  back and forth while two builds run — unless `Settings::allow_rollback`. A replica's main-lane message
   keeps room for the last applied only until it carries it, so the rows
   fill what is left. **Behaviour: a server that declares a
   `Codec::version`** refreshes no replica that does not say it maps the
   table at that version — a replica of an earlier release, or one of the
   host's own that does not send `versions` yet. Server schema step 9:
-  `sync.accepted`, `sync.held.lagged`, `sync.version.schema_version`. API:
+  `sync.accepted`, `sync.held.lagged` (and the index `held_lagged`),
+  `sync.version.schema_version`. API:
   `run::server::Settings::{schema_version, allow_rollback}` (server).
 
 ## 0.8.0 — 2026-12-20

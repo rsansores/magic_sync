@@ -1968,7 +1968,11 @@ async fn a_replica_of_an_earlier_version_is_refreshed_once_it_is_of_the_one_decl
     let lagged: i64 = world
         .count("SELECT count(*) FROM sync.held WHERE relation = 'tags' AND lagged")
         .await;
-    assert_eq!(lagged, 2, "marked: sent to replicas of version ''");
+    assert_eq!(
+        lagged,
+        4 + 2,
+        "marked: tag 4, heavy, on every replica of version '', and the change sent to them"
+    );
     let [upgraded, behind] = world.of(partition).await[..] else {
         panic!("two replicas")
     };
@@ -2010,6 +2014,80 @@ async fn a_replica_of_an_earlier_version_is_refreshed_once_it_is_of_the_one_decl
         ))
         .await;
     assert_eq!(lagged, 0, "nothing it holds sent while it lagged");
+}
+
+/// A replica provisioned while the server declares a version, that then
+/// says it maps the table at that version — a new replica of the current
+/// build — read its snapshot as it was written: nothing of it goes again.
+/// One that says an earlier version read it otherwise: the rows it holds
+/// of the table go again, to it alone, once it says the version declared.
+#[sqlx::test(migrations = false)]
+async fn a_new_replica_of_the_version_declared_is_not_sent_its_snapshot_again(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.all_say("tags", "2").await;
+    world.settle().await;
+    world.check().await;
+    let partition = world.partitions[0];
+    let (current, earlier) = (Uuid::now_v7(), Uuid::now_v7());
+    for replica in [current, earlier] {
+        world
+            .exec(&format!(
+                "INSERT INTO fixture.t_replicas (id, partition_id, live) \
+                 VALUES ('{replica}', '{partition}', true)"
+            ))
+            .await;
+        world.replicas.insert(replica, Model::default());
+    }
+    world.settle().await;
+    world.check().await;
+    let tags = |replica: Uuid| {
+        world.replicas[&replica]
+            .rows
+            .keys()
+            .filter(|(t, _)| t == "tags")
+            .count()
+    };
+    assert_eq!(tags(current), 4, "its snapshot");
+    world.says(current, &[("tags", "2")]).await;
+    world.says(earlier, &[("tags", "")]).await;
+    assert_eq!(
+        world.settle().await,
+        Sent::default(),
+        "the one of version 2 read its snapshot as written; the other is not of it yet"
+    );
+    let refreshes: i64 = world
+        .count(&format!(
+            "SELECT count(*) FROM sync.notes WHERE kind = 'refresh' AND replica_id = '{current}'"
+        ))
+        .await;
+    assert_eq!(refreshes, 0, "no refresh of it noted");
+    let lagged: i64 = world
+        .count(&format!(
+            "SELECT count(*) FROM sync.held WHERE relation = 'tags' AND lagged \
+               AND replica_id = '{earlier}'"
+        ))
+        .await;
+    assert_eq!(lagged, 4, "the earlier read its snapshot otherwise");
+    world.says(earlier, &[("tags", "2")]).await;
+    assert_eq!(
+        world.settle().await,
+        Sent {
+            upserts: 4,
+            ..Sent::default()
+        },
+        "the tags it read otherwise, to it alone"
+    );
+    world.check().await;
 }
 
 /// The server's side of the world, as a host builds it: a build of the

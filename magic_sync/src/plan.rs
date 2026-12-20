@@ -1944,47 +1944,88 @@ impl Engine {
         self.caught_up(conn).await
     }
 
-    /// Refreshes each table for each live replica that said, since the
-    /// relay last looked, it maps the table at the version its audience
-    /// declares — having mapped it at another: what it was sent while it
-    /// read the table otherwise, and every row whose bytes differ from what
-    /// it was sent, go again, to it alone. A version said by an upload a
-    /// process of another build filed is judged here, by what this one
-    /// declares.
+    /// Looks at what each live replica said, since the relay last looked,
+    /// of how it maps each table, by what its audience declares. What a
+    /// replica was sent before it said any version of a table was sent at
+    /// the version declared then (kept as it was filed): read at the first
+    /// it says, it is lagged only when that is neither the version it was
+    /// sent at nor the one declared now — read at the one it was sent at,
+    /// or at the one that would send it now, a row whose bytes differ from
+    /// what it was sent goes again as any. One that says it maps the table at the version declared,
+    /// holding rows lagged — sent while it read the table otherwise, or
+    /// written otherwise since — is refreshed, it alone: those rows, and any
+    /// whose bytes differ from what it was sent, go again. One newly
+    /// provisioned that says the version declared holds none: it read its
+    /// snapshot as it was written, and nothing goes again. A version said
+    /// by an upload a process of another build filed is judged here, by
+    /// what this one declares.
     pub(crate) async fn caught_up(&self, conn: &mut Conn) -> Result<(), Error> {
+        /// A replica, a table, the version it says, and the first it said
+        /// with the one declared then, until the relay looks.
+        type Said = (Uuid, String, String, Option<String>, Option<String>);
         for planner in &self.audiences {
-            let said: Vec<(Uuid, String, String)> = sqlx::query_as(
-                "UPDATE sync.accepted a SET pending = false FROM sync.replicas r \
-                  WHERE a.pending AND r.replica_id = a.replica_id AND r.live \
-                    AND r.audience = $1 \
-                 RETURNING a.replica_id, a.relation, a.version",
+            let said: Vec<Said> = sqlx::query_as(
+                "WITH s AS (SELECT a.replica_id, a.relation, a.version, a.first_version, \
+                                   a.first_declared \
+                              FROM sync.accepted a JOIN sync.replicas r \
+                                ON r.replica_id = a.replica_id AND r.live AND r.audience = $1 \
+                             WHERE a.pending FOR UPDATE OF a), \
+                      looked AS (UPDATE sync.accepted a \
+                                    SET pending = false, first_version = NULL, \
+                                        first_declared = NULL \
+                                   FROM s WHERE a.replica_id = s.replica_id \
+                                    AND a.relation = s.relation) \
+                 SELECT replica_id, relation, version, first_version, first_declared FROM s",
             )
             .bind(planner.name)
             .fetch_all(&mut *conn)
             .await?;
-            let (replicas, tables): (Vec<Uuid>, Vec<&str>) = said
-                .iter()
-                .filter(|(_, table, version)| {
-                    planner
-                        .index(table)
-                        .is_some_and(|i| planner.plans[i].version == version.as_str())
-                })
-                .map(|(replica, table, _)| (*replica, table.as_str()))
-                .unzip();
-            if replicas.is_empty() {
+            let mut misread = (Vec::new(), Vec::new());
+            let mut caught = (Vec::new(), Vec::new());
+            for (replica, table, version, first, then) in &said {
+                let Some(declared) = planner.index(table).map(|i| planner.plans[i].version) else {
+                    continue;
+                };
+                if first
+                    .as_deref()
+                    .is_some_and(|first| Some(first) != then.as_deref() && first != declared)
+                {
+                    misread.0.push(*replica);
+                    misread.1.push(table.as_str());
+                }
+                if version == declared {
+                    caught.0.push(*replica);
+                    caught.1.push(table.as_str());
+                }
+            }
+            if !misread.0.is_empty() {
+                sqlx::query(
+                    "UPDATE sync.held h SET lagged = true \
+                       FROM unnest($1::uuid[], $2::text[]) AS u(r, t) \
+                      WHERE h.replica_id = u.r AND h.relation = u.t AND h.lagged IS NULL",
+                )
+                .bind(&misread.0)
+                .bind(&misread.1)
+                .execute(&mut *conn)
+                .await?;
+            }
+            if caught.0.is_empty() {
                 continue;
             }
             // One under way for it begins again.
             sqlx::query(
-                "WITH c AS (SELECT * FROM unnest($1::uuid[], $2::text[]) AS c(r, t)), \
+                "WITH c AS (SELECT * FROM unnest($1::uuid[], $2::text[]) AS c(r, t) \
+                             WHERE EXISTS (SELECT 1 FROM sync.held h \
+                                            WHERE h.replica_id = c.r AND h.relation = c.t \
+                                              AND h.lagged)), \
                       ended AS (UPDATE sync.notes n SET done_at = now() FROM c \
                                  WHERE n.kind = 'refresh' AND n.replica_id = c.r \
                                    AND n.relation = c.t AND n.done_at IS NULL) \
                  INSERT INTO sync.notes (kind, relation, audience, replica_id) \
                  SELECT 'refresh', c.t, $3, c.r FROM c",
             )
-            .bind(&replicas)
-            .bind(&tables)
+            .bind(&caught.0)
+            .bind(&caught.1)
             .bind(planner.name)
             .execute(&mut *conn)
             .await?;

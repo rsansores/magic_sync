@@ -215,8 +215,10 @@ struct Writer {
     /// is of its canonical form ([`crate::baseline`]), not of its bytes.
     json: std::collections::BTreeSet<&'static str>,
     /// The replicas that map a table at another version than the one
-    /// declared, with the table: what they are sent of it is marked lagged.
-    lagging: std::collections::BTreeSet<(Uuid, String)>,
+    /// declared, with the table — what they are sent of it is marked lagged
+    /// — or that said none of it yet: what they are sent is judged by the
+    /// first they say (`None`). Any other is sent it as it reads it.
+    lagging: BTreeMap<(Uuid, String), Option<bool>>,
     written: usize,
     upserts: usize,
     deletes: usize,
@@ -1093,7 +1095,12 @@ impl Writer {
                                     .insert(key.clone(), hash);
                                 hash
                             });
-                            lagged.push(self.lagging.contains(&(replica, table.table.clone())));
+                            lagged.push(
+                                self.lagging
+                                    .get(&(replica, table.table.clone()))
+                                    .copied()
+                                    .unwrap_or(Some(false)),
+                            );
                             held.0.push(replica);
                             held.1.push(table.table.clone());
                             held.2.push(key);
@@ -1188,28 +1195,32 @@ impl Writer {
 }
 
 /// Of `replicas`, the ones that map a table of `planner`'s audience at
-/// another version than the one declared — none said is the empty one —
-/// with the table.
+/// another version than the one declared (`Some(true)`), or said none of it
+/// yet (`None`), with the table.
 async fn lagging(
     conn: &mut Conn,
     planner: &Planner,
     replicas: &std::collections::BTreeSet<Uuid>,
-) -> Result<std::collections::BTreeSet<(Uuid, String)>, Error> {
+) -> Result<BTreeMap<(Uuid, String), Option<bool>>, Error> {
     let replicas: Vec<Uuid> = replicas.iter().copied().collect();
     let (tables, versions): (Vec<&str>, Vec<&str>) =
         planner.plans.iter().map(|p| (p.table, p.version)).unzip();
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT r.id, t.name FROM unnest($1::uuid[]) AS r(id), \
-                unnest($2::text[], $3::text[]) AS t(name, version) \
-          WHERE coalesce((SELECT a.version FROM sync.accepted a \
-                           WHERE a.replica_id = r.id AND a.relation = t.name), '') <> t.version",
+    let rows: Vec<(Uuid, String, Option<bool>)> = sqlx::query_as(
+        "SELECT r.id, t.name, l.lagged FROM unnest($1::uuid[]) AS r(id), \
+                unnest($2::text[], $3::text[]) AS t(name, version), \
+                LATERAL (SELECT (SELECT a.version <> t.version FROM sync.accepted a \
+                                  WHERE a.replica_id = r.id AND a.relation = t.name) AS lagged) l \
+          WHERE l.lagged IS DISTINCT FROM false",
     )
     .bind(&replicas)
     .bind(&tables)
     .bind(&versions)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(rows.into_iter().collect())
+    Ok(rows
+        .into_iter()
+        .map(|(replica, table, lagged)| ((replica, table), lagged))
+        .collect())
 }
 
 /// The messages one flush writes to the outboxes, each in its parts, every
