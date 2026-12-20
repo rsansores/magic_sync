@@ -9,7 +9,8 @@ pub struct Key {
 /// Everything the server sends a replica: one message, whichever it is.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ToReplica {
-    /// The version of the protocol the server speaks. A replica that receives a
+    /// The earliest version of the protocol that reads this message: 2 for a
+    /// Down that carries kept rows, 1 for any other. A replica that receives a
     /// later one than its own does not act on it, and does not acknowledge it.
     #[prost(uint32, tag = "1")]
     pub protocol: u32,
@@ -53,6 +54,23 @@ pub struct Table {
     /// own write, each it does not hold.
     #[prost(message, repeated, tag = "6")]
     pub recorded: ::prost::alloc::vec::Vec<Key>,
+    /// Down only, in a snapshot that provisions by adoption (PROTOCOL.md
+    /// section 4.2): rows the replica should hold, unchanged since the point it
+    /// is provisioned from, each as its key and its identity. A replica that
+    /// holds one keeps it as it is; one that does not rejects it, and it comes
+    /// whole. A message that carries any is of protocol 2.
+    #[prost(message, repeated, tag = "7")]
+    pub kept: ::prost::alloc::vec::Vec<Kept>,
+}
+/// A row a snapshot by adoption names without sending it: its key, and what
+/// a replica that does not keep rows by their key knows it by — opaque, and
+/// empty when the key alone is what it knows it by.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct Kept {
+    #[prost(message, optional, tag = "1")]
+    pub key: ::core::option::Option<Key>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub identity: ::prost::alloc::vec::Vec<u8>,
 }
 /// Server to replica: rows to hold and rows to let go, in the order given —
 /// parents' upserts first, children's deletes first — applied in one

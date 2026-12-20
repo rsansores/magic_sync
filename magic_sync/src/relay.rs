@@ -221,6 +221,11 @@ struct Writer {
     /// — or that said none of it yet: what they are sent is judged by the
     /// first they say (`None`). Any other is sent it as it reads it.
     lagging: BTreeMap<(Uuid, String), Option<bool>>,
+    /// The fingerprint of each row kept by a replica provisioned by
+    /// adoption, by replica, table and key, until the message that carries
+    /// it is written: of the row as the server encodes it now, which is what
+    /// the replica holds — it did not change since the mark.
+    kept: std::collections::HashMap<(Uuid, String, String), i64>,
     written: usize,
     upserts: usize,
     deletes: usize,
@@ -547,6 +552,17 @@ impl<P: Sync + 'static> Relay<'_, P> {
         chains: &BTreeMap<Uuid, (i64, i64)>,
     ) -> Result<Result<(usize, usize, usize), BTreeMap<(Uuid, usize, String), String>>, Error> {
         let snapshots: Vec<Uuid> = delta.snapshots.iter().copied().collect();
+        if !delta.adopting.is_empty() {
+            // What a replica adopted from its suspension holds, read before
+            // its snapshot lets go of it.
+            let mut held = Vec::new();
+            for (replica, recorded) in &delta.adopting {
+                if *recorded {
+                    held.push(*replica);
+                }
+            }
+            planner.adopt_held(conn, &held).await?;
+        }
         if !snapshots.is_empty() {
             // What a snapshot replaces: what it held, and what was on its way.
             for sql in [
@@ -605,6 +621,7 @@ impl<P: Sync + 'static> Relay<'_, P> {
                 let touched = planner.touched(conn).await?;
                 lagging(conn, planner, &touched).await?
             },
+            kept: std::collections::HashMap::new(),
             written: 0,
             upserts: 0,
             deletes: 0,
@@ -651,12 +668,46 @@ impl<P: Sync + 'static> Relay<'_, P> {
                 let encoded = planner
                     .encode(conn, codecs, *i, &keys, self.limits.largest_row())
                     .await?;
+                // Of the rows a replica provisioned by adoption is sent, the
+                // ones it may keep as it has them: of an identity, unchanged
+                // since its mark, and — of one it is recorded holding — as
+                // the engine sent it.
+                let mut adopters = Vec::new();
+                let mut adopted = Vec::new();
+                for (_, key, replica) in chunk {
+                    if delta.adopting.contains_key(replica) && encoded.identities.contains_key(key)
+                    {
+                        adopters.push(*replica);
+                        adopted.push(key.clone());
+                    }
+                }
+                let unchanged = if adopters.is_empty() {
+                    std::collections::HashMap::new()
+                } else {
+                    planner.unchanged(conn, *i, &adopters, &adopted).await?
+                };
                 for (i, key, replica) in chunk {
                     if let Some(why) = encoded.failed.get(key) {
                         blocked.insert((*replica, *i, key.clone()), why.clone());
                     } else if blocked.is_empty() {
                         let table = planner.table(*i);
-                        writer.push(*replica, table, Some(encoded.rows[key].clone()), key);
+                        let row = &encoded.rows[key];
+                        let kept = unchanged
+                            .get(&(*replica, key.clone()))
+                            .and_then(|recorded| {
+                                let hash =
+                                    crate::baseline::sent_hash(writer.json.contains(table), row);
+                                recorded
+                                    .is_none_or(|recorded| recorded == hash)
+                                    .then_some(hash)
+                            });
+                        match kept {
+                            Some(hash) => {
+                                let identity = encoded.identities[key].clone();
+                                writer.keep(*replica, table, identity, key, hash);
+                            }
+                            None => writer.push(*replica, table, Some(row.clone()), key),
+                        }
                     }
                 }
                 if blocked.is_empty() {
@@ -712,6 +763,16 @@ impl<P: Sync + 'static> Relay<'_, P> {
         .bind(&nonces)
         .bind(of(&writer.began))
         .bind(of(&writer.ended))
+        .execute(&mut *conn)
+        .await?;
+        // An adoption is once: the next provisioning of the replica is from
+        // scratch, and its mark retains nothing more — what changed after it
+        // went whole in this snapshot.
+        sqlx::query(
+            "UPDATE sync.replicas SET adopting = NULL, mark = NULL \
+              WHERE replica_id = ANY($1) AND adopting IS NOT NULL",
+        )
+        .bind(&snapshots)
         .execute(&mut *conn)
         .await?;
         Ok(Ok((writer.written, writer.upserts, writer.deletes)))
@@ -986,6 +1047,24 @@ impl Writer {
         }
     }
 
+    /// Adds `key` of `table` to `replica`'s snapshot as a row it keeps as
+    /// it has it, known by `identity`: `hash` is the fingerprint it is
+    /// recorded holding with.
+    fn keep(&mut self, replica: Uuid, table: &str, identity: Vec<u8>, key: &str, hash: i64) {
+        let wire = envelope::Key {
+            parts: key.split('|').map(str::to_owned).collect(),
+        };
+        self.kept
+            .insert((replica, table.to_owned(), key.to_owned()), hash);
+        let packer = self
+            .packers
+            .get_mut(&replica)
+            .expect("a packer per replica");
+        for done in packer.keep(table, identity, wire) {
+            self.ready(replica, Body::Down(done));
+        }
+    }
+
     /// Adds `key` of the setting `table` to `replica`'s snapshot: a row the
     /// server records it holding.
     fn record(&mut self, replica: Uuid, table: &str, key: &str) {
@@ -1006,7 +1085,7 @@ impl Writer {
             self.rows += down
                 .tables
                 .iter()
-                .map(|t| t.upserts.len() + t.deletes.len())
+                .map(|t| t.upserts.len() + t.deletes.len() + t.kept.len())
                 .sum::<usize>();
             let carried: usize = down
                 .tables
@@ -1073,6 +1152,8 @@ impl Writer {
         let mut hashed: std::collections::HashMap<String, std::collections::HashMap<String, i64>> =
             std::collections::HashMap::new();
         let mut gone = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        // The rows kept these messages carry: their fingerprints are done with.
+        let mut written = Vec::new();
         for (Ready { replica, mut body }, sequence) in ready.into_iter().zip(drawn) {
             let number = u64::try_from(sequence)
                 .map_err(|_| Error::Misuse(format!("sync.messages drew {sequence}")))?;
@@ -1121,6 +1202,20 @@ impl Writer {
                             held.3.push(sequence);
                             hashes.push(hash);
                         }
+                        for kept in &table.kept {
+                            let key = kept
+                                .key
+                                .as_ref()
+                                .map(|k| k.parts.join("|"))
+                                .unwrap_or_default();
+                            let hash = self.kept[&(replica, table.table.clone(), key.clone())];
+                            written.push((replica, table.table.clone(), key.clone()));
+                            held.0.push(replica);
+                            held.1.push(table.table.clone());
+                            held.2.push(key);
+                            held.3.push(sequence);
+                            hashes.push(hash);
+                        }
                         for key in &table.deletes {
                             gone.0.push(replica);
                             gone.1.push(table.table.clone());
@@ -1143,7 +1238,10 @@ impl Writer {
             self.written += 1;
             outbox.push(replica, sequence, nonce, body);
         }
-        self.upserts += held.0.len();
+        for kept in &written {
+            self.kept.remove(kept);
+        }
+        self.upserts += held.0.len() - written.len();
         self.deletes += gone.0.len();
         outbox.write(conn).await?;
         // Each version recorded with the newest note of its row the pass
@@ -1524,14 +1622,16 @@ pub(crate) const UNCONFIRMED: &str = "(c.last_sequence IS NOT NULL \
 /// goes to it while nothing changes. While it stays silent, the next time
 /// waits twice as long as the last, up to 32 times `after`, so a replica
 /// that is merely away is not sent everything over and over; one that
-/// caught up since waits `after` again. Answers how many.
+/// caught up since waits `after` again. One to be provisioned by adoption is
+/// left be: its provisioning is pending, and sends whole what it did not
+/// confirm. Answers how many.
 pub(crate) async fn heal(conn: &mut Conn, engine: &Engine, after: Duration) -> Result<u64, Error> {
     let healed: i64 = sqlx::query_scalar(&format!(
         "WITH silent AS ( \
              SELECT r.replica_id AS id, s.partition FROM sync.replicas r \
                JOIN sync.chains c USING (replica_id) \
                JOIN {} ON s.id = r.replica_id \
-              WHERE {UNCONFIRMED} AND r.failures = 0 \
+              WHERE {UNCONFIRMED} AND r.failures = 0 AND r.adopting IS NULL \
                 AND NOT EXISTS (SELECT 1 FROM sync.outbox o WHERE o.replica_id = r.replica_id) \
                 AND greatest(r.last_sent_at, r.applied_at) \
                     < now() - make_interval(secs => $1 * power(2, least(r.heals, 5)))), \

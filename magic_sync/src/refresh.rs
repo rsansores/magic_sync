@@ -164,10 +164,13 @@ pub(crate) async fn step<P: Sync + 'static>(
     let Some(i) = planner.index(&note.table) else {
         // Its table no longer the audience's: nothing to do (and the relay
         // marks such notes done as it looks at the replicas).
-        sqlx::query("UPDATE sync.notes SET done_at = now() WHERE id = $1")
-            .bind(note.id)
-            .execute(&mut *conn)
-            .await?;
+        sqlx::query(&format!(
+            "UPDATE sync.notes SET {} WHERE id = $1",
+            crate::lifecycle::DONE
+        ))
+        .bind(note.id)
+        .execute(&mut *conn)
+        .await?;
         stepped.done = true;
         return Ok(stepped);
     };
@@ -326,9 +329,12 @@ pub(crate) async fn step<P: Sync + 'static>(
     }
     // Where it is, in the same transaction as what it sends: noted anew, as
     // a refresh that moves on is no older than its last batch.
+    // Done by this pass (`done_by`): a replica suspended before it retains
+    // the note, one suspended after it does not.
     sqlx::query(
         "UPDATE sync.notes SET row_key = coalesce($2, row_key), noted_at = now(), \
-           done_at = CASE WHEN $3 THEN now() END WHERE id = $1",
+           done_at = CASE WHEN $3 THEN now() END, \
+           done_by = CASE WHEN $3 THEN (SELECT nextval('sync.notes_id_seq')) END WHERE id = $1",
     )
     .bind(note.id)
     .bind(keys.last())

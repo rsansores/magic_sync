@@ -150,6 +150,10 @@ pub(crate) struct Model {
     /// What the last message it applied took, per table entry: the keys of
     /// the rows it holds from it.
     pub(crate) taken: Vec<(String, Vec<String>)>,
+    /// A replica that applies through another system's services, adopting
+    /// what that system has (Appendix B): a row kept that it does not hold
+    /// it adopts, as its identity says, rather than rejects.
+    pub(crate) adopting: bool,
 }
 
 /// The largest number a server sends: 2^63 - 1.
@@ -167,6 +171,15 @@ struct Place {
 }
 
 impl Model {
+    /// A replica that applies through another system's services, adopting
+    /// what that system has (Appendix B), holding nothing yet.
+    pub(crate) fn adopting() -> Self {
+        Model {
+            adopting: true,
+            ..Model::default()
+        }
+    }
+
     /// `bytes` from the server, applied as section 4 says, in one step: the
     /// transport is acknowledged once this returns.
     pub(crate) fn receive(&mut self, bytes: &[u8], rules: &Rules) -> Received {
@@ -189,7 +202,7 @@ impl Model {
             Body::Down(d) => (
                 d.tables
                     .iter()
-                    .map(|t| t.upserts.len() + t.deletes.len())
+                    .map(|t| t.upserts.len() + t.deletes.len() + t.kept.len())
                     .sum(),
                 d.tables.len(),
             ),
@@ -345,6 +358,30 @@ impl Model {
                             self.reject(row, "refused", sequence, false);
                         } else {
                             rows.push((row, bytes.clone()));
+                        }
+                    }
+                    // Kept as it holds them (4.2): named, and those it
+                    // does not hold — or holds otherwise than the server
+                    // sent them — adopted by their identity, or rejected
+                    // for the server to send them whole.
+                    for kept in table.kept.iter().filter(|_| holds) {
+                        let key = kept.key.as_ref().map(|k| k.parts.join("|"));
+                        let row = (table.table.clone(), key.unwrap_or_default());
+                        if naming {
+                            if let Some(snapshot) = &mut self.snapshot {
+                                snapshot.named.insert(row.clone());
+                            }
+                        }
+                        if self.rows.contains_key(&row) && !self.rejections.contains_key(&row) {
+                            continue;
+                        }
+                        if self.deleted.contains_key(&row) {
+                            self.reject(row, "held back", sequence, true);
+                        } else if self.adopting {
+                            self.rejections.remove(&row);
+                            self.rows.insert(row, kept.identity.clone());
+                        } else {
+                            self.reject(row, "not held", sequence, false);
                         }
                     }
                     if holds {
@@ -1134,5 +1171,82 @@ mod tests {
                 assert_eq!(got.outcome(), outcome, "{step}");
             }
         }
+    }
+
+    /// The golden adoption, in its three cases: a replica that holds what it
+    /// keeps keeps it; one that lacks a row rejects it, not held; one that
+    /// adopts what another system has (Appendix B), given the adoption
+    /// alone, adopts each row by its identity and applies the one sent whole.
+    #[test]
+    fn the_model_keeps_adopts_or_rejects_what_the_golden_adoption_keeps() {
+        use crate::conformance::{GOLDEN_KEPT, KEPT_ITEMS};
+        use crate::testkit::ItemRow;
+        let text = std::fs::read_to_string(GOLDEN_KEPT).expect("the golden adoption");
+        let messages = golden(&text);
+        let expected: BTreeMap<String, serde_json::Value> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("holds "))
+            .map(|line| {
+                let (case, json) = line.split_once(' ').expect("a case and its json");
+                (case.to_owned(), serde_json::from_str(json).expect("json"))
+            })
+            .collect();
+        let follow = |model: &mut Model, steps: &[&str]| {
+            for (step, outcome, bytes) in &messages {
+                if steps.contains(&step.as_str()) {
+                    assert_eq!(
+                        model.receive(bytes, &Rules::ANY).outcome(),
+                        outcome,
+                        "{step}"
+                    );
+                }
+            }
+        };
+        let name = |bytes: &[u8]| ItemRow::decode(bytes).map(|row| row.name);
+        let rejected = |model: &Model| -> Vec<String> {
+            model
+                .rejections
+                .iter()
+                .map(|((table, key), r)| {
+                    assert_eq!(r.reason, "not held");
+                    format!("{table} {key}")
+                })
+                .collect()
+        };
+        for case in ["holds", "lacks"] {
+            let mut model = Model::default();
+            follow(&mut model, &["provision"]);
+            if case == "lacks" {
+                model
+                    .rows
+                    .remove(&("items".to_owned(), KEPT_ITEMS[2].to_owned()));
+            }
+            follow(&mut model, &["adopt"]);
+            let mut items: Vec<String> = model
+                .rows
+                .values()
+                .map(|bytes| name(bytes).expect("an item"))
+                .collect();
+            items.sort();
+            assert_eq!(
+                serde_json::json!({"items": items, "rejected": rejected(&model)}),
+                expected[case],
+                "{case}"
+            );
+        }
+        let mut model = Model::adopting();
+        follow(&mut model, &["adopt"]);
+        let items: Vec<String> = model
+            .rows
+            .iter()
+            .map(|((_, key), bytes)| match name(bytes) {
+                Ok(name) if !bytes.is_empty() => format!("{key} {name}"),
+                _ => format!("{key} kept"),
+            })
+            .collect();
+        assert_eq!(
+            serde_json::json!({"items": items, "rejected": rejected(&model)}),
+            expected["adopting"]
+        );
     }
 }

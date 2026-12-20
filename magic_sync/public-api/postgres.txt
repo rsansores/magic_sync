@@ -1483,9 +1483,29 @@ impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::status::WishListing
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::status::WishListing
 pub const magic_sync::status::CONTRACT: u32
 pub mod magic_sync::wire
+#[non_exhaustive] pub enum magic_sync::wire::Identity
+pub magic_sync::wire::Identity::Columns(alloc::vec::Vec<u8>)
+pub magic_sync::wire::Identity::Key
+pub magic_sync::wire::Identity::Whole
+impl core::clone::Clone for magic_sync::wire::Identity
+pub fn magic_sync::wire::Identity::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::wire::Identity
+impl core::cmp::PartialEq for magic_sync::wire::Identity
+pub fn magic_sync::wire::Identity::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::wire::Identity
+pub fn magic_sync::wire::Identity::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::wire::Identity
+impl core::marker::Freeze for magic_sync::wire::Identity
+impl core::marker::Send for magic_sync::wire::Identity
+impl core::marker::Sync for magic_sync::wire::Identity
+impl core::marker::Unpin for magic_sync::wire::Identity
+impl core::marker::UnsafeUnpin for magic_sync::wire::Identity
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::wire::Identity
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::wire::Identity
 pub struct magic_sync::wire::Codec<P>
 impl<P: core::marker::Sync + 'static> magic_sync::wire::Codec<P>
 pub fn magic_sync::wire::Codec<P>::filed<R: magic_sync::row::Row + 'static>(self, magic_sync::wire::FiledWith<R, P>) -> Self
+pub fn magic_sync::wire::Codec<P>::identity<R: magic_sync::row::Row + 'static>(self, fn(&R) -> magic_sync::wire::Identity) -> Self
 pub fn magic_sync::wire::Codec<P>::json<R>(core::option::Option<magic_sync::wire::Place<R, P>>) -> Self where R: magic_sync::row::Row + core::clone::Clone + core::marker::Send + core::marker::Sync + serde_core::ser::Serialize + serde_core::de::DeserializeOwned
 pub fn magic_sync::wire::Codec<P>::new<R, M>(fn(R) -> core::result::Result<M, magic_sync::wire::MapError>, fn(M) -> core::result::Result<R, magic_sync::wire::MapError>, core::option::Option<magic_sync::wire::Place<R, P>>) -> Self where R: magic_sync::row::Row + core::clone::Clone + core::marker::Send + core::marker::Sync, M: prost::message::Message + core::default::Default + 'static
 pub fn magic_sync::wire::Codec<P>::version(self, &'static str) -> Self

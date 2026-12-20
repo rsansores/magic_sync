@@ -10,8 +10,19 @@ use crate::Error;
 
 /// The version of the protocol these messages speak. A side that receives a
 /// message of a later version than its own does not act on it: it waits to be
-/// updated, and the message is delivered again.
-pub const PROTOCOL: u32 = 1;
+/// updated, and the message is delivered again. The server stamps each
+/// message with the earliest version that reads it: 2 for a `Down` that
+/// carries kept rows (a provisioning by adoption), 1 for any other.
+pub const PROTOCOL: u32 = 2;
+
+/// The first version of the protocol that reads kept rows (a provisioning
+/// by adoption): a message that carries any is of it, and a replica that
+/// last spoke an earlier one is provisioned from scratch instead.
+#[cfg(any(feature = "postgres", test))]
+pub(crate) const KEPT: u32 = 2;
+
+#[cfg(any(feature = "postgres", test))]
+pub(crate) use sync::Kept;
 
 /// Room a message keeps for everything but its rows: a row larger than the
 /// byte limit less this can never travel, and is set aside instead.
@@ -37,10 +48,20 @@ impl Body {
     pub(crate) fn encoded(self) -> Vec<u8> {
         use prost::Message as _;
         ToReplica {
-            protocol: PROTOCOL,
+            protocol: self.protocol(),
             body: Some(self),
         }
         .encode_to_vec()
+    }
+
+    /// The earliest version of the protocol that reads it: [`KEPT`] for a
+    /// `Down` that carries kept rows, 1 for any other — so a replica of
+    /// an earlier build waits for an update only for what it cannot read.
+    pub(crate) fn protocol(&self) -> u32 {
+        match self {
+            Body::Down(down) if down.tables.iter().any(|t| !t.kept.is_empty()) => KEPT,
+            _ => 1,
+        }
     }
 
     /// The bytes [`Body::encoded`] writes, in three — a head, a body other
@@ -51,6 +72,7 @@ impl Body {
     #[cfg(feature = "postgres")]
     pub(crate) fn parts(self) -> Parts {
         use prost::Message as _;
+        let protocol = self.protocol();
         let Body::Down(down) = self else {
             return Parts {
                 head: self.encoded(),
@@ -89,7 +111,7 @@ impl Body {
         }
         .encode_to_vec();
         let mut head = ToReplica {
-            protocol: PROTOCOL,
+            protocol,
             body: None,
         }
         .encode_to_vec();
@@ -276,7 +298,7 @@ pub(crate) fn oversized(body: &Body, limits: &Limits) -> Option<String> {
         Body::Down(down) => (
             down.tables
                 .iter()
-                .map(|t| t.upserts.len() + t.deletes.len())
+                .map(|t| t.upserts.len() + t.deletes.len() + t.kept.len())
                 .sum(),
             down.tables.len(),
         ),
@@ -319,6 +341,16 @@ pub(crate) struct Packer {
     spans: Vec<Span>,
 }
 
+/// What a [`Packer`] adds to a table's part: a row to hold (`Some`) or let
+/// go of (`None`), a key the server records the replica holding, or a row
+/// it keeps by its identity.
+#[cfg(feature = "postgres")]
+enum Entry {
+    Row(Option<Vec<u8>>),
+    Recorded,
+    Kept(Vec<u8>),
+}
+
 /// Where a table's span begins in the message being filled: the part it
 /// begins at, and the rows and bytes before it.
 #[cfg(feature = "postgres")]
@@ -355,27 +387,48 @@ impl Packer {
     /// and answers the messages it completed, when there was no room left
     /// for it in the current one.
     pub(crate) fn push(&mut self, table: &str, row: Option<Vec<u8>>, key: Key) -> Vec<Down> {
-        self.add(table, Some(row), key)
+        self.add(table, Entry::Row(row), key)
     }
 
     /// Adds the key of a row of the setting `table` the server records the
     /// replica holding, as [`push`](Self::push) adds a row.
     pub(crate) fn record(&mut self, table: &str, key: Key) -> Vec<Down> {
-        self.add(table, None, key)
+        self.add(table, Entry::Recorded, key)
     }
 
-    /// A row to hold or let go of (`Some`), or a key recorded (`None`).
-    fn add(&mut self, table: &str, entry: Option<Option<Vec<u8>>>, key: Key) -> Vec<Down> {
+    /// Adds a row of `table` the replica keeps as it holds it, by its key
+    /// and `identity` — a provisioning by adoption's — as
+    /// [`push`](Self::push) adds a row to hold.
+    pub(crate) fn keep(&mut self, table: &str, identity: Vec<u8>, key: Key) -> Vec<Down> {
+        self.add(table, Entry::Kept(identity), key)
+    }
+
+    /// A row to hold or let go of, a key recorded, or a row kept.
+    fn add(&mut self, table: &str, entry: Entry, key: Key) -> Vec<Down> {
         use prost::Message as _;
-        let recorded = entry.is_none();
-        let row = entry.flatten();
-        if row.is_none() && !recorded {
+        let (row, recorded, kept) = match entry {
+            Entry::Row(row) => (row, false, None),
+            Entry::Recorded => (None, true, None),
+            Entry::Kept(identity) => (None, false, Some(identity)),
+        };
+        if row.is_none() && !recorded && kept.is_none() {
             self.spans.retain(|s| !s.deleting || s.table == table);
             for span in self.spans.iter_mut().filter(|s| s.table == table) {
                 span.deleting = true;
             }
         }
-        let weight = row.as_ref().map_or(0, |row| framed(row.len())) + framed(key.encoded_len());
+        let weight = match (&row, &kept) {
+            (Some(row), _) => framed(row.len()) + framed(key.encoded_len()),
+            (None, Some(identity)) => framed(
+                framed(key.encoded_len())
+                    + if identity.is_empty() {
+                        0
+                    } else {
+                        framed(identity.len())
+                    },
+            ),
+            (None, None) => framed(key.encoded_len()),
+        };
         let mut done = Vec::new();
         while self.full(table, weight) {
             match self.before_spans() {
@@ -402,13 +455,17 @@ impl Packer {
         self.count += 1;
         self.bytes += weight;
         let part = self.tables.last_mut().expect("its table");
-        match row {
-            Some(row) => {
+        match (row, kept) {
+            (Some(row), _) => {
                 part.upserts.push(row);
                 part.keys.push(key);
             }
-            None if recorded => part.recorded.push(key),
-            None => part.deletes.push(key),
+            (None, Some(identity)) => part.kept.push(Kept {
+                key: Some(key),
+                identity,
+            }),
+            (None, None) if recorded => part.recorded.push(key),
+            (None, None) => part.deletes.push(key),
         }
         done
     }
@@ -544,6 +601,7 @@ mod tests {
             deletes: Vec::new(),
             restated: false,
             recorded: Vec::new(),
+            kept: Vec::new(),
             keys: (0..sizes.len())
                 .map(|n| Key {
                     parts: vec![n.to_string()],
@@ -700,6 +758,7 @@ mod tests {
                         deletes: (0..next(20)).map(key).collect(),
                         restated: false,
                         recorded: Vec::new(),
+                        kept: Vec::new(),
                     }
                 })
                 .collect();
@@ -760,6 +819,7 @@ mod tests {
                         deletes: (n..n + walk.below(4)).map(key).collect(),
                         restated: false,
                         recorded: Vec::new(),
+                        kept: Vec::new(),
                     }
                 })
                 .collect();

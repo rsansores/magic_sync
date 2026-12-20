@@ -1686,5 +1686,58 @@ async fn a_suspended_replica_retains_what_was_planned_after_whatever_the_clock(
     assert_eq!(world.retained(a).await.expect("suspended").notes, 1);
 }
 
+/// What was noted before a replica was suspended and planned only after —
+/// a refresh, which a pass steps through and ends, and a rule to compare
+/// again — is retained for it whatever the clock did after the
+/// suspension: every note done is stamped with the pass that did it, which
+/// drew past the mark's `noted`.
+#[sqlx::test(migrations = false)]
+async fn what_was_planned_after_a_suspension_is_retained_whatever_the_clock(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let wire = Fake::default();
+    world.item("held").await;
+    world.settle_all(&wire).await;
+    let audience: String =
+        sqlx::query_scalar("SELECT audience FROM sync.replicas WHERE replica_id = $1")
+            .bind(a)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "INSERT INTO sync.notes (kind, relation, audience, partition_id) \
+         VALUES ('refresh', 'items', $1, NULL), ('reruled', 'items', $1, $2)",
+    )
+    .bind(&audience)
+    .bind(world.partition)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    world.suspend(Scope::Replicas(&[a])).await;
+    // As if the clock was set back an hour once the mark was taken.
+    sqlx::query(
+        "UPDATE sync.marks m SET taken_at = taken_at + interval '1 hour' \
+           FROM sync.replicas r WHERE r.mark = m.id AND r.replica_id = $1",
+    )
+    .bind(a)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    world.settle_all(&wire).await;
+    assert_eq!(
+        world
+            .count("SELECT count(*) FROM sync.notes WHERE done_at IS NULL")
+            .await,
+        0,
+        "planned for the others"
+    );
+    world.age_done().await;
+    world.prune_all().await;
+    assert_eq!(world.retained(a).await.expect("suspended").notes, 2);
+}
+
 #[path = "bulk_tests.rs"]
 mod bulk;
+
+#[path = "adoption_tests.rs"]
+mod adoption;

@@ -83,6 +83,7 @@ impl Unfiled {
             deletes: Vec::new(),
             restated: table.restated,
             recorded: Vec::new(),
+            kept: Vec::new(),
         };
         Some(Self::of(table, Self::key(codec, key)?, part, reason))
     }
@@ -249,20 +250,29 @@ pub(crate) async fn file_failed<P: Sync + 'static>(
 const KEEPALIVE: u64 = 24 * 60 * 60 * 1000;
 
 /// The server heard from `sender`: `upload` came, on whatever lane, saying
-/// how long it stays quiet at most, and rows of `tables` were filed from it.
+/// how long it stays quiet at most, and in which protocol — one that cannot
+/// read a provisioning by adoption is provisioned from scratch: the first it
+/// says, an earlier one than recorded whatever the upload, and a later one
+/// only on its first lane, in order, where it says what it applied — an
+/// upload of another lane, or held back by the transport, may be of a build
+/// since rolled back. Rows of `tables` were filed from it.
 async fn heard(conn: &mut Conn, sender: Uuid, upload: &Up, tables: &[&str]) -> Result<(), Error> {
     let keepalive = Some(upload.keepalive_ms)
         .filter(|ms| (1..=KEEPALIVE).contains(ms))
         .and_then(|ms| i64::try_from(ms).ok());
     sqlx::query(&format!(
         "UPDATE sync.replicas SET last_heard_at = now(), \
-                keepalive = $2::int8 * interval '1 millisecond', {} \
+                keepalive = $2::int8 * interval '1 millisecond', \
+                protocol = CASE WHEN $5 OR protocol IS NULL OR $4 < protocol THEN $4 \
+                                ELSE protocol END, {} \
           WHERE replica_id = $1",
         filed_now("$3")
     ))
     .bind(sender)
     .bind(keepalive)
     .bind(tables)
+    .bind(i32::try_from(upload.protocol).unwrap_or(i32::MAX))
+    .bind(upload.sequence > 0 && !upload.epoch.is_empty())
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -1146,8 +1156,9 @@ async fn asked(conn: &mut Conn, replica: Uuid, why: &str) -> Result<(), Error> {
                 "WITH noted AS ( \
                      INSERT INTO sync.notes (kind, replica_id, partition_id, noted_at) \
                      SELECT 'resync', $1, partition_id, $2 FROM sync.replicas WHERE replica_id = $1 \
-                        AND NOT EXISTS (SELECT 1 FROM sync.notes p WHERE p.kind = 'resync' \
-                                           AND p.replica_id = $1 AND p.done_at IS NULL) \
+                        AND (NOT EXISTS (SELECT 1 FROM sync.notes p WHERE p.kind = 'resync' \
+                                            AND p.replica_id = $1 AND p.done_at IS NULL) \
+                             OR adopting IS NOT NULL) \
                      RETURNING replica_id) \
                  UPDATE sync.replicas r SET asked_at = $2, asks = r.asks + 1 \
                    FROM noted n WHERE r.replica_id = n.replica_id",

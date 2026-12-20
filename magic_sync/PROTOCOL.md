@@ -128,8 +128,16 @@ always the same bytes. A reader need not rely on that.)
 
 ### 4.0 The protocol version
 
-Every `ToReplica` and every `Up` carries `protocol`, the version of this
-document its sender speaks (now `1`).
+Every `ToReplica` and every `Up` carries `protocol`, a version of this
+document (now `2`). An `Up` carries the version its replica speaks. A
+`ToReplica` carries the earliest version that reads it — `2` for a `Down`
+that carries kept rows (4.2), `1` for any other — so a replica of an
+earlier version waits for an update only for what it cannot read.
+
+| Version | What it adds |
+|---|---|
+| 1 | Everything but what version 2 adds. A side of version 1 may also say, or leave out, what was added to it without raising it: a JSON column that is null left out (section 3), and `Up.versions` (5.2). |
+| 2 | Kept rows (`Table.kept`): a snapshot by adoption names a row the replica has as its key and its identity, rather than sending it (4.2). A replica of version 1 would let them go at the snapshot's end, so a `Down` that carries any is of version 2. |
 
 - A replica **must** set `protocol` on every `Up` it sends.
 - A replica that receives a `ToReplica` of a **later** protocol than its own
@@ -162,8 +170,8 @@ has a case of each:
   `snapshot_no_uuid`, `ends_a_snapshot_of_no_id`.
 - `mac`: 16 bytes. Cases: `no_mac`, `mac_too_short`, `mac_too_long`.
 - `keys`: one per upsert. Cases: `keys_not_one_per_row`.
-- `tables`, `deletes`, `upserts`, `uploads`: no more rows — upserts and deletes
-  together — and no more tables, or uploads, than the replica takes in a
+- `tables`, `deletes`, `upserts`, `kept`, `uploads`: no more rows — upserts,
+  deletes and kept rows together — and no more tables, or uploads, than the replica takes in a
   message: the server's limits, or more (500 each by default). Cases:
   `more_rows_than_a_message_carries`, `more_tables_than_a_message_carries`,
   `ends_more_tables_than_a_message_carries`,
@@ -171,11 +179,14 @@ has a case of each:
 
 A row's own fields are the row's to answer for, not the message's: a key
 that does not parse, a row that does not decode, a table the replica does
-not hold — the row is rejected, or its delete ignored (4.1), and the rest
-applied (`a_delete_of_a_key_that_does_not_parse`, `a_row_beside_another_key`).
+not hold — the row is rejected, or its delete ignored (4.1), or, kept,
+logged and left out (4.2), and the rest applied
+(`a_delete_of_a_key_that_does_not_parse`, `a_row_beside_another_key`).
 
-What changes the protocol's number: a new kind of body, or a field whose
-meaning changes. What does not: a new field. A side **must** ignore fields it
+What changes the protocol's number: a new kind of body, a field whose
+meaning changes, or a new field a side of an earlier version would act
+wrongly on by ignoring it — `kept`, whose rows a replica of version 1
+would let go of. What does not: any other new field. A side **must** ignore fields it
 does not know, so a message with a field added means to a side that predates
 it what it meant before.
 
@@ -349,6 +360,36 @@ is malformed (4.1).
   needs no count of what the snapshot sent: its messages are chained, and one
   lost is a gap.
 
+**Kept rows: a snapshot by adoption (protocol 2).** A replica that has
+what it should hold as of some point already — one the server suspended and
+resumes, one put in front of rows a bulk load or a migration wrote — is
+provisioned by adoption: the snapshot sends whole only the rows that
+changed since that point, and names every other in `kept`, beside the
+table's upserts, each as its `key` and its `identity` — what a replica that
+does not keep rows under their keys knows the row by (Appendix B), opaque,
+and empty when the key is all there is. The server sends `kept` only in a
+snapshot. A replica **must**, for each kept row, once the part's deletes and
+upserts are applied:
+
+- **if it holds the row** — live, not retired (4.3), and with no rejection
+  of it standing (section 6) — keep it as it is, and count it named by the
+  snapshot: its end does not sweep it;
+- **if it does not**, reject it (section 6) with the reason `not held`, and
+  count it named all the same — what it has of the row, retired or
+  refused, keeps whatever it had. A row of its own it deleted, whose delete
+  the server has not filed, it holds back instead (`held_back`, 4.1), as it
+  would the row sent whole. The server records the row refused and
+  sends it whole on its retry (A.4), as it sends any row a replica refused.
+  A replica that applies through another system's services, adopting what
+  that system has, takes it into its ledger by its identity instead
+  (Appendix B).
+
+A kept row whose key does not parse is logged and left out, as is one of a
+table the replica does not hold from the server, which is rejected as any
+row of it is (4.1). The rows a snapshot by adoption sends whole are applied
+as any snapshot's are. A replica that cannot read `kept` — of protocol 1 —
+never applies such a message: it waits for an update (4.0).
+
 ### 4.3 Retired rows
 
 A replica that must let go of a row that one of its own rows still points at
@@ -490,8 +531,9 @@ another would read them otherwise. What a replica says stands until it says
 otherwise; one that never says is of the empty version. A replica whose
 build changes how it reads a table says so with its next `Up` that carries
 what it applied, and is then sent the rows whose bytes differ from what it
-was sent (A.7). The field is new in protocol 1: a server of an earlier build
-ignores it.
+was sent (A.7). The field does not raise the protocol (4.0): a server that
+predates it ignores it, and sends every replica its rows as it encodes them,
+as it always did; a replica that never says it is of the empty version.
 
 ---
 
@@ -516,7 +558,8 @@ server raises no alarm over it; the rules below hold for it all the same.
   hears the message was applied.
 - It **must** keep the rejection until it takes the row (a later message
   carries the row and it applies) or lets go of it (a delete, or a snapshot
-  that does not name it): a digest (section 8) leaves rejected rows out, as
+  that does not name it) — a kept row it does not hold (4.2) is rejected so,
+  and kept rejected until the server sends it whole: a digest (section 8) leaves rejected rows out, as
   the server leaves out the rows recorded refused. It reports only the
   rejections of the epoch it follows; a snapshot of a new epoch clears the
   others — those of the tables it names as it ends, and those of a table it
@@ -755,6 +798,12 @@ says how to read it.
   what the replica makes of it, and each step is followed by a `holds`
   line per replica. Both are ordinary replicas: the file is the
   `to_replica.txt` rules seen from two kinds of replica at once.
+- `tests/golden/kept.txt`: a snapshot by adoption — a replica provisioned
+  with three rows, suspended while one is renamed, and resumed: the renamed
+  one sent whole, the others kept — and what it leaves in each of the three
+  cases: a replica that holds the rows kept them; one that lost a row
+  rejects it, not held; one that adopts what another system has (Appendix
+  B), given the adoption alone, takes each by its identity.
 - `tests/golden/to_server_verdicts.txt`: uploads a replica sends after a
   provisioning, a change and a take-back it applied — a refused delete
   with what it applied, an edit of a two-way row, a delete of a row of its
@@ -783,6 +832,10 @@ A replica implementation is complete when:
       together, and tries a refused upsert again once the rest are in (4.1);
 - [ ] it begins a snapshot with the message that follows nothing — an
       `EndSnapshot` included — and sweeps on its end, in reverse table order;
+- [ ] it keeps, as it holds it and named by the snapshot, each kept row it
+      holds live and has not rejected, and rejects `not held` — named all
+      the same — each other; one that adopts what another system has takes
+      it by its identity instead (4.2, Appendix B; protocol 2);
 - [ ] it leaves as it was and records, in the same transaction, a row it
       cannot take or let go of;
 - [ ] it reports rejections, each with the message that refused it, before
@@ -852,6 +905,17 @@ sections it explains are named at each part.
   which is less than it said before.
 - A row the server cannot send to a replica, or that a replica rejected, is
   set aside and sent again after a fix: it is never silently dropped.
+- A snapshot by adoption (4.2) keeps only rows that did not change since
+  the point it starts from — no change committed after it, nor one in
+  flight when it was taken, nor, of a replica suspended there, one not
+  planned for it by then — and, of a replica it records holding rows, only
+  rows it records the replica holding, confirmed, as it sent them. It is
+  sent only to a replica whose last upload spoke protocol 2 or later, or
+  that never uploaded; and never when a provisioning from scratch was asked
+  for the replica meanwhile. To a replica that has its rows as of the point
+  from elsewhere — not recorded holding them — it keeps no row of a table
+  whose reach changed since: its groups, the view routing it, or the rows
+  that point at it or that it follows.
 - An upload is answered with `Filed` only after the transaction that filed it
   committed.
 
@@ -1080,11 +1144,20 @@ whatever the other system calls the row, when that is not its key.
   row it never held), and is sent again once the server's retry comes: a
   fix deployed on that system's side lets it through.
 - **Adopting what is already there.** A replica put in front of a system
-  that already holds the rows — copied there by a migration, say — may take
-  its first snapshot into the ledger without calling the services, then
-  apply as above from the next message on. The server sees an ordinary
-  provisioning; whether a replica adopts or applies is the replica's
-  switch, used once.
+  that already holds the rows — copied there by a migration, say — adopts
+  them: each row a snapshot keeps (4.2) that the ledger does not name it
+  takes into the ledger by its identity — what that system calls the row —
+  without calling the services, rather than reject it. The server sends a
+  snapshot by adoption to a replica it knows has the rows as of a point —
+  held at a mark by its host before it was live, the host's bulk load, say
+  — and sends whole what changed since, which the replica applies through
+  the services as any row, also while it adopts: an edit made between the
+  migration and the replica's first snapshot reaches the other system.
+  Whether a replica adopts or rejects a kept row it lacks is the replica's
+  switch, used once, for its first snapshot. A replica of protocol 1 had
+  no kept rows to go by, and took its whole first snapshot into the ledger
+  without calling the services; it still may, but an edit made since the
+  migration then never reaches the other system.
 
 Its digests are over the ledger, and so never differ from what the server
 records for a reason on the other system's side: a row edited there behind

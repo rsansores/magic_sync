@@ -47,7 +47,7 @@ export default {
       "first": [
         {
           "attempts": 1,
-          "id": 6,
+          "id": 7,
           "key": "not-a-key",
           "kind": "row",
           "last_error": "`items`: `not-a-key` is no value of the key column `id`",
@@ -57,7 +57,7 @@ export default {
         },
         {
           "attempts": 1,
-          "id": 7,
+          "id": 8,
           "key": null,
           "kind": "members",
           "last_error": "a bug",
@@ -67,7 +67,7 @@ export default {
         },
         {
           "attempts": 1,
-          "id": 8,
+          "id": 9,
           "key": null,
           "kind": "assigned",
           "last_error": "a bug",
@@ -77,7 +77,7 @@ export default {
         },
         {
           "attempts": 1,
-          "id": 9,
+          "id": 10,
           "key": null,
           "kind": "resync",
           "last_error": "a bug",
@@ -87,7 +87,7 @@ export default {
         },
         {
           "attempts": 1,
-          "id": 13,
+          "id": 15,
           "key": null,
           "kind": "rerouted",
           "last_error": "a bug",

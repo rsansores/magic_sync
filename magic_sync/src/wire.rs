@@ -172,6 +172,27 @@ impl std::fmt::Debug for MapError {
     }
 }
 
+/// What a replica that has a row already — as of the point a provisioning
+/// by adoption starts from — knows it by, so it is sent the row's key and
+/// this rather than the row: what [`Codec::identity`] answers of each row.
+/// A row that did not change since that point goes so; one that did goes
+/// whole, whatever this says.
+#[cfg(feature = "postgres")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Identity {
+    /// Its key alone: the replica holds it under the same key.
+    Key,
+    /// Its key, and these bytes — the host's own encoding of what the
+    /// replica knows it by: a code, an email — opaque to the engine, for a
+    /// replica that keeps rows under names of its own (an ERP applying
+    /// through its own services) to find the one it has. Empty is the key
+    /// alone.
+    Columns(Vec<u8>),
+    /// None it can be known by: it goes whole.
+    Whole,
+}
+
 impl<P: Sync + 'static> Codec<P> {
     /// A table that travels as `M`, a protobuf message of the host's: `to`
     /// and `from` map a row to its message and back, and `place` stamps a
@@ -373,6 +394,57 @@ impl<P: Sync + 'static> Codec<P> {
         self
     }
 
+    /// The same table, and `identity` read off each of its rows a
+    /// provisioning by adoption sends: a replica that has its partition as
+    /// of a mark — held at it before it was live, or suspended at it — is
+    /// sent a row that did not change since as its key and its [`Identity`],
+    /// and keeps the row it has. A row whose identity is
+    /// [`Identity::Whole`], and every row of a table whose codec has no
+    /// `identity`, goes whole: that is the default, and always safe.
+    ///
+    /// The identity is what the replica keeps the row by when it does not
+    /// keep it under its key — what an ERP calls a customer, say — so a
+    /// replica adopting rows a migration put there finds each (PROTOCOL.md,
+    /// Appendix B). A replica that keeps rows under their keys needs
+    /// [`Identity::Key`] alone.
+    ///
+    /// The server refuses to start ([`Error::Misuse`]) when `identity` is of
+    /// another row type than the codec's, a codec is given two, or the
+    /// table is not sent down.
+    ///
+    /// ```
+    /// use magic_sync::wire::{Codec, Identity};
+    /// use uuid::Uuid;
+    ///
+    /// #[derive(sqlx::FromRow, Clone, serde::Serialize, serde::Deserialize, magic_sync::Row)]
+    /// #[row(table = "customers", schema = "shop", mirror = "catalog")]
+    /// pub struct Customer {
+    ///     pub id: Uuid,
+    ///     pub code: String,
+    /// }
+    ///
+    /// /// The ERP knows a customer by its code.
+    /// fn by_code(c: &Customer) -> Identity {
+    ///     Identity::Columns(c.code.clone().into_bytes())
+    /// }
+    ///
+    /// let codec: Codec<()> = Codec::json::<Customer>(None).identity(by_code);
+    /// ```
+    #[cfg(feature = "postgres")]
+    #[must_use]
+    pub fn identity<R: Row + 'static>(mut self, identity: fn(&R) -> Identity) -> Self {
+        if let Err(why) = self.ops.identify_with(&identity) {
+            self.misuse.get_or_insert_with(|| {
+                format!(
+                    "`{}`: `identity` of `{}` {why}",
+                    self.table.name,
+                    std::any::type_name::<R>()
+                )
+            });
+        }
+        self
+    }
+
     /// Refuses a codec a builder was called on as it cannot be honoured.
     #[cfg(feature = "postgres")]
     pub(crate) fn check(&self) -> Result<(), Error> {
@@ -436,6 +508,8 @@ impl<P: Sync + 'static> Codec<P> {
                 owned: table.replica_owned(),
                 #[cfg(feature = "postgres")]
                 filed: None,
+                #[cfg(feature = "postgres")]
+                identity: None,
                 #[cfg(feature = "postgres")]
                 origin: table
                     .origin
@@ -558,6 +632,12 @@ impl<P: Sync + 'static> Codec<P> {
     #[cfg(feature = "sqlite")]
     pub(crate) fn present<'a>(&'a self, conn: &'a mut Conn, keys: &'a [Key]) -> Fut<'a, Vec<Key>> {
         self.ops.present(conn, keys)
+    }
+
+    /// The keys of `keys` this replica holds live: not retired.
+    #[cfg(feature = "sqlite")]
+    pub(crate) fn live<'a>(&'a self, conn: &'a mut Conn, keys: &'a [Key]) -> Fut<'a, Vec<Key>> {
+        self.ops.live(conn, keys)
     }
 
     /// What every foreign key into this table points at, recorded in
@@ -734,6 +814,10 @@ pub(crate) struct Refused {
 pub(crate) struct Encoded {
     pub(crate) rows: Vec<(Key, Vec<u8>)>,
     pub(crate) failed: Vec<(Key, Error)>,
+    /// What each row encoded is known by ([`Codec::identity`]), by its key:
+    /// none of a codec without one.
+    #[cfg(feature = "postgres")]
+    pub(crate) identities: std::collections::HashMap<Key, Identity>,
 }
 
 pub(crate) trait Ops<P>: Send + Sync {
@@ -766,6 +850,13 @@ pub(crate) trait Ops<P>: Send + Sync {
     fn file_with(&mut self, _filed: &dyn std::any::Any) -> Result<(), &'static str> {
         Err("is given to a table of the engine's")
     }
+    /// Takes `identity`, an identity of the table's row type
+    /// ([`Codec::identity`]): why not, when it is not one, the table is not
+    /// sent down, or has one already.
+    #[cfg(feature = "postgres")]
+    fn identify_with(&mut self, _identity: &dyn std::any::Any) -> Result<(), &'static str> {
+        Err("is given to a table of the engine's")
+    }
     /// Every row — of the replica `of`, when given — as `key \t version`
     /// lines.
     fn versions<'a>(&'a self, conn: &'a mut Conn, of: Option<Uuid>) -> Fut<'a, Vec<String>>;
@@ -785,6 +876,8 @@ pub(crate) trait Ops<P>: Send + Sync {
     fn unparented<'a>(&'a self, conn: &'a mut Conn, keys: &'a [Key]) -> Fut<'a, Vec<Key>>;
     #[cfg(feature = "sqlite")]
     fn present<'a>(&'a self, conn: &'a mut Conn, keys: &'a [Key]) -> Fut<'a, Vec<Key>>;
+    #[cfg(feature = "sqlite")]
+    fn live<'a>(&'a self, conn: &'a mut Conn, keys: &'a [Key]) -> Fut<'a, Vec<Key>>;
     #[cfg(feature = "sqlite")]
     fn pointing<'a>(&'a self, conn: &'a mut Conn, name: usize) -> Fut<'a, Vec<row::Pointing>>;
     #[cfg(feature = "sqlite")]
@@ -843,6 +936,9 @@ struct Typed<R, P> {
     /// What the host files with the rows written: the server's alone.
     #[cfg(feature = "postgres")]
     filed: Option<FiledWith<R, P>>,
+    /// What a replica knows each row by: the server's alone.
+    #[cfg(feature = "postgres")]
+    identity: Option<fn(&R) -> Identity>,
 }
 
 fn malformed(table: &str, e: impl std::fmt::Display) -> Error {
@@ -1154,11 +1250,29 @@ where
         Ok(())
     }
 
+    #[cfg(feature = "postgres")]
+    fn identify_with(&mut self, identity: &dyn std::any::Any) -> Result<(), &'static str> {
+        let Some(identity) = identity.downcast_ref::<fn(&R) -> Identity>() else {
+            return Err("takes rows of another type than the table's");
+        };
+        if !R::MIRROR.sent_down() {
+            return Err("is of a table the server never sends: no replica keeps a row of it");
+        }
+        if self.identity.replace(*identity).is_some() {
+            return Err("is the table's second: a table has one");
+        }
+        Ok(())
+    }
+
     fn load<'a>(&'a self, conn: &'a mut Conn, keys: &'a [Key]) -> Fut<'a, Encoded> {
         Box::pin(async move {
             let mut encoded = Encoded::default();
             for row in row::get_by_keys::<R>(conn, keys).await? {
                 let key = row.key();
+                #[cfg(feature = "postgres")]
+                if let Some(identity) = self.identity {
+                    encoded.identities.insert(key.clone(), identity(&row));
+                }
                 match (self.encode)(row) {
                     Ok(bytes) => encoded.rows.push((key, bytes)),
                     Err(e) => encoded.failed.push((key, e)),
@@ -1334,6 +1448,11 @@ where
     #[cfg(feature = "sqlite")]
     fn present<'a>(&'a self, conn: &'a mut Conn, keys: &'a [Key]) -> Fut<'a, Vec<Key>> {
         Box::pin(row::key_select::<R>(conn, keys))
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn live<'a>(&'a self, conn: &'a mut Conn, keys: &'a [Key]) -> Fut<'a, Vec<Key>> {
+        Box::pin(row::live_select::<R>(conn, keys))
     }
 
     #[cfg(feature = "sqlite")]

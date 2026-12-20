@@ -10,6 +10,7 @@ use magic_sync::envelope::Limits;
 use magic_sync::plan::{Audience, Engine};
 use magic_sync::run::server::{Senders, Server, Settings, Transport, Wished};
 use magic_sync::status::{ReplicaState, RowState, Scope, WishState};
+use magic_sync::wire::{Codec, Identity};
 use magic_sync::Error;
 use magic_sync::Row;
 use shop_rows::{codecs, Product, REGISTERS};
@@ -90,6 +91,18 @@ pub async fn send_everything_again(pool: &PgPool, register: Uuid) -> Result<(), 
     Ok(())
 }
 // ANCHOR_END: resync
+
+// ANCHOR: identity
+/// A register keeps a product under its key: resumed, it is sent the key
+/// alone of each product that did not change while it was suspended.
+fn by_key(_: &Product) -> Identity {
+    Identity::Key
+}
+
+pub fn products() -> Codec<()> {
+    Codec::json::<Product>(None).identity(by_key)
+}
+// ANCHOR_END: identity
 
 // ANCHOR: lifecycle
 /// An operator's "stop sending to this register", and back.

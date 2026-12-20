@@ -282,7 +282,8 @@ pub async fn finish(conn: &mut Conn, load: Load) -> Result<(), Error> {
         .execute(&mut *tx)
         .await?;
     let known: bool = sqlx::query_scalar(
-        "WITH finished AS (UPDATE sync.bulk_loads SET finished_at = clock_timestamp() \
+        "WITH finished AS (UPDATE sync.bulk_loads \
+                              SET finished_at = clock_timestamp(), finished_xact = pg_current_xact_id() \
                             WHERE id = $1 AND finished_at IS NULL) \
          SELECT EXISTS (SELECT 1 FROM sync.bulk_loads WHERE id = $1)",
     )
@@ -401,7 +402,8 @@ pub async fn loads(conn: &mut Conn, partition: Option<Uuid>) -> Result<Loads, Er
 /// planned beside the live ones, a refresh a batch at a time, resumable.
 pub(crate) async fn settle(conn: &mut Conn, engine: &Engine) -> Result<(), Error> {
     let settled: Vec<(i64, Uuid)> = sqlx::query_as(
-        "UPDATE sync.bulk_loads SET settled_at = now() \
+        "UPDATE sync.bulk_loads SET settled_at = now(), \
+                settled_by = (SELECT nextval('sync.notes_id_seq')) \
           WHERE settled_at IS NULL AND finished_at IS NOT NULL RETURNING id, partition_id",
     )
     .fetch_all(&mut *conn)
@@ -456,10 +458,10 @@ pub(crate) async fn settle(conn: &mut Conn, engine: &Engine) -> Result<(), Error
 /// a provisioning, nor a change of no partition. Answers how many. In the
 /// relay's pass, before its batch is read.
 pub(crate) async fn unplanned(conn: &mut Conn, window: i64, tables: &[&str]) -> Result<u64, Error> {
-    // Stamped done no earlier than any suspension: one of a replica of the
-    // partition retains what was not planned by then.
+    // Stamped done by this pass (`done_by`): a replica of the partition
+    // suspended before it retains what was not planned by then.
     let done = sqlx::query(&format!(
-        "UPDATE sync.notes n SET done_at = {} \
+        "UPDATE sync.notes n SET {} \
           WHERE n.id IN (SELECT id FROM sync.notes WHERE done_at IS NULL AND parked_at IS NULL \
                             AND noted_at <= now() ORDER BY id LIMIT $1) \
             AND n.kind = 'row' AND n.partition_id IS NOT NULL \
@@ -472,7 +474,7 @@ pub(crate) async fn unplanned(conn: &mut Conn, window: i64, tables: &[&str]) -> 
                              WHERE g.relation = n.relation AND g.row_key = n.row_key) \
             AND NOT EXISTS (SELECT 1 FROM sync.quarantine q \
                              WHERE q.relation = n.relation AND q.row_key = n.row_key)",
-        crate::lifecycle::DONE_AT
+        crate::lifecycle::DONE
     ))
     .bind(window)
     .bind(tables)

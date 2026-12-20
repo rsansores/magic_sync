@@ -45,6 +45,8 @@ struct Round {
     upserts: BTreeMap<String, usize>,
     /// Rows taken back, by table.
     deletes: BTreeMap<String, usize>,
+    /// Rows kept as the replica has them, by table (an adoption's).
+    kept: BTreeMap<String, usize>,
 }
 
 impl World {
@@ -63,7 +65,12 @@ impl World {
 
     /// Items of `partition`, by `names`, in a transaction enlisted in `load`
     /// — or in none.
-    async fn write_items(&self, load: Option<Load>, partition: Uuid, names: &[&str]) -> Vec<Uuid> {
+    pub(super) async fn write_items(
+        &self,
+        load: Option<Load>,
+        partition: Uuid,
+        names: &[&str],
+    ) -> Vec<Uuid> {
         let mut tx = self.pool.begin().await.unwrap();
         if let Some(load) = load {
             load.enlist(&mut tx).await.expect("enlisted");
@@ -95,7 +102,7 @@ impl World {
             .collect()
     }
 
-    async fn begin_load(&self, partition: Uuid, held_by: &[Uuid]) -> Load {
+    pub(super) async fn begin_load(&self, partition: Uuid, held_by: &[Uuid]) -> Load {
         let mut tx = self.pool.begin().await.unwrap();
         let load = bulk::begin(&mut tx, partition, "a seed")
             .await
@@ -109,7 +116,7 @@ impl World {
         load
     }
 
-    async fn finish_load(&self, load: Load) {
+    pub(super) async fn finish_load(&self, load: Load) {
         let mut tx = self.pool.begin().await.unwrap();
         bulk::finish(&mut tx, load).await.expect("finished");
         tx.commit().await.unwrap();
@@ -118,6 +125,13 @@ impl World {
     /// Notes of any kind, done or not.
     async fn notes(&self) -> i64 {
         self.count("SELECT count(*) FROM sync.notes").await
+    }
+
+    /// The number of the newest note: a pass draws one too (`done_by`), so
+    /// the numbers are not a count.
+    async fn last_note(&self) -> i64 {
+        self.count("SELECT coalesce(max(id), 0) FROM sync.notes")
+            .await
     }
 
     /// A pass, and each of `models` takes what it was sent and says so.
@@ -140,6 +154,7 @@ impl World {
                             table.upserts.len();
                         *round.deletes.entry(table.table.clone()).or_default() +=
                             table.deletes.len();
+                        *round.kept.entry(table.table.clone()).or_default() += table.kept.len();
                     }
                 }
                 model.receive(&bytes, &Rules::ANY);
@@ -160,7 +175,8 @@ impl World {
 /// yet, R2 running in P without it, R3 running in Q. What the load writes is
 /// not noted row by row; R2 gets a snapshot with all of it once the load is
 /// finished, R3 nothing, R1 stays held and gets everything once it is live
-/// — from scratch for now, by adoption once the protocol carries it.
+/// — by adoption from the load's mark, whole here: its items declare no
+/// identity.
 #[sqlx::test(migrations = false)]
 async fn a_load_is_not_noted_and_provisions_who_lacks_it_once_finished(pool: crate::DbPool) {
     let world = world(pool).await;
@@ -347,6 +363,7 @@ async fn what_crosses_the_partition_or_has_none_is_noted(pool: crate::DbPool) {
 
     let load = world.begin_load(p, &[]).await;
     let before = world.notes().await;
+    let last = world.last_note().await;
     let mut tx = world.pool.begin().await.unwrap();
     load.enlist(&mut tx).await.unwrap();
     for (sql, partition) in [
@@ -381,7 +398,7 @@ async fn what_crosses_the_partition_or_has_none_is_noted(pool: crate::DbPool) {
     tx.commit().await.unwrap();
     let noted: Vec<(String, Option<Uuid>)> =
         sqlx::query_as("SELECT relation, partition_id FROM sync.notes WHERE id > $1 ORDER BY id")
-            .bind(before)
+            .bind(last)
             .fetch_all(&world.pool)
             .await
             .unwrap();
@@ -850,7 +867,7 @@ async fn a_loads_group_inserts_are_left_out_and_routing_changes_noted(pool: crat
     .await
     .unwrap();
     let load = world.begin_load(p, &[]).await;
-    let before = world.notes().await;
+    let last = world.last_note().await;
     let mut tx = world.pool.begin().await.unwrap();
     load.enlist(&mut tx).await.unwrap();
     let member = Uuid::now_v7();
@@ -862,7 +879,7 @@ async fn a_loads_group_inserts_are_left_out_and_routing_changes_noted(pool: crat
         .unwrap();
     let kinds: Vec<String> =
         sqlx::query_scalar("SELECT kind FROM sync.notes WHERE id > $1 ORDER BY kind")
-            .bind(before)
+            .bind(last)
             .fetch_all(&mut *tx)
             .await
             .unwrap();
@@ -875,7 +892,7 @@ async fn a_loads_group_inserts_are_left_out_and_routing_changes_noted(pool: crat
     tx.commit().await.unwrap();
     let kinds: Vec<String> =
         sqlx::query_scalar("SELECT kind FROM sync.notes WHERE id > $1 ORDER BY kind")
-            .bind(before)
+            .bind(last)
             .fetch_all(&world.pool)
             .await
             .unwrap();
@@ -993,7 +1010,7 @@ async fn a_key_changed_by_a_load_is_noted(pool: crate::DbPool) {
     let p = world.partition;
     let id = world.write_items(None, p, &["keyed"]).await[0];
     let load = world.begin_load(p, &[]).await;
-    let before = world.notes().await;
+    let last = world.last_note().await;
     let mut tx = world.pool.begin().await.unwrap();
     load.enlist(&mut tx).await.unwrap();
     sqlx::query("UPDATE fixture.items SET name = 'renamed' WHERE id = $1")
@@ -1008,7 +1025,7 @@ async fn a_key_changed_by_a_load_is_noted(pool: crate::DbPool) {
         .unwrap();
     tx.commit().await.unwrap();
     let keys: Vec<String> = sqlx::query_scalar("SELECT row_key FROM sync.notes WHERE id > $1")
-        .bind(before)
+        .bind(last)
         .fetch_all(&world.pool)
         .await
         .unwrap();
@@ -1109,7 +1126,8 @@ async fn a_load_finished_outside_a_transaction_is_finished_under_its_lock(pool: 
 
 /// A load settled is kept past the prune while a replica of its partition
 /// waits at a mark taken before it: what it wrote has no notes, and that
-/// replica, provisioned from its mark, would need to know.
+/// replica, provisioned by adoption from its mark, needs to know — until
+/// the pass that adopts it.
 #[sqlx::test(migrations = false)]
 async fn a_load_is_kept_while_a_replica_waits_at_a_mark_before_it(pool: crate::DbPool) {
     let world = world(pool).await;
@@ -1125,6 +1143,13 @@ async fn a_load_is_kept_while_a_replica_waits_at_a_mark_before_it(pool: crate::D
     world.prune_all().await;
     assert_eq!(world.count("SELECT count(*) FROM sync.bulk_loads").await, 1);
     world.resume(Scope::Replicas(&[a])).await;
+    world.prune_all().await;
+    assert_eq!(
+        world.count("SELECT count(*) FROM sync.bulk_loads").await,
+        1,
+        "the adoption is still to come"
+    );
+    world.round(&wire, &mut BTreeMap::new()).await;
     world.prune_all().await;
     assert_eq!(world.count("SELECT count(*) FROM sync.bulk_loads").await, 0);
 }
@@ -1360,6 +1385,9 @@ async fn settle_rounds(
             for (t, n) in round.deletes {
                 *sum.deletes.entry(t).or_default() += n;
             }
+            for (t, n) in round.kept {
+                *sum.kept.entry(t).or_default() += n;
+            }
         }
         if quiet {
             return total;
@@ -1416,7 +1444,7 @@ async fn a_load_sends_another_partition_only_the_difference(pool: crate::DbPool)
         .unwrap();
     let load = world.begin_load(p, &[]).await;
     in_flight.commit().await.unwrap();
-    let before = world.notes().await;
+    let last = world.last_note().await;
 
     let mut tx = world.pool.begin().await.unwrap();
     load.enlist(&mut tx).await.unwrap();
@@ -1463,7 +1491,7 @@ async fn a_load_sends_another_partition_only_the_difference(pool: crate::DbPool)
     let kinds: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT kind, relation FROM sync.notes WHERE id > $1 AND kind = 'row' ORDER BY id",
     )
-    .bind(before)
+    .bind(last)
     .fetch_all(&world.pool)
     .await
     .unwrap();
@@ -1781,8 +1809,8 @@ async fn a_load_open_longer_than_the_prune_keeps_is_held_by_all_the_same(pool: c
 }
 
 /// A change done unplanned, after the only replica of its partition was
-/// suspended, is retained for it whatever the clock did since: it is never
-/// stamped done before that suspension.
+/// suspended, is retained for it whatever the clock did since: it is
+/// stamped with the pass that did it, which drew past the suspension's mark.
 #[sqlx::test(migrations = false)]
 async fn a_change_done_unplanned_is_retained_for_a_replica_suspended_before(pool: crate::DbPool) {
     let world = world(pool).await;
@@ -1928,4 +1956,157 @@ async fn a_prune_while_a_load_begins_keeps_what_was_in_flight_at_its_mark(pool: 
     load.held_by(&world.engine, &mut tx, r1).await.unwrap();
     tx.commit().await.unwrap();
     assert_eq!(world.retained(r1).await.expect("held").notes, 1);
+}
+
+/// The seed's world, its regions, duties and steps known by their keys
+/// when a replica is provisioned by adoption.
+async fn seeded_adopting(pool: crate::DbPool) -> World {
+    let (replicas, partition) = founded(&pool, SEEDED).await;
+    let codecs = vec![
+        Codec::new::<Item, ItemRow>(to_wire, from_wire, None),
+        Codec::json::<Region>(None).identity(|_: &Region| crate::wire::Identity::Key),
+        Codec::json::<Duty>(None).identity(|_: &Duty| crate::wire::Identity::Key),
+        Codec::json::<Step>(None).identity(|_: &Step| crate::wire::Identity::Key),
+        Codec::json::<Memo>(None),
+        Codec::json::<Crew>(None),
+    ];
+    provisioned(pool, codecs, replicas, partition).await
+}
+
+/// A replica of another partition held at a mark before a load it is not
+/// held by lacks what the load wrote that reaches it — a duty assigned to
+/// it, pointing at a region it never had, written unnoted — and what the
+/// load rewrote of what it has: made live, it is adopted, and those go
+/// whole, so it ends holding what the server says, with no row kept that
+/// it lacks.
+#[sqlx::test(migrations = false)]
+async fn a_replica_held_elsewhere_before_a_load_is_sent_what_the_load_wrote_whole(
+    pool: crate::DbPool,
+) {
+    let world = seeded_adopting(pool).await;
+    let p = world.partition;
+    let q = Uuid::now_v7();
+    let r3 = world.replica_in(q, false).await;
+    let wire = Wire::new(0);
+    let mut conn = world.pool.acquire().await.unwrap();
+    let g0 = world.region(&mut conn, p, "g0").await;
+    let g1 = world.region(&mut conn, p, "g1").await;
+    let d0 = world.duty(&mut conn, p, r3, g0, "d0").await;
+    let mut models = BTreeMap::new();
+    settle_rounds(&world, &wire, &mut models).await;
+    let mark = world.mark().await;
+    world
+        .engine
+        .hold(&mut conn, r3, Some(q), mark)
+        .await
+        .expect("held");
+    // What it has as of the mark, from elsewhere.
+    let owed = world.owed(r3).await;
+    let mut model = Model::default();
+    for (table, id) in [("duties", d0), ("regions", g0)] {
+        let json: serde_json::Value = sqlx::query_scalar(&format!(
+            "SELECT to_jsonb(t) FROM fixture.{table} t WHERE t.id = $1"
+        ))
+        .bind(id)
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+        model.rows.insert(
+            (table.to_owned(), id.to_string()),
+            serde_json::to_vec(&json).unwrap(),
+        );
+    }
+    assert_eq!(json_rows(&model, "duties"), owed[0]);
+
+    let load = world.begin_load(p, &[]).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    load.enlist(&mut tx).await.unwrap();
+    world.duty(&mut tx, p, r3, g1, "d1").await;
+    sqlx::query("UPDATE fixture.duties SET name = 'd0, loaded' WHERE id = $1")
+        .bind(d0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    world.finish_load(load).await;
+    settle_rounds(&world, &wire, &mut models).await;
+
+    world.live(r3, true).await;
+    models.insert(r3, model);
+    let adopted = settle_rounds(&world, &wire, &mut models).await;
+    assert!(adopted[&r3].snapshot);
+    assert_eq!(
+        counted(&adopted[&r3].kept),
+        BTreeMap::new(),
+        "every duty of P whole, and every region — a duty the load wrote \
+         brings regions in reach unnoted: {adopted:?}"
+    );
+    assert!(
+        models[&r3].rejections.is_empty(),
+        "{:?}",
+        models[&r3].rejections
+    );
+    let [duties, regions, _] = world.owed(r3).await;
+    assert_eq!(json_rows(&models[&r3], "duties"), duties);
+    assert_eq!(json_rows(&models[&r3], "regions"), regions);
+}
+
+/// A replica of another partition suspended before a load it is not held
+/// by, holding a row of the load's partition the engine has no fingerprint
+/// of — as one sent before fingerprints were taken — is sent that row whole
+/// when it resumes, once the load rewrote it unnoted: the fingerprint
+/// cannot tell, and nothing else would.
+#[sqlx::test(migrations = false)]
+async fn a_replica_suspended_elsewhere_before_a_load_is_sent_what_the_load_rewrote(
+    pool: crate::DbPool,
+) {
+    let world = seeded_adopting(pool).await;
+    let [r2, _] = world.replicas;
+    let p = world.partition;
+    let q = Uuid::now_v7();
+    let r3 = world.replica_in(q, true).await;
+    let wire = Wire::new(0);
+    let mut models = BTreeMap::from([(r2, world.follower(r2)), (r3, Model::default())]);
+    let mut conn = world.pool.acquire().await.unwrap();
+    let g0 = world.region(&mut conn, p, "g0").await;
+    let d0 = world.duty(&mut conn, p, r3, g0, "d0").await;
+    world.duty(&mut conn, p, r3, g0, "d1").await;
+    settle_rounds(&world, &wire, &mut models).await;
+    world.suspend(Scope::Replicas(&[r3])).await;
+    sqlx::query("UPDATE sync.held SET sent_hash = NULL WHERE replica_id = $1")
+        .bind(r3)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+
+    let load = world.begin_load(p, &[]).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    load.enlist(&mut tx).await.unwrap();
+    for (sql, id) in [
+        (
+            "UPDATE fixture.duties SET name = 'd0, loaded' WHERE id = $1",
+            d0,
+        ),
+        (
+            "UPDATE fixture.regions SET name = 'g0, loaded' WHERE id = $1",
+            g0,
+        ),
+    ] {
+        sqlx::query(sql).bind(id).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    world.finish_load(load).await;
+    settle_rounds(&world, &wire, &mut models).await;
+
+    world.resume(Scope::Replicas(&[r3])).await;
+    let resumed = settle_rounds(&world, &wire, &mut models).await;
+    assert!(resumed[&r3].snapshot);
+    assert!(
+        models[&r3].rejections.is_empty(),
+        "{:?}",
+        models[&r3].rejections
+    );
+    let [duties, regions, _] = world.owed(r3).await;
+    assert_eq!(json_rows(&models[&r3], "duties"), duties, "d0 as loaded");
+    assert_eq!(json_rows(&models[&r3], "regions"), regions, "g0 as loaded");
 }

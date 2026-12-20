@@ -61,14 +61,14 @@ transaction of yours, by these and nothing else:
   What it holds stays recorded, and every change of its partition after the
   mark, or not sent it by then, is kept for it, done or not, past
   `Settings::prune_after`.
-  **`resume`** provisions it again, and sends to it from then on; how
-  sending to it went before is forgotten, so a send that failed before it
-  was suspended does not report it unreachable.
+  **`resume`** provisions it again, by adoption, and sends to it from then
+  on; how sending to it went before is forgotten, so a send that failed
+  before it was suspended does not report it unreachable.
 - **`engine().mark(&mut tx)`** takes a mark, and **`hold(&mut tx, replica,
   partition, mark)`** says a replica not live yet already has its partition
   as of it — written by a bulk load, say: it is sent nothing, and the
   changes of its partition after the mark are kept for it until you make it
-  live, which provisions it. Moved to another partition, or its row
+  live, which provisions it by adoption. Moved to another partition, or its row
   deleted, before then, it is forgotten: the mark says nothing of where it
   is now. Hold it within `Settings::prune_after` of the mark: `hold`
   refuses a mark taken longer ago, and one a prune went past — a change
@@ -110,7 +110,56 @@ partition — a suspended one too.
 > retains is a status read away ([Progress and health](progress.md#what-a-replica-waiting-keeps)),
 > and past `Settings::retention_alarm` bytes it is an alarm — for you to
 > resume it or forget it.
+
+## Provisioning by adoption
+
+A replica resumed, or held and made live, is **adopted** from its mark: it
+has what it should hold as of the mark already, so the snapshot sends whole
+only what changed since, and names every other row by its key and its
+**identity** — a few bytes instead of the row. The rest of the snapshot is
+as any: its end lets go of what it did not name, and a row it kept is
+named. A table goes whole unless its codec says what a replica knows each
+row by:
+
+```rust,ignore
+{{#include ../../snippets/src/server.rs:identity}}
+```
+
+- `Identity::Key` — the key alone: a replica that keeps rows under their
+  keys, as the engine's own does, needs nothing else.
+- `Identity::Columns(bytes)` — the key and what a replica that keeps rows
+  under names of its own knows the row by — an ERP that applies through its
+  own services and knows a customer by its code — encoded as you like: the
+  replica reads them, the engine does not.
+- `Identity::Whole` — this row goes whole: one the replica cannot know by
+  an identity — one an ERP rebuilds from more than one column, say.
+
+Per row: a table can keep most rows and send some whole.
+
+> **What happens:** a row goes whole when it changed after the mark —
+> committed after it, or in a transaction in flight when it was taken — or
+> a parent whose columns it copies did; when, of a replica held at the
+> mark, what brings its table's rows to replicas changed since — its groups,
+> the view routing it, the rows pointing at it or that it follows — and the
+> whole table goes so; when, of a replica suspended there,
+> a change of it was not sent before the suspension, or the engine does not
+> record it holding the row as it encodes it now; and when a [bulk
+> load](bulk.md) the replica is not held by, finished or settled after the
+> mark, wrote its table — every row of the load's partition goes whole, and
+> of a replica held at the mark every row of a table whose reach that table
+> is part of, as the load noted none of it. Every other row is kept.
+> The engine records the replica holding each, as if it had just sent it.
 >
-> For now a replica resumed, or held and made live, is provisioned from
-> scratch. A later release sends it, of what did not change since its mark,
-> only what names each row, and the rest whole: what the marks are kept for.
+> A replica that does not hold a row kept — lost since, or a row that came
+> into its reach through another row's change, a group or a route —
+> rejects it, not held, and the retry of what it refused sends it whole:
+> nothing is lost, it only arrives later. The engine's own replica keeps a
+> row it holds live, and rejects any other; a replica that applies through
+> another system's services adopts it into its ledger by its identity
+> instead ([the protocol, Appendix B](../protocol.md#appendix-b-a-replica-that-applies-through-another-systems-services)).
+>
+> Adoption reads `kept` rows, of protocol 2: a replica whose last upload
+> spoke an earlier one is provisioned from scratch, and so is one a
+> provisioning was noted for while it waited — its digests disagreed, it
+> missed a message, an operator asked: a provisioning noted for a replica
+> suspended is no longer lost, it is the one it resumes with.

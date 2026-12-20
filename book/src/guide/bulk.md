@@ -73,9 +73,15 @@ A **bulk load** writes one partition without a note per row:
 > other partitions is read or sent. A replica made live while the load goes
 > on is provisioned when it arrives, and again then. One held stays held,
 > and is provisioned when you make it live; one suspended, when you resume
-> it. For now a replica that holds the load is provisioned from scratch as
-> well; a later release sends it, of what did not change since the load's
-> mark, only what names each row. While a load is open, every change of its
+> it — both [by adoption](provisioning.md#provisioning-by-adoption) from
+> their mark. One the load is held by keeps what the load wrote; one it is
+> not held by, of any partition, whose mark the load was not both finished
+> and settled by, is sent whole every row of the load's partition of a
+> table the load wrote, and, held at its mark, every row of a table those
+> bring in reach: the load noted none of them. A running replica that
+> holds the load is provisioned from scratch, as one that lacks it. A load
+> settled is kept until no replica waits at a mark it is not settled by.
+> While a load is open, every change of its
 > partition after its mark is kept past the prune, for a replica you say
 > holds it later; one held already at an earlier mark keeps that one.
 >

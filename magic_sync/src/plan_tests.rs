@@ -1319,6 +1319,7 @@ impl World {
                 deletes: Vec::new(),
                 restated: false,
                 recorded: Vec::new(),
+                kept: Vec::new(),
             }],
             protocol: crate::envelope::PROTOCOL,
             ..crate::envelope::Up::default()
@@ -2563,6 +2564,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0x829b_5572_d599_79c8,
         0x3bc9_ad49_0af0_8d39,
         0xbed5_0113_14b9_13f7,
+        0xc16b_63b7_db43_22dc,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -2956,6 +2958,71 @@ async fn a_schema_of_version_9_is_upgraded_and_its_partitioned_tables_noted_anew
         .await
         .expect("the notes");
     assert_eq!(noted, 1, "the load's row unnoted, the other noted");
+}
+
+/// A database of version 10 is brought to 11 keeping its replicas, their
+/// marks and its notes: no replica is adopted that was not marked for it,
+/// every replica known before speaks protocol 1 until it says otherwise —
+/// one resumed before it uploads again is provisioned from scratch — and a
+/// note planned before the step counts as planned before any mark.
+#[sqlx::test(migrations = false)]
+async fn a_schema_of_version_10_is_upgraded_keeping_its_replicas_marks_and_notes(
+    pool: crate::DbPool,
+) {
+    let mut conn = pool.acquire().await.expect("a connection");
+    sqlx::raw_sql("DROP SCHEMA IF EXISTS sync CASCADE")
+        .execute(&mut *conn)
+        .await
+        .expect("drop the schema");
+    for step in 1..=10 {
+        sqlx::raw_sql(&migration(step).expect("a released step"))
+            .execute(&mut *conn)
+            .await
+            .expect("the step");
+    }
+    let (running, suspended) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::raw_sql(&format!(
+        "INSERT INTO sync.marks (snapshot, noted) VALUES (pg_current_snapshot(), 0); \
+         INSERT INTO sync.replicas (replica_id, live, partition_id, lifecycle, mark) \
+         VALUES ('{running}', true, gen_random_uuid(), 'active', NULL), \
+                ('{suspended}', true, gen_random_uuid(), 'suspended', 1); \
+         INSERT INTO sync.notes (kind, relation, row_key, done_at) VALUES ('row', 't', '1', now());"
+    ))
+    .execute(&mut *conn)
+    .await
+    .expect("what version 10 records");
+    let mut tx = conn.begin().await.expect("a transaction");
+    migrate(&mut tx).await.expect("upgraded");
+    tx.commit().await.expect("upgraded");
+    assert_eq!(
+        version(&mut conn).await.unwrap(),
+        Some(crate::SERVER_SCHEMA_VERSION)
+    );
+    type Recorded = (Uuid, String, Option<i64>, Option<String>, Option<i32>);
+    let replicas: Vec<Recorded> = sqlx::query_as(
+        "SELECT replica_id, lifecycle, mark, adopting, protocol FROM sync.replicas \
+              ORDER BY replica_id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("kept");
+    assert_eq!(
+        replicas,
+        [
+            (running, "active".to_owned(), None, None, Some(1)),
+            (suspended, "suspended".to_owned(), Some(1), None, Some(1))
+        ]
+    );
+    let done_by: Option<i64> = sqlx::query_scalar("SELECT done_by FROM sync.notes")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("the note");
+    assert_eq!(done_by, None, "planned before any mark of version 11");
+    let refused = sqlx::query("UPDATE sync.replicas SET adopting = 'held' WHERE replica_id = $1")
+        .bind(running)
+        .execute(&mut *conn)
+        .await;
+    assert!(refused.is_err(), "an adoption needs a mark");
 }
 
 #[sqlx::test(migrations = false)]
@@ -4250,6 +4317,7 @@ async fn a_replicas_inbox_is_bounded_by_its_bytes(pool: crate::DbPool) {
             deletes: Vec::new(),
             restated: false,
             recorded: Vec::new(),
+            kept: Vec::new(),
         }],
         ..crate::envelope::Up::default()
     };
