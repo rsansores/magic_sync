@@ -997,6 +997,21 @@ async fn digests_that_differ_provision_again_once_a_day_when_compared(pool: crat
     assert_eq!(compared().await, (0, 1), "again the next day");
 }
 
+/// A backend as `pg_stat_activity` shows it: pid, state, wait event type
+/// and wait event, backend type, query, transaction and query start — and
+/// whether it reads the locked table or waits on a lock.
+type Backend = (
+    i32,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    bool,
+);
+
 /// A comparison that takes longer than it may is cut short by the database
 /// — nothing of it left running — while the replica's next upload files as
 /// if nothing waited; and it is not tried again before the next digests are
@@ -1054,16 +1069,50 @@ async fn a_comparison_out_of_time_leaves_nothing_running_and_holds_back_no_uploa
         filed < gave_up,
         "the upload filed while the comparison waited"
     );
-    let running: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM pg_stat_activity \
-          WHERE datname = current_database() AND pid <> pg_backend_pid() \
-            AND backend_type = 'client backend' \
-            AND (state = 'active' OR wait_event_type = 'Lock')",
-    )
-    .fetch_one(&mut *locker)
-    .await
-    .unwrap();
-    assert_eq!(running, 0, "nothing of the comparison left running");
+    // What runs in the test's database, but the lock's holder and this look:
+    // the comparison's connection rolls its transaction back as the pool
+    // takes it again — once `compare` returned, not before — and is active
+    // for that moment. That is waited for, briefly; a backend still reading
+    // the locked table, or waiting on its lock, is the comparison left
+    // running.
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *locker)
+        .await
+        .unwrap();
+    let running = || async {
+        let running: Vec<Backend> = sqlx::query_as(
+            "SELECT pid, state, wait_event_type, wait_event, backend_type, \
+                    left(query, 200), xact_start::text, query_start::text, \
+                    wait_event_type IS NOT DISTINCT FROM 'Lock' \
+                      OR (state = 'active' AND query LIKE '%screens%') \
+               FROM pg_stat_activity \
+              WHERE datname = current_database() \
+                AND pid NOT IN (pg_backend_pid(), $1) \
+                AND backend_type = 'client backend' \
+                AND (state = 'active' OR wait_event_type = 'Lock')",
+        )
+        .bind(holder)
+        .fetch_all(&world.pool)
+        .await
+        .unwrap();
+        running
+    };
+    let mut left = running().await;
+    for _ in 0..200 {
+        assert!(
+            !left.iter().any(|b| b.8),
+            "the comparison still runs: {left:#?}"
+        );
+        if left.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        left = running().await;
+    }
+    assert!(
+        left.is_empty(),
+        "nothing of the comparison left running: {left:#?}"
+    );
     locker.rollback().await.unwrap();
 
     assert_eq!(
