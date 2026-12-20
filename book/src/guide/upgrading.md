@@ -82,7 +82,8 @@ mapping; `sync.held.lagged`, with an index of the rows marked
 (`held_lagged`); and `sync.version.schema_version`, your
 schema's version the relay last ran with. A role granted table by table
 needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `sync.accepted`, and
-one that files uploads `SELECT` on `sync.audiences`.
+one that files uploads `SELECT` on `sync.audiences`; one that reads a
+status, `SELECT` on `sync.accepted`.
 
 A replica of 0.9.0 says, with what it applied, the version of each
 table's mapping ([Changing the schema without

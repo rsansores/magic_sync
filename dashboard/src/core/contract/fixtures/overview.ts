@@ -137,6 +137,7 @@ export default {
         "digests_dropped_at": null,
         "failures": 0,
         "filed": [],
+        "lagging": [],
         "last_error": null,
         "last_heard_at": "2026-01-01T00:00:00.123456Z",
         "lifecycle": "provisioning",
@@ -171,6 +172,7 @@ export default {
         "digests_dropped_at": null,
         "failures": 1,
         "filed": [],
+        "lagging": [],
         "last_error": "00000000-0000-7000-8000-000000000001 unreachable",
         "last_heard_at": null,
         "lifecycle": "provisioning",
@@ -210,6 +212,7 @@ export default {
             "table": "receipts"
           }
         ],
+        "lagging": [],
         "last_error": null,
         "last_heard_at": "2026-01-01T00:00:00.123456Z",
         "lifecycle": "running",
@@ -256,6 +259,7 @@ export default {
         "digests_dropped_at": null,
         "failures": 0,
         "filed": [],
+        "lagging": [],
         "last_error": null,
         "last_heard_at": "2026-01-01T00:00:00.123456Z",
         "lifecycle": "provisioning",
@@ -290,6 +294,14 @@ export default {
         "digests_dropped_at": null,
         "failures": 0,
         "filed": [],
+        "lagging": [
+          {
+            "declared": "",
+            "lagged": 1,
+            "said": "1",
+            "table": "items"
+          }
+        ],
         "last_error": null,
         "last_heard_at": "2026-01-01T00:00:00.123456Z",
         "lifecycle": "running",

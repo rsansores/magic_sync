@@ -2090,6 +2090,87 @@ async fn a_new_replica_of_the_version_declared_is_not_sent_its_snapshot_again(po
     world.check().await;
 }
 
+impl World {
+    /// The tables each replica is shown lagging in, by replica: table, the
+    /// version said, rows lagged.
+    async fn lagging(&self) -> BTreeMap<Uuid, Vec<(String, String, Option<String>, i64)>> {
+        let mut conn = self.pool.acquire().await.expect("a connection");
+        let overview = self
+            .engine
+            .overview(&mut conn, crate::status::Scope::All, 100)
+            .await
+            .expect("an overview");
+        overview
+            .replicas
+            .first
+            .into_iter()
+            .map(|r| {
+                (
+                    r.replica,
+                    r.lagging
+                        .into_iter()
+                        .map(|t| (t.table, t.declared, t.said, t.lagged))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// A replica's status shows the tables it maps at another version than its
+/// audience declares — one that never said a version is of the empty one —
+/// with the rows to go again once it says the version declared; a replica
+/// of the version declared, with nothing to go again, shows none.
+#[sqlx::test(migrations = false)]
+async fn a_replica_of_another_version_is_shown_lagging(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    assert!(
+        world.lagging().await.values().all(Vec::is_empty),
+        "no version declared, none said"
+    );
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    assert_eq!(world.settle().await, Sent::default(), "none of version 2");
+    let shown = world.lagging().await;
+    assert_eq!(shown.len(), 4);
+    for (replica, tables) in &shown {
+        assert_eq!(
+            tables,
+            &[("tags".to_owned(), "2".to_owned(), None, 1)],
+            "{replica} never said a version: its heavy tag to go again"
+        );
+    }
+    let partition = world.partitions[0];
+    let [upgraded, other] = world.of(partition).await[..] else {
+        panic!("two replicas")
+    };
+    world.says(upgraded, &[("tags", "2")]).await;
+    world.says(other, &[("tags", "1")]).await;
+    assert_eq!(
+        world.settle().await,
+        Sent {
+            upserts: 1,
+            ..Sent::default()
+        },
+        "its heavy tag, to the one of version 2"
+    );
+    let shown = world.lagging().await;
+    assert_eq!(shown[&upgraded], [], "of the version declared, caught up");
+    assert_eq!(
+        shown[&other],
+        [("tags".to_owned(), "2".to_owned(), Some("1".to_owned()), 4)],
+        "of another version, which read every tag it holds otherwise"
+    );
+}
+
 /// The server's side of the world, as a host builds it: a build of the
 /// host's `schema` version, with `codecs`.
 async fn server(

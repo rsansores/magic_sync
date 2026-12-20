@@ -143,7 +143,8 @@ server's. A replica that says nothing is of the empty version.
   marked, and goes again once the replica catches up.
 - A replica that never says versions — an earlier build, or one of your
   own that does not send them yet — is of the empty version: it is sent no
-  refresh of a table whose version you declare.
+  refresh of a table whose version you declare, and its status lists the
+  table ([Progress](progress.md#a-replica-of-another-version)).
 
 So the order of a deploy does not matter for what each replica ends up
 holding: update the replicas first, and the server's refresh finds them of

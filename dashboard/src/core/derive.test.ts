@@ -122,6 +122,13 @@ describe('summarize', () => {
     expect(silent.backlog).toEqual({ unsent: 2, unfiled: 1, setAside: 0, waits: true, at: AT })
   })
 
+  it('says the tables a replica maps at another version than the server declares', () => {
+    const synced = summarize(overview, options).worst.find((r) => r.name === 'Synced')!
+    expect(synced.lagging).toEqual([{ table: 'items', declared: '', said: '1', lagged: 1 }])
+    const writing = summarize(overview, options).worst.find((r) => r.name === 'Writing')!
+    expect(writing.lagging).toEqual([])
+  })
+
   it('lists every problem with the names of what it is about, and counts the rest', () => {
     const summary = summarize(overview, {
       ...options,

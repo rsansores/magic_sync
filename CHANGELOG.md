@@ -148,7 +148,10 @@ added).
   sent at the version declared then: read at the first it says, or at the
   one declared now, nothing of it goes again (a new replica of the current
   build is not sent its snapshot twice); read at another, all of it does
-  once it catches up. `Settings::schema_version` (0 by
+  once it catches up. Each replica's status lists the tables it maps at
+  another version than declared, or holds rows of still to go again
+  (`ReplicaOverview::lagging`): a replica that never says versions shows
+  every table whose version is declared. `Settings::schema_version` (0 by
   default) is the host's schema version: a relay of a lower one than the
   relay that last ran stands by rather than take the lock — no refresh
   back and forth while two builds run — unless `Settings::allow_rollback`. A replica's main-lane message
@@ -159,7 +162,9 @@ added).
   host's own that does not send `versions` yet. Server schema step 9:
   `sync.accepted`, `sync.held.lagged` (and the index `held_lagged`),
   `sync.version.schema_version`. API:
-  `run::server::Settings::{schema_version, allow_rollback}` (server).
+  `run::server::Settings::{schema_version, allow_rollback}`,
+  `status::{ReplicaOverview::lagging, TableLagging}` (server); the
+  dashboard's `ReplicaRow.lagging` and the contract's `TableLagging`.
 
 ## 0.8.0 — 2026-12-20
 
