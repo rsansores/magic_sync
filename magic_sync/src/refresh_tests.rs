@@ -401,10 +401,10 @@ async fn world(pool: crate::DbPool) -> World {
                 "INSERT INTO fixture.lists (id, partition_id, name) \
                  VALUES ('{list}', '{partition}', 'list {p}'); \
                  INSERT INTO fixture.cards (id, partition_id, list_id, title, code) \
-                 SELECT uuidv7(), '{partition}', '{list}', 'card ' || n, \
+                 SELECT gen_random_uuid(), '{partition}', '{list}', 'card ' || n, \
                         CASE WHEN n <= 2 THEN '00' || n ELSE n::text END \
                    FROM generate_series(1, 10) AS n; \
-                 INSERT INTO fixture.tags SELECT uuidv7(), '{partition}', 'tag ' || n, n * 30 \
+                 INSERT INTO fixture.tags SELECT gen_random_uuid(), '{partition}', 'tag ' || n, n * 30 \
                    FROM generate_series(1, 4) AS n;"
             ))
             .await;
@@ -1136,7 +1136,7 @@ async fn a_table_added_sends_that_table_alone(pool: crate::DbPool) {
         .deploy(
             "CREATE TABLE fixture.labels ( \
                  id UUID PRIMARY KEY, partition_id UUID NOT NULL, name TEXT NOT NULL); \
-             INSERT INTO fixture.labels SELECT uuidv7(), p.partition_id, 'label ' || n \
+             INSERT INTO fixture.labels SELECT gen_random_uuid(), p.partition_id, 'label ' || n \
                FROM (SELECT DISTINCT partition_id FROM fixture.lists) p, \
                     generate_series(1, 3) AS n;",
             vec![
@@ -1185,7 +1185,7 @@ async fn a_table_added_with_no_rule_of_its_own_is_sent_as_needed(pool: crate::Db
                  id UUID PRIMARY KEY, partition_id UUID NOT NULL, \
                  card_id UUID NOT NULL REFERENCES fixture.cards (id), body TEXT NOT NULL); \
              CREATE INDEX ON fixture.comments (card_id); \
-             INSERT INTO fixture.comments SELECT uuidv7(), partition_id, id, 'said' \
+             INSERT INTO fixture.comments SELECT gen_random_uuid(), partition_id, id, 'said' \
                FROM fixture.cards WHERE code IN ('3', '4');",
             vec![
                 lists(),
@@ -1208,9 +1208,9 @@ async fn a_table_added_with_no_rule_of_its_own_is_sent_as_needed(pool: crate::Db
         .deploy(
             "CREATE TABLE fixture.boards ( \
                  id UUID PRIMARY KEY, partition_id UUID NOT NULL, name TEXT NOT NULL); \
-             INSERT INTO fixture.boards SELECT uuidv7(), partition_id, 'board' \
+             INSERT INTO fixture.boards SELECT gen_random_uuid(), partition_id, 'board' \
                FROM fixture.lists; \
-             INSERT INTO fixture.boards SELECT uuidv7(), partition_id, 'unused' \
+             INSERT INTO fixture.boards SELECT gen_random_uuid(), partition_id, 'unused' \
                FROM fixture.lists; \
              ALTER TABLE fixture.cards ADD COLUMN board_id UUID REFERENCES fixture.boards (id); \
              CREATE INDEX ON fixture.cards (board_id); \
