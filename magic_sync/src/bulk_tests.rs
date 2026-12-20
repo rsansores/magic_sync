@@ -1779,3 +1779,31 @@ async fn a_load_open_longer_than_the_prune_keeps_is_held_by_all_the_same(pool: c
     tx.commit().await.unwrap();
     assert_eq!(world.lifecycle(r1).await, Lifecycle::Pending);
 }
+
+/// A change done unplanned, after the only replica of its partition was
+/// suspended, is retained for it whatever the clock did since: it is never
+/// stamped done before that suspension.
+#[sqlx::test(migrations = false)]
+async fn a_change_done_unplanned_is_retained_for_a_replica_suspended_before(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let z = Uuid::now_v7();
+    let wire = Wire::new(0);
+    let s = world.replica_in(z, true).await;
+    let mut models = BTreeMap::from([(s, Model::default())]);
+    world.round(&wire, &mut models).await;
+    world.write_items(None, z, &["before"]).await;
+    world.suspend(Scope::Replicas(&[s])).await;
+    // As if the clock was set back an hour once the mark was taken.
+    sqlx::query(
+        "UPDATE sync.marks m SET taken_at = taken_at + interval '1 hour' \
+           FROM sync.replicas r WHERE r.mark = m.id AND r.replica_id = $1",
+    )
+    .bind(s)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    let outcome = world.pass(&wire).await;
+    assert_eq!((outcome.done, outcome.unplanned), (0, 1));
+    world.prune_all().await;
+    assert_eq!(world.retained(s).await.expect("suspended").notes, 1);
+}

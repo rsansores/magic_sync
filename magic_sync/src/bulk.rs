@@ -447,8 +447,10 @@ pub(crate) async fn settle(conn: &mut Conn, engine: &Engine) -> Result<(), Error
 /// a provisioning, nor a change of no partition. Answers how many. In the
 /// relay's pass, before its batch is read.
 pub(crate) async fn unplanned(conn: &mut Conn, window: i64, tables: &[&str]) -> Result<u64, Error> {
-    let done = sqlx::query(
-        "UPDATE sync.notes n SET done_at = now() \
+    // Stamped done no earlier than any suspension: one of a replica of the
+    // partition retains what was not planned by then.
+    let done = sqlx::query(&format!(
+        "UPDATE sync.notes n SET done_at = {} \
           WHERE n.id IN (SELECT id FROM sync.notes WHERE done_at IS NULL AND parked_at IS NULL \
                             AND noted_at <= now() ORDER BY id LIMIT $1) \
             AND n.kind = 'row' AND n.partition_id IS NOT NULL \
@@ -461,7 +463,8 @@ pub(crate) async fn unplanned(conn: &mut Conn, window: i64, tables: &[&str]) -> 
                              WHERE g.relation = n.relation AND g.row_key = n.row_key) \
             AND NOT EXISTS (SELECT 1 FROM sync.quarantine q \
                              WHERE q.relation = n.relation AND q.row_key = n.row_key)",
-    )
+        crate::lifecycle::DONE_AT
+    ))
     .bind(window)
     .bind(tables)
     .execute(&mut *conn)
