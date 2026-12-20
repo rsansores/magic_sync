@@ -2443,9 +2443,7 @@ impl Planner {
                       SELECT id, true, partition, {name}, 'active' FROM arrived \
                       ON CONFLICT (replica_id) DO UPDATE SET live = true, \
                         partition_id = EXCLUDED.partition_id, audience = EXCLUDED.audience, \
-                        lifecycle = 'active', mark = NULL, \
-                        lifecycle_at = CASE WHEN r.lifecycle = 'active' THEN r.lifecycle_at \
-                                            ELSE now() END), \
+                        lifecycle = 'active', mark = NULL, lifecycle_at = now()), \
              released AS (UPDATE sync.replicas r SET live = false, partition_id = NULL, \
                             lifecycle = 'forgotten', mark = NULL, \
                             lifecycle_at = CASE WHEN r.lifecycle = 'forgotten' THEN r.lifecycle_at \

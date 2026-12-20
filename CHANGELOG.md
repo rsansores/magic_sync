@@ -84,9 +84,13 @@ contract 2 (unchanged: fields, a type and an answer added).
   `forget` take a `Scope`, as the status reads do, in the caller's
   transaction — `READ COMMITTED`: a change of lifecycle waits for a pass
   under way to commit, and the next pass for it (an advisory lock), so no
-  pass plans from a snapshot before it for a replica it let go of. A pending or suspended replica keeps every note of its
+  pass plans from a snapshot before it for a replica it let go of
+  (`hold`, of a replica no pass plans for, waits for none, in any
+  transaction, and refuses a partition the host's relation does not place
+  the replica in). A pending or suspended replica keeps every note of its
   partition — or of none — written after its mark past the prune, done or
-  not, however long it waits: nothing has a time limit or a cap, and the
+  not (but provisionings, and retries of what was set aside), however long
+  it waits: nothing has a time limit or a cap, and the
   engine never forgets a replica by itself. `Engine::retention` lists each
   replica held or suspended with its mark, since when, the notes kept for it
   and their bytes, and how much of it came in the last day; past

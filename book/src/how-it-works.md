@@ -377,8 +377,8 @@ notes are planned for it, and whether they are kept for it
   as a replica the host stops counting live always was.
 
 A pending or suspended replica keeps, past the prune, every note of its
-partition — or of none — written after its mark, done or not: the prune
-skips them, and nothing else lets go of them but the replica sent to again,
+partition — or of none — written after its mark, done or not (but a
+provisioning, or a retry of what was set aside): the prune skips them, and nothing else lets go of them but the replica sent to again,
 or forgotten. There is no time limit and no cap; `Engine::retention` says
 what each keeps, and how fast it grows.
 

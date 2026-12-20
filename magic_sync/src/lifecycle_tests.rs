@@ -773,3 +773,166 @@ async fn a_mark_before_any_note_is_before_the_first(pool: crate::DbPool) {
     .unwrap();
     assert!(after);
 }
+
+/// A retry of a row set aside for a replica is no change: a replica held or
+/// suspended keeps none, however often the row is tried again.
+#[sqlx::test(migrations = false)]
+async fn retries_of_what_was_set_aside_are_not_kept(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let wire = Fake::default();
+    let c = world.newcomer().await;
+    world.settle_all(&wire).await;
+    world.hold(c, world.mark().await).await;
+    world.suspend(Scope::Replicas(&[a])).await;
+    sqlx::query(
+        "INSERT INTO sync.quarantine (replica_id, relation, row_key, cause, reason) \
+         VALUES ($1, 'items', $2, 'server', 'a bug')",
+    )
+    .bind(a)
+    .bind(Uuid::now_v7().to_string())
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    for _ in 0..3 {
+        let mut conn = world.pool.acquire().await.unwrap();
+        crate::relay::retry_quarantine(&mut conn).await.unwrap();
+        world.settle_all(&wire).await;
+    }
+    world.prune_all().await;
+    for replica in [a, c] {
+        assert_eq!(world.retained(replica).await.expect("retains").notes, 0);
+    }
+}
+
+/// Holding a replica — not live, so no pass plans for it — holds off no
+/// pass, however long the transaction that holds it lasts.
+#[sqlx::test(migrations = false)]
+async fn a_hold_holds_off_no_pass(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let wire = Fake::default();
+    let c = world.newcomer().await;
+    let mark = world.mark().await;
+    let mut tx = world.pool.begin().await.unwrap();
+    world
+        .engine
+        .hold(&mut tx, c, Some(world.partition), mark)
+        .await
+        .unwrap();
+    world.item("one").await;
+    tokio::time::timeout(Duration::from_secs(5), world.settle_all(&wire))
+        .await
+        .expect("the pass does not wait for the hold");
+    tx.commit().await.unwrap();
+    assert_eq!(world.lifecycle(c).await, Lifecycle::Pending);
+}
+
+/// A replica is held only in the partition the host's relation places it
+/// in.
+#[sqlx::test(migrations = false)]
+async fn a_hold_in_another_partition_is_refused(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let c = world.newcomer().await;
+    let mark = world.mark().await;
+    let mut conn = world.pool.acquire().await.unwrap();
+    match world
+        .engine
+        .hold(&mut conn, c, Some(Uuid::now_v7()), mark)
+        .await
+    {
+        Err(Error::Misuse(why)) => assert!(why.contains("does not place it"), "{why}"),
+        other => panic!("refused, not {other:?}"),
+    }
+}
+
+/// A mark, and a change of lifecycle, are dated when they happen, not when
+/// the transaction that makes them began.
+#[sqlx::test(migrations = false)]
+async fn a_mark_is_dated_when_it_is_taken(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let mut tx = world.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_sleep(0.2)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mark = world.engine.mark(&mut tx).await.unwrap();
+    world
+        .engine
+        .suspend(&mut tx, Scope::Replicas(&[a]))
+        .await
+        .unwrap();
+    let (marked, since): (bool, bool) = sqlx::query_as(
+        "SELECT (SELECT taken_at > now() FROM sync.marks WHERE id = $1), \
+                (SELECT lifecycle_at > now() FROM sync.replicas WHERE replica_id = $2)",
+    )
+    .bind(mark.id())
+    .bind(a)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!((marked, since), (true, true));
+}
+
+/// A replica moved to another partition is provisioned there: in its
+/// lifecycle, since then.
+#[sqlx::test(migrations = false)]
+async fn a_replica_moved_provisions_since_it_moved(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let wire = Fake::default();
+    sqlx::query("UPDATE sync.replicas SET lifecycle_at = now() - interval '1 day'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE fixture.t_replicas SET partition_id = $2 WHERE id = $1")
+        .bind(a)
+        .bind(Uuid::now_v7())
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.pass(&wire).await;
+    assert_eq!(world.lifecycle(a).await, Lifecycle::Provisioning);
+    let fresh: bool = sqlx::query_scalar(
+        "SELECT lifecycle_at > now() - interval '1 minute' FROM sync.replicas WHERE replica_id = $1",
+    )
+    .bind(a)
+    .fetch_one(&world.pool)
+    .await
+    .unwrap();
+    assert!(fresh, "since it moved");
+}
+
+/// Digests a replica forgotten — the host still counting it live — sends
+/// are of what the server no longer records it holding: not compared, and it
+/// is not provisioned again for them.
+#[sqlx::test(migrations = false)]
+async fn digests_of_a_forgotten_replica_are_not_compared(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let wire = Fake::default();
+    world.item("one").await;
+    world.settle_all(&wire).await;
+    let last = world.last_sent(a).await;
+    let up = envelope::Up {
+        digests: vec![envelope::Digest {
+            table: "items".to_owned(),
+            count: 1,
+            fingerprint: envelope::fingerprint(vec!["not what it holds".to_owned()]),
+        }],
+        ..crate::testkit::confirmation(&world.pool, a, last).await
+    };
+    world.forget(Scope::Replicas(&[a])).await;
+    world.file(a, &up).await;
+    assert_eq!(
+        crate::testkit::compare(&world.pool, &world.codecs, a).await,
+        None
+    );
+    assert_eq!(
+        world
+            .count("SELECT count(*) FROM sync.notes WHERE kind = 'resync' AND done_at IS NULL")
+            .await,
+        0
+    );
+}

@@ -136,10 +136,12 @@ pub(crate) fn after(n: &str, m: &str) -> String {
 /// the mark aliased `m`, retains the note aliased `n`, as SQL: one of its
 /// partition, or of none, written after the mark — what changed of what it
 /// may hold since, whichever audience plans it. A provisioning is no
-/// change.
+/// change, nor is a retry of what was set aside for some replica: it changes
+/// nothing a replica may hold, and comes again every `retry_every` while the
+/// row stays set aside — as it does for a replica sent nothing.
 pub(crate) fn retains(n: &str, r: &str, m: &str) -> String {
     format!(
-        "({n}.kind <> 'resync' AND ({n}.partition_id IS NULL OR {n}.partition_id = {r}.partition_id) \
+        "({n}.kind NOT IN ('resync', 'retry') AND ({n}.partition_id IS NULL OR {n}.partition_id = {r}.partition_id) \
           AND {})",
         after(n, m)
     )
@@ -168,9 +170,9 @@ pub(crate) fn lifecycle_sql(r: &str) -> String {
 /// note numbered past it was written by a transaction the snapshot did not
 /// see committed; 0 while none was drawn, so the first one is past it. Read
 /// with what drawing one needs (`USAGE` on the sequence).
-pub(crate) const MARK: &str = "INSERT INTO sync.marks (snapshot, noted, xact) \
+pub(crate) const MARK: &str = "INSERT INTO sync.marks (snapshot, noted, xact, taken_at) \
      SELECT pg_current_snapshot(), coalesce(pg_sequence_last_value('sync.notes_id_seq'), 0), \
-            pg_current_xact_id_if_assigned() \
+            pg_current_xact_id_if_assigned(), clock_timestamp() \
      RETURNING id";
 
 /// The advisory lock ("SYNCLIFE") that orders a change of lifecycle against
@@ -311,7 +313,8 @@ impl Engine {
     }
 
     /// Holds `replica`, of `partition`, at `mark`, in the caller's
-    /// transaction (as [`Engine::suspend`] takes it): it has the partition as of the mark, and is not live
+    /// transaction — any, however long: no pass plans for a replica not
+    /// live, so none waits for it: it has the partition as of the mark, and is not live
     /// yet — written by a bulk load, say. It is sent nothing, and the
     /// notes of its partition written after the mark are kept for it, however
     /// long it waits, until the host makes it live, which provisions it,
@@ -322,9 +325,9 @@ impl Engine {
     ///
     /// [`Error::Misuse`] for a replica no audience's relation names, a
     /// partition given to replicas that have none or none given to ones that
-    /// do, a mark not taken, a replica the engine sees live (one the host
-    /// makes live before the relay looks is provisioned all the same), or a
-    /// transaction as [`Engine::suspend`] refuses;
+    /// do, a partition the host's relation does not place it in, a mark not
+    /// taken, or a replica the engine sees live (one the host makes live
+    /// before the relay looks is provisioned all the same);
     /// [`Error::Database`] when the database fails.
     pub async fn hold(
         &self,
@@ -333,8 +336,6 @@ impl Engine {
         partition: Option<Uuid>,
         mark: Mark,
     ) -> Result<(), Error> {
-        let mut tx = changing(conn).await?;
-        let conn: &mut Conn = &mut tx;
         let Some(a) = self.audience_of(conn, replica).await? else {
             return Err(Error::Misuse(format!(
                 "{replica} is a replica of no audience: only one is held"
@@ -353,6 +354,23 @@ impl Engine {
                 },
             )));
         }
+        if let (Some(column), Some(partition)) = (planner.replicas.partition, partition) {
+            let placed: bool = sqlx::query_scalar(&format!(
+                "SELECT EXISTS (SELECT 1 FROM {} WHERE id = $1 AND {} = $2)",
+                planner.replicas.relation,
+                crate::dialect::ident(column)
+            ))
+            .bind(replica)
+            .bind(partition)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !placed {
+                return Err(Error::Misuse(format!(
+                    "{replica} is held in partition {partition}, and `{}` does not place it there",
+                    planner.replicas.relation
+                )));
+            }
+        }
         let taken: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sync.marks WHERE id = $1)")
                 .bind(mark.0)
@@ -367,10 +385,10 @@ impl Engine {
         let held: Option<bool> = sqlx::query_scalar(
             "INSERT INTO sync.replicas AS r \
                (replica_id, live, partition_id, audience, lifecycle, mark, lifecycle_at) \
-             VALUES ($1, false, $2, $3, 'pending', $4, now()) \
+             VALUES ($1, false, $2, $3, 'pending', $4, clock_timestamp()) \
              ON CONFLICT (replica_id) DO UPDATE SET partition_id = EXCLUDED.partition_id, \
                audience = EXCLUDED.audience, lifecycle = 'pending', mark = EXCLUDED.mark, \
-               lifecycle_at = now() \
+               lifecycle_at = clock_timestamp() \
              WHERE NOT r.live AND r.lifecycle IN ('pending', 'forgotten') \
              RETURNING true",
         )
@@ -385,7 +403,6 @@ impl Engine {
                 "{replica} is live: only a replica not live yet, or forgotten, is held"
             )));
         }
-        tx.commit().await?;
         Ok(())
     }
 
@@ -412,7 +429,7 @@ impl Engine {
         let conn: &mut Conn = &mut tx;
         let mark: i64 = sqlx::query_scalar(MARK).fetch_one(&mut *conn).await?;
         let suspended: Vec<Uuid> = sqlx::query_scalar(&format!(
-            "UPDATE sync.replicas r SET lifecycle = 'suspended', lifecycle_at = now(), \
+            "UPDATE sync.replicas r SET lifecycle = 'suspended', lifecycle_at = clock_timestamp(), \
                     mark = CASE WHEN {} = 'running' THEN $5 END \
               WHERE r.live AND r.lifecycle = 'active' AND {IN_SCOPE} \
               RETURNING r.replica_id",
@@ -450,7 +467,8 @@ impl Engine {
         // before it and not yet sent it is in none of the notes kept; what
         // the replica holds (`sync.held`, its `noted`) says which it lacks.
         let resumed: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
-            "UPDATE sync.replicas r SET lifecycle = 'active', mark = NULL, lifecycle_at = now() \
+            "UPDATE sync.replicas r SET lifecycle = 'active', mark = NULL, \
+                    lifecycle_at = clock_timestamp() \
               WHERE r.live AND r.lifecycle IN ('suspended', 'forgotten') AND {IN_SCOPE} \
               RETURNING r.replica_id, r.partition_id"
         ))
@@ -488,7 +506,7 @@ impl Engine {
         let conn: &mut Conn = &mut tx;
         let forgotten: Vec<Uuid> = sqlx::query_scalar(&format!(
             "WITH f AS (UPDATE sync.replicas r SET lifecycle = 'forgotten', mark = NULL, \
-                               lifecycle_at = now(), \
+                               lifecycle_at = clock_timestamp(), \
                                partition_id = CASE WHEN r.live THEN r.partition_id END \
                          WHERE r.lifecycle <> 'forgotten' AND {IN_SCOPE} \
                          RETURNING r.replica_id), \
