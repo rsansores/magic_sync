@@ -273,7 +273,7 @@ sent; `Up.versions` is added without raising it). Dashboard contract 2
   kept row is set aside for it, not held, until the retry.
   Server schema step 11: `sync.notes.done_by`, `sync.replicas.{adopting,
   protocol}` (every replica known before it speaks protocol 1 until it
-  uploads again), `sync.bulk_loads.{finished_xact, settled_by}` (a load
+  says it applied a message past the last it said), `sync.bulk_loads.{finished_xact, settled_by}` (a load
   is kept past the prune while a replica waits at a mark it may be lacked
   at, of any partition); a host with migrations runs `plan::migration(11)`. API:
   `wire::{Codec::identity, Identity}`; `envelope::PROTOCOL` is 2.

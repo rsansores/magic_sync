@@ -163,7 +163,8 @@ pass drew; the notes planned before it have none, as planned before any
 mark), and per replica how it is to be provisioned next
 (`sync.replicas.adopting`) and the protocol its last upload spoke
 (`sync.replicas.protocol`: every replica known before the step is taken
-to speak protocol 1 until it uploads again), and how each bulk load ended
+to speak protocol 1 until it says it applied a message past the last it
+said), and how each bulk load ended
 (`sync.bulk_loads.finished_xact`, `settled_by`: a load finished or settled
 before the step counts as one a replica at any mark may lack). Nothing
 changes for a replica until it is resumed, or held and made live.

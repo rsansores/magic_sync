@@ -30,9 +30,10 @@ ALTER TABLE sync.replicas
         CHECK (adopting IS NULL OR (lifecycle = 'active' AND mark IS NOT NULL));
 
 -- Every replica the engine knows before this step ran a build of protocol
--- 1, the last before kept rows: it is taken to speak it until it uploads in
--- another — one offline when resumed is provisioned from scratch, not sent
--- a message it would wait on.
+-- 1, the last before kept rows: it is taken to speak it until it says it
+-- applied a message past the last it said, from a build of another — one
+-- offline when resumed is provisioned from scratch, not sent a message it
+-- would wait on.
 UPDATE sync.replicas SET protocol = 1;
 
 COMMENT ON COLUMN sync.replicas.adopting IS

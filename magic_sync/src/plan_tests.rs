@@ -2564,7 +2564,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0x829b_5572_d599_79c8,
         0x3bc9_ad49_0af0_8d39,
         0xbed5_0113_14b9_13f7,
-        0xc16b_63b7_db43_22dc,
+        0xaad2_501d_ef9b_bc92,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -2963,7 +2963,7 @@ async fn a_schema_of_version_9_is_upgraded_and_its_partitioned_tables_noted_anew
 /// A database of version 10 is brought to 11 keeping its replicas, their
 /// marks and its notes: no replica is adopted that was not marked for it,
 /// every replica known before speaks protocol 1 until it says otherwise —
-/// one resumed before it uploads again is provisioned from scratch — and a
+/// one resumed before it says so is provisioned from scratch — and a
 /// note planned before the step counts as planned before any mark.
 #[sqlx::test(migrations = false)]
 async fn a_schema_of_version_10_is_upgraded_keeping_its_replicas_marks_and_notes(
