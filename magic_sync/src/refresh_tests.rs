@@ -2207,3 +2207,30 @@ async fn the_schema_version_is_read_as_the_engines_role(pool: crate::DbPool) {
         ))
         .await;
 }
+
+/// Versions said in an upload whose seal is not the server's are not
+/// taken, as nothing else it says of itself is.
+#[sqlx::test(migrations = false)]
+async fn versions_said_under_a_seal_not_the_servers_are_not_taken(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let replica = *world.replicas.keys().next().expect("a replica");
+    let last: i64 =
+        sqlx::query_scalar("SELECT last_sequence FROM sync.chains WHERE replica_id = $1")
+            .bind(replica)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    let mut up =
+        crate::testkit::confirmation(&world.pool, replica, u64::try_from(last).unwrap()).await;
+    up.mac = vec![0; 16];
+    up.versions = vec![crate::envelope::TableVersion {
+        table: "tags".to_owned(),
+        version: "2".to_owned(),
+    }];
+    crate::testkit::file(&world.pool, &world.codecs, &up, replica, &()).await;
+    assert_eq!(
+        world.count("SELECT count(*) FROM sync.accepted").await,
+        0,
+        "not taken"
+    );
+}

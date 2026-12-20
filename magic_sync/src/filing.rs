@@ -510,7 +510,8 @@ async fn said<P: Sync + 'static>(
     if let Some(told) = &upload.backlog {
         backlog(conn, sender, told).await?;
     }
-    if !upload.versions.is_empty() {
+    // Said with what it applied: only what the server sealed is taken.
+    if matches!(confirmed, Confirmed::Applied(..)) && !upload.versions.is_empty() {
         // Apart, as the digests: versions that cannot be kept hold back
         // nothing else the upload says.
         crate::row::savepoint(conn).await?;
