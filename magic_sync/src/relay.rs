@@ -142,7 +142,8 @@ pub(crate) struct Outcome {
     pub(crate) deletes: usize,
     /// Replicas whose outbox outgrew its bound: provisioned again.
     pub(crate) collapsed: Vec<Uuid>,
-    /// Keys a refresh or a rebase went past ([`crate::refresh`]).
+    /// Keys a refresh or a rebase went past ([`crate::refresh`]), and one
+    /// more for each that ended.
     pub(crate) refreshed: usize,
     /// Rows, per replica, a refresh sent.
     pub(crate) resent: usize,
@@ -213,6 +214,9 @@ struct Writer {
     /// The tables of the audience that travel as JSON: a row's fingerprint
     /// is of its canonical form ([`crate::baseline`]), not of its bytes.
     json: std::collections::BTreeSet<&'static str>,
+    /// The replicas that map a table at another version than the one
+    /// declared, with the table: what they are sent of it is marked lagged.
+    lagging: std::collections::BTreeSet<(Uuid, String)>,
     written: usize,
     upserts: usize,
     deletes: usize,
@@ -345,7 +349,9 @@ impl<P: Sync + 'static> Relay<'_, P> {
                     sqlx::query("RELEASE SAVEPOINT sync_refresh")
                         .execute(&mut *conn)
                         .await?;
-                    recorded.refreshed = stepped.keys;
+                    // A refresh that ended did something too, though it went
+                    // past no key: the next may be waiting.
+                    recorded.refreshed = stepped.keys + usize::from(stepped.done);
                     recorded.resent = stepped.sent;
                     if !stepped.blocked.is_empty() {
                         delta = planner.replan(conn, delta, stepped.blocked).await?;
@@ -579,6 +585,10 @@ impl<P: Sync + 'static> Relay<'_, P> {
                 .filter(|p| p.encoding == "json")
                 .map(|p| p.table)
                 .collect(),
+            lagging: {
+                let touched = planner.touched(conn).await?;
+                lagging(conn, planner, &touched).await?
+            },
             written: 0,
             upserts: 0,
             deletes: 0,
@@ -1038,6 +1048,7 @@ impl Writer {
         drawn.sort_unstable();
         let mut outbox = Outboxed::default();
         let mut held = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut lagged = Vec::new();
         // The fingerprint of each row held, beside it: of what the message
         // carries — a row's bytes are the same in every message of a pass,
         // encoded once in its one snapshot — taken once however many
@@ -1082,6 +1093,7 @@ impl Writer {
                                     .insert(key.clone(), hash);
                                 hash
                             });
+                            lagged.push(self.lagging.contains(&(replica, table.table.clone())));
                             held.0.push(replica);
                             held.1.push(table.table.clone());
                             held.2.push(key);
@@ -1118,21 +1130,22 @@ impl Writer {
         // and the fingerprint of what was sent.
         sqlx::query(
             "WITH u AS (SELECT * FROM unnest($1::uuid[], $2::text[], $3::text[], $4::bigint[], \
-                                             $5::bigint[]) AS u(r, t, k, s, h)), \
+                                             $5::bigint[], $6::bool[]) AS u(r, t, k, s, h, l)), \
                   n AS MATERIALIZED (SELECT t, k, (SELECT max(id) FROM sync.notes n \
                                        WHERE n.kind = 'row' AND n.relation = r.t AND n.row_key = r.k) AS noted \
                           FROM (SELECT DISTINCT t, k FROM u) AS r) \
-             INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence, sent_hash) \
-             SELECT u.r, u.t, u.k, coalesce(n.noted, 0), u.s, u.h FROM u JOIN n USING (t, k) \
+             INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence, sent_hash, lagged) \
+             SELECT u.r, u.t, u.k, coalesce(n.noted, 0), u.s, u.h, u.l FROM u JOIN n USING (t, k) \
              ON CONFLICT (replica_id, relation, row_key) DO UPDATE SET \
                sent_at = now(), noted = EXCLUDED.noted, sequence = EXCLUDED.sequence, \
-               sent_hash = EXCLUDED.sent_hash",
+               sent_hash = EXCLUDED.sent_hash, lagged = EXCLUDED.lagged",
         )
         .bind(&held.0)
         .bind(&held.1)
         .bind(&held.2)
         .bind(&held.3)
         .bind(&hashes)
+        .bind(&lagged)
         .execute(&mut *conn)
         .await?;
         // A row set aside, carried again — or let go of again, after the
@@ -1172,6 +1185,31 @@ impl Writer {
         .await?;
         Ok(())
     }
+}
+
+/// Of `replicas`, the ones that map a table of `planner`'s audience at
+/// another version than the one declared — none said is the empty one —
+/// with the table.
+async fn lagging(
+    conn: &mut Conn,
+    planner: &Planner,
+    replicas: &std::collections::BTreeSet<Uuid>,
+) -> Result<std::collections::BTreeSet<(Uuid, String)>, Error> {
+    let replicas: Vec<Uuid> = replicas.iter().copied().collect();
+    let (tables, versions): (Vec<&str>, Vec<&str>) =
+        planner.plans.iter().map(|p| (p.table, p.version)).unzip();
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT r.id, t.name FROM unnest($1::uuid[]) AS r(id), \
+                unnest($2::text[], $3::text[]) AS t(name, version) \
+          WHERE coalesce((SELECT a.version FROM sync.accepted a \
+                           WHERE a.replica_id = r.id AND a.relation = t.name), '') <> t.version",
+    )
+    .bind(&replicas)
+    .bind(&tables)
+    .bind(&versions)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// The messages one flush writes to the outboxes, each in its parts, every

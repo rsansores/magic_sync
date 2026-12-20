@@ -52,3 +52,38 @@ COMMENT ON COLUMN sync.notes.audience IS
 -- An audience's refreshes, rebases and rules to compare again, oldest first.
 CREATE INDEX notes_refresh ON sync.notes (audience, id)
     WHERE kind IN ('refresh', 'rebase', 'reruled') AND done_at IS NULL;
+
+-- What each replica says of how it maps each table it holds (the version
+-- of the mapping, a label of the host's): the server sends a table's rows
+-- again as written now only to a replica of the version it declares, and
+-- marks what it sends one of another (sync.held.lagged), to send it again
+-- once the replica says it is of the version declared.
+CREATE TABLE sync.accepted (
+    replica_id UUID        NOT NULL,
+    relation   TEXT        NOT NULL,
+    version    TEXT        NOT NULL,
+    said_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (replica_id, relation)
+);
+
+COMMENT ON TABLE sync.accepted IS
+    'The version of each table''s mapping each replica said it maps rows by, last it said: '
+    'none said is the empty version. A replica of another version than the one declared is '
+    'not refreshed, and what it is sent is marked lagged.';
+
+ALTER TABLE sync.held ADD COLUMN lagged BOOLEAN NOT NULL DEFAULT false;
+
+COMMENT ON COLUMN sync.held.lagged IS
+    'Sent while the replica mapped the table at another version than the one declared: it may '
+    'have read it otherwise, whatever its fingerprint. Sent again once the replica says it is '
+    'of the version declared.';
+
+-- The host's version of its schema the relay last ran with: a relay of an
+-- earlier one does not take the engine's lock, unless the host allows going
+-- back.
+ALTER TABLE sync.version ADD COLUMN schema_version BIGINT;
+
+COMMENT ON COLUMN sync.version.schema_version IS
+    'The host''s schema version (Settings::schema_version) of the relay that last took the '
+    'engine''s lock: one of a lower version stands by, unless its host allows going back '
+    '(Settings::allow_rollback). NULL until a relay that says one runs.';

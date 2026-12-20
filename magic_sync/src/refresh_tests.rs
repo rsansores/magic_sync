@@ -964,6 +964,8 @@ async fn a_mapping_changed_without_its_version_is_not_seen(pool: crate::DbPool) 
             ],
         )
         .await;
+    // Every replica maps the table at the version declared.
+    world.all_say("tags", "2").await;
     // Weights 120 in each partition: one tag each, two replicas each.
     assert_eq!(
         world.settle().await,
@@ -1055,6 +1057,8 @@ async fn a_mapping_of_another_version_sends_the_rows_it_changes(pool: crate::DbP
             ],
         )
         .await;
+    // Every replica maps the table at the version declared.
+    world.all_say("tags", "2").await;
     let sent = refreshed(&mut world).await;
     assert_eq!(
         sent,
@@ -1791,6 +1795,11 @@ async fn whatever_a_deploy_changes_only_what_changed_travels(pool: crate::DbPool
             _ => Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
         };
         world.deploy(&ddl, vec![lists(), cards, tags]).await;
+        // The replicas map the tags at the version declared, as they are
+        // updated with the server.
+        world
+            .all_say("tags", if shouting == 2 { "2" } else { "" })
+            .await;
         let sent = world.settle().await;
         if !noted {
             // Each replica's own migration drops the column the server
@@ -1848,4 +1857,245 @@ async fn whatever_a_deploy_changes_only_what_changed_travels(pool: crate::DbPool
             "step {step} (seed {seed}): sent {sent:?}, {arrived} arrived or changed, {went} went"
         );
     }
+}
+
+impl World {
+    /// `replica` says, with the last message it applied, the version of how
+    /// it maps each table of `versions`.
+    async fn says(&self, replica: Uuid, versions: &[(&str, &str)]) {
+        let last: i64 =
+            sqlx::query_scalar("SELECT last_sequence FROM sync.chains WHERE replica_id = $1")
+                .bind(replica)
+                .fetch_one(&self.pool)
+                .await
+                .expect("its chain");
+        let mut up = crate::testkit::confirmation(
+            &self.pool,
+            replica,
+            u64::try_from(last).expect("a sequence"),
+        )
+        .await;
+        up.versions = versions
+            .iter()
+            .map(|(table, version)| crate::envelope::TableVersion {
+                table: (*table).to_owned(),
+                version: (*version).to_owned(),
+            })
+            .collect();
+        crate::testkit::file(&self.pool, &self.codecs, &up, replica, &()).await;
+    }
+
+    /// Every replica says it maps `table` at `version`.
+    async fn all_say(&self, table: &str, version: &str) {
+        for replica in self.replicas.keys() {
+            self.says(*replica, &[(table, version)]).await;
+        }
+    }
+
+    /// The replicas of `partition`, in order.
+    async fn of(&self, partition: Uuid) -> Vec<Uuid> {
+        sqlx::query_scalar("SELECT id FROM fixture.t_replicas WHERE partition_id = $1 ORDER BY id")
+            .bind(partition)
+            .fetch_all(&self.pool)
+            .await
+            .expect("replicas")
+    }
+
+    /// The bytes the server sends now of `key` of `table`.
+    async fn now(&self, table: &str, key: &str) -> Vec<u8> {
+        let mut conn = self.pool.acquire().await.expect("a connection");
+        let planner = self.engine.only();
+        let i = planner.index(table).expect("declared");
+        let mut encoded = planner
+            .encode(&mut conn, &self.codecs, i, &[key.to_owned()], usize::MAX)
+            .await
+            .expect("encoded");
+        encoded.rows.remove(key).expect("a row")
+    }
+}
+
+/// 15. A replica of an earlier build — it maps a table at an earlier
+/// version than the server declares — is sent nothing of the table's
+/// refresh: it would read the rows otherwise. What it is sent meanwhile is
+/// marked so. Once it says it maps the table at the version declared, it
+/// alone is sent the rows whose bytes differ from what it was sent, and
+/// what it was sent meanwhile.
+#[sqlx::test(migrations = false)]
+async fn a_replica_of_an_earlier_version_is_refreshed_once_it_is_of_the_one_declared(
+    pool: crate::DbPool,
+) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![lists(), Codec::json::<Card>(None), wide_tags()],
+        )
+        .await;
+    world.settle().await;
+    for replica in world.replicas.keys().copied().collect::<Vec<_>>() {
+        world.says(replica, &[("tags", "")]).await;
+    }
+    world
+        .deploy(
+            "",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        world.settle().await,
+        Sent::default(),
+        "no replica of version 2 yet"
+    );
+    let partition = world.partitions[0];
+    world
+        .exec(&format!(
+            "UPDATE fixture.tags SET weight = weight + 50 \
+              WHERE partition_id = '{partition}' AND name = 'tag 2'"
+        ))
+        .await;
+    assert_eq!(
+        world.settle().await,
+        Sent {
+            upserts: 2,
+            ..Sent::default()
+        },
+        "a change goes as ever"
+    );
+    let lagged: i64 = world
+        .count("SELECT count(*) FROM sync.held WHERE relation = 'tags' AND lagged")
+        .await;
+    assert_eq!(lagged, 2, "marked: sent to replicas of version ''");
+    let [upgraded, behind] = world.of(partition).await[..] else {
+        panic!("two replicas")
+    };
+    world.says(upgraded, &[("tags", "2")]).await;
+    assert_eq!(
+        world.settle().await,
+        Sent {
+            upserts: 2,
+            ..Sent::default()
+        },
+        "to it alone: tag 4, heavy, and tag 2, sent while it was of ''"
+    );
+    let heavy: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id::text, name FROM fixture.tags WHERE partition_id = $1 AND weight >= 100",
+    )
+    .bind(partition)
+    .fetch_all(&world.pool)
+    .await
+    .unwrap();
+    for (key, name) in heavy {
+        let now = world.now("tags", &key).await;
+        let row = ("tags".to_owned(), key.clone());
+        assert_eq!(
+            world.replicas[&upgraded].rows[&row], now,
+            "{name}: as sent now"
+        );
+        // The one behind holds the change it was sent, and the rest as it
+        // was.
+        assert_eq!(
+            world.replicas[&behind].rows[&row] == now,
+            name == "tag 2",
+            "{name}"
+        );
+    }
+    let lagged: i64 = world
+        .count(&format!(
+            "SELECT count(*) FROM sync.held WHERE relation = 'tags' AND lagged \
+               AND replica_id = '{upgraded}'"
+        ))
+        .await;
+    assert_eq!(lagged, 0, "nothing it holds sent while it lagged");
+}
+
+/// The server's side of the world, as a host builds it: a build of the
+/// host's `schema` version, with `codecs`.
+async fn server(
+    world: &World,
+    codecs: Vec<Codec<()>>,
+    schema: u64,
+    allow_rollback: bool,
+) -> crate::run::server::Server<crate::run::server::Anyone, Wire> {
+    crate::run::server::Server::new(
+        world.pool.clone(),
+        vec![crate::plan::Audience::new("test", REPLICAS, codecs)],
+        Wire::new(1),
+        crate::run::server::Anyone::new(world.pool.clone()),
+        crate::run::server::Settings {
+            schema_version: schema,
+            allow_rollback,
+            ..crate::run::server::Settings::default()
+        },
+    )
+    .await
+    .expect("a server")
+}
+
+/// 16 and 17. Two builds side by side, during a deploy: the one of the
+/// earlier schema version does not run the relay once the later one ran
+/// it — no refresh back and forth — unless its host allows going back, and
+/// then it sends what its declaration makes arrive different, as any deploy.
+#[sqlx::test(migrations = false)]
+async fn a_build_of_an_earlier_schema_stands_by_unless_allowed_back(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![lists(), Codec::json::<Card>(None), wide_tags()],
+        )
+        .await;
+    world.settle().await;
+    let plain = || vec![lists(), Codec::json::<Card>(None), wide_tags()];
+    let shouting = || {
+        vec![
+            lists(),
+            Codec::json::<Card>(None),
+            Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+        ]
+    };
+    let refreshes = "SELECT count(*) FROM sync.notes WHERE kind = 'refresh'";
+    let before = world.count(refreshes).await;
+    let later = server(&world, shouting(), 2, false).await;
+    while later.pass_now().await.expect("a pass").unwrap_or_default() > 0 {}
+    assert_eq!(
+        world.count(refreshes).await,
+        before + 1,
+        "the later build's"
+    );
+    let earlier = server(&world, plain(), 1, false).await;
+    for _ in 0..3 {
+        assert_eq!(
+            earlier.pass_now().await.expect("asked"),
+            None,
+            "the earlier build stands by"
+        );
+        assert_eq!(later.pass_now().await.expect("a pass"), Some(0));
+    }
+    assert_eq!(
+        world.count(refreshes).await,
+        before + 1,
+        "no refresh back and forth"
+    );
+    let back = server(&world, plain(), 1, true).await;
+    while back.pass_now().await.expect("a pass").unwrap_or_default() > 0 {}
+    assert_eq!(
+        world.count(refreshes).await,
+        before + 2,
+        "going back refreshes what it writes"
+    );
+    let ran: Option<i64> = sqlx::query_scalar("SELECT schema_version FROM sync.version")
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(ran, Some(1));
+    // What every replica was sent is what the build that went back writes:
+    // the next refresh of its declaration would find nothing to send.
+    let stale: i64 = world
+        .count("SELECT count(*) FROM sync.notes WHERE kind = 'refresh' AND done_at IS NULL")
+        .await;
+    assert_eq!(stale, 0, "both refreshes done");
 }

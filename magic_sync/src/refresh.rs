@@ -182,11 +182,16 @@ pub(crate) async fn step<P: Sync + 'static>(
     // version was sent and planned again no way is compared as any: what
     // it is sent now is the row as it is.
     let stale = crate::plan::stale(crate::baseline::NEWEST);
-    let held: Vec<(Uuid, String, i64)> = sqlx::query_as(&format!(
-        "SELECT h.replica_id, h.row_key, h.sent_hash FROM sync.held h {replicas} \
+    // And only a replica that maps the table at the version declared: one
+    // of another would read the rows otherwise, and is sent them again once
+    // it says it is of this one.
+    let held: Vec<(Uuid, String, i64, bool)> = sqlx::query_as(&format!(
+        "SELECT h.replica_id, h.row_key, h.sent_hash, h.lagged FROM sync.held h {replicas} \
           WHERE h.relation = $1 AND h.row_key = ANY($5) AND h.sent_hash IS NOT NULL \
             AND NOT {refused} AND NOT ({stale} AND {PLANNED}) \
-            AND NOT {provisioning}",
+            AND NOT {provisioning} \
+            AND coalesce((SELECT a.version FROM sync.accepted a \
+                           WHERE a.replica_id = h.replica_id AND a.relation = h.relation), '') = $6",
         refused = crate::plan::REFUSED,
         provisioning = crate::baseline::PROVISIONING,
     ))
@@ -195,11 +200,12 @@ pub(crate) async fn step<P: Sync + 'static>(
     .bind(note.partition)
     .bind(note.replica)
     .bind(&keys)
+    .bind(planner.plans[i].version)
     .fetch_all(&mut *conn)
     .await?;
     let wanted: Vec<String> = held
         .iter()
-        .map(|(_, key, _)| key.clone())
+        .map(|(_, key, _, _)| key.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -217,9 +223,11 @@ pub(crate) async fn step<P: Sync + 'static>(
         .map(|(key, bytes)| (key.as_str(), crate::baseline::sent_hash(json, bytes)))
         .collect();
     let mut differ = (Vec::new(), Vec::new(), Vec::new());
-    for (replica, key, sent) in &held {
+    for (replica, key, sent, lagged) in &held {
         if let Some(now) = hashes.get(key.as_str()) {
-            if now != sent {
+            // Sent while the replica read the table otherwise: what it
+            // made of it is not what was sent.
+            if now != sent || *lagged {
                 differ.0.push(*replica);
                 differ.1.push(key.as_str());
                 differ.2.push(*now);

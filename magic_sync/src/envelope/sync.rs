@@ -175,6 +175,22 @@ pub struct Up {
     /// say, and is never taken for one that stopped.
     #[prost(uint64, tag = "13")]
     pub keepalive_ms: u64,
+    /// How the replica maps the rows of each table it holds from the server:
+    /// the version of each one's mapping (a label of the host's, empty when it
+    /// declares none), said with the last message it applied. The server sends
+    /// a table's rows again as written now only to a replica of the version it
+    /// declares: one of another is behind, or ahead. Absent: it did not say,
+    /// and what it said last stands.
+    #[prost(message, repeated, tag = "14")]
+    pub versions: ::prost::alloc::vec::Vec<TableVersion>,
+}
+/// The version of one table's mapping on a replica.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TableVersion {
+    #[prost(string, tag = "1")]
+    pub table: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub version: ::prost::alloc::string::String,
 }
 /// What a replica wrote that the server has not filed yet.
 #[derive(Clone, PartialEq, ::prost::Message)]

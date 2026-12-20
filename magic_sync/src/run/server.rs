@@ -202,6 +202,18 @@ pub struct Settings {
     /// zero; 5 000 by default, as measured ([Changing the schema without
     /// resending](https://rsansores.github.io/magic_sync/guide/schema-changes.html)).
     pub refresh_batch: NonZeroU32,
+    /// The host's version of its schema — the number of its last migration,
+    /// say — rising with every deploy that changes it. A relay of a lower
+    /// version than the one that last ran does not take the engine's lock:
+    /// during a deploy that runs two builds side by side, the earlier one
+    /// stands by rather than take turns with the later, each refreshing
+    /// what the other wrote. 0 by default.
+    pub schema_version: u64,
+    /// Whether this build may run the relay though the one that last ran
+    /// was of a later schema version: going back to an earlier build, on
+    /// purpose. What it then sends is what its declaration makes arrive
+    /// different, as any deploy's. Off by default.
+    pub allow_rollback: bool,
 }
 
 impl Default for Settings {
@@ -232,6 +244,8 @@ impl Default for Settings {
                 .ok()
                 .and_then(NonZeroU32::new)
                 .expect("not zero"),
+            schema_version: 0,
+            allow_rollback: false,
         }
     }
 }
@@ -718,6 +732,10 @@ impl<S: Senders, T: Transport> Server<S, T> {
         let Some(mut lock) = Lock::take(&self.pool, LOCK_KEY).await? else {
             return Ok(None);
         };
+        if !self.may_lead(&mut lock).await? {
+            lock.release(LOCK_KEY).await;
+            return Ok(None);
+        }
         let done = self.pass(&mut lock).await;
         lock.release(LOCK_KEY).await;
         done.map(Some)
@@ -863,9 +881,8 @@ impl<S: Senders, T: Transport> Server<S, T> {
                 Ok(done) => {
                     backoff = self.settings.backoff.first;
                     // The fingerprints of rows sent before the engine kept
-                    // them, a slice at a time after a pass — the first one
-                    // of a build that declares otherwise provisions its
-                    // replicas again first: nothing to do once taken.
+                    // them, a slice at a time after a pass: nothing to do
+                    // once taken.
                     let mut fingerprinted = 0;
                     if !fingerprinting_over && Instant::now() >= fingerprint_at {
                         let slice;
@@ -1059,12 +1076,52 @@ impl<S: Senders, T: Transport> Server<S, T> {
     async fn lock(&self) -> Lock {
         loop {
             match Lock::take(&self.pool, LOCK_KEY).await {
-                Ok(Some(lock)) => return lock,
+                Ok(Some(mut lock)) => match self.may_lead(&mut lock).await {
+                    Ok(true) => return lock,
+                    Ok(false) => lock.release(LOCK_KEY).await,
+                    Err(e) => {
+                        tracing::warn!("sync: the host's schema version could not be read: {e}");
+                        lock.release(LOCK_KEY).await;
+                    }
+                },
                 Ok(None) => tracing::debug!("sync: another process runs the relay — standing by"),
                 Err(e) => tracing::warn!("sync: the relay's lock could not be asked for: {e}"),
             }
             tokio::time::sleep(self.settings.standby).await;
         }
+    }
+
+    /// Whether this process may run the relay, holding `lock`: unless its
+    /// host's schema version is lower than the one of the relay that last
+    /// ran — a build of an earlier schema, during a deploy that runs two —
+    /// and its host does not allow going back. When it may, the version is
+    /// kept as the last one run with. A host that says none is of version 0.
+    async fn may_lead(&self, lock: &mut Lock) -> Result<bool, Error> {
+        let ours = i64::try_from(self.settings.schema_version).unwrap_or(i64::MAX);
+        let ran: Option<i64> = sqlx::query_scalar("SELECT schema_version FROM sync.version")
+            .fetch_one(&mut lock.conn)
+            .await?;
+        if let Some(ran) = ran.filter(|ran| ours < *ran) {
+            if !self.settings.allow_rollback {
+                tracing::warn!(
+                    ours,
+                    ran,
+                    "sync: the relay last ran with a later schema of the host's — this build \
+                     stands by (Settings::allow_rollback lets it go back)"
+                );
+                return Ok(false);
+            }
+            tracing::warn!(
+                ours,
+                ran,
+                "sync: going back to an earlier schema of the host's, as it allows"
+            );
+        }
+        sqlx::query("UPDATE sync.version SET schema_version = $1")
+            .bind(ours)
+            .execute(&mut lock.conn)
+            .await?;
+        Ok(true)
     }
 
     /// Plans the parked notes again and sends the quarantine again — once

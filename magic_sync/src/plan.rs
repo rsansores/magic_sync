@@ -2665,8 +2665,9 @@ impl Planner {
     /// nothing is sent it until it is live again. A replica live in another
     /// of the audiences `declared` is that one's until it lets it go; one
     /// recorded live in an audience no longer declared is taken as one that
-    /// arrived. When what places the audience's rows changed since the
-    /// engine last ran, every one of its live replicas is provisioned again.
+    /// arrived. When what places the audience's rows, or what a row
+    /// carries, changed since the engine last ran, what would arrive
+    /// different is noted ([`Planner::redeclared`]).
     /// One that arrived is sent to whatever its lifecycle was — held at a
     /// mark, suspended, forgotten ([`crate::lifecycle`]); one gone is
     /// forgotten, and so is one held whose row the relation no longer has,

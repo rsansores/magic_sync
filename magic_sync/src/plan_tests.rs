@@ -2561,7 +2561,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0xb0ed_c0e6_c5eb_ddf3,
         0x608a_d287_6f11_952d,
         0x829b_5572_d599_79c8,
-        0x5276_da5e_e852_a603,
+        0xb5ec_d48c_ec8a_e37e,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -2728,6 +2728,19 @@ async fn a_schema_of_version_8_is_upgraded_keeping_what_audiences_declared(pool:
             .await
             .expect("kept");
     assert_eq!(kept, ("a".to_owned(), "digest".to_owned(), None));
+    let (accepted, lagged, schema): (i64, i64, Option<i64>) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM sync.accepted), \
+                (SELECT count(*) FROM sync.held WHERE lagged), \
+                (SELECT schema_version FROM sync.version)",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .expect("the versions");
+    assert_eq!(
+        (accepted, lagged, schema),
+        (0, 0, None),
+        "no replica said a version, nothing sent behind one, no host's schema yet"
+    );
 }
 
 /// A database of version 6 is brought to 7 keeping what it records of its

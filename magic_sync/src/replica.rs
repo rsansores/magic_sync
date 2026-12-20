@@ -2819,6 +2819,17 @@ pub(crate) async fn outbox<P: Sync + 'static>(
         }
     }
     let main = lane == 0;
+    // How it maps each table it holds from the server, said with what it
+    // applied.
+    let versions: Vec<envelope::TableVersion> = codecs
+        .iter()
+        .filter(|c| c.table.mirror.sent_down())
+        .map(|c| envelope::TableVersion {
+            table: c.table.name.to_owned(),
+            version: c.table.version.to_owned(),
+        })
+        .collect();
+    let mut say_versions = false;
     let mut up = Up {
         protocol: envelope::PROTOCOL,
         keepalive_ms: u64::try_from(settings.keepalive_every.as_millis()).unwrap_or(u64::MAX),
@@ -2936,10 +2947,20 @@ pub(crate) async fn outbox<P: Sync + 'static>(
                 }
                 news = a.sequence > a.acknowledged;
                 if news || !up.digests.is_empty() || a.gap > 0 {
+                    // In the message now: no longer room kept for it.
+                    reserved = reserved
+                        .saturating_sub(framed(a.epoch.len()) + framed(a.mac.len()) + 3 * 11);
                     up.epoch = a.epoch;
                     up.sequence = u64::try_from(a.sequence).unwrap_or_default();
                     up.nonce = u64::try_from(a.nonce).unwrap_or_default();
                     up.mac = a.mac;
+                    // And with it, after the rows, the version of each
+                    // table's mapping: room kept for it.
+                    say_versions = true;
+                    reserved += versions
+                        .iter()
+                        .map(|v| framed(v.encoded_len()))
+                        .sum::<usize>();
                 }
             }
         }
@@ -2956,6 +2977,9 @@ pub(crate) async fn outbox<P: Sync + 'static>(
     let notes = unsent(conn, lanes, this, settings, items, skip, resend).await?;
     let gathered = gather(conn, codecs, notes, largest, budget).await?;
     up.tables = gathered.tables;
+    if say_versions {
+        up.versions = versions;
+    }
     let mut carried = 0;
     if !gathered.carried.is_empty() {
         // A random number, a fresh one on every send: no answer meant for

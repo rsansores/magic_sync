@@ -422,6 +422,7 @@ impl<S, T> core::marker::UnsafeUnpin for magic_sync::run::server::Server<S, T> w
 impl<S, T> !core::panic::unwind_safe::RefUnwindSafe for magic_sync::run::server::Server<S, T>
 impl<S, T> !core::panic::unwind_safe::UnwindSafe for magic_sync::run::server::Server<S, T>
 #[non_exhaustive] pub struct magic_sync::run::server::Settings
+pub magic_sync::run::server::Settings::allow_rollback: bool
 pub magic_sync::run::server::Settings::backoff: magic_sync::run::Backoff
 pub magic_sync::run::server::Settings::batch: core::num::nonzero::NonZeroU32
 pub magic_sync::run::server::Settings::behind_after: core::time::Duration
@@ -438,6 +439,7 @@ pub magic_sync::run::server::Settings::replica_backoff: magic_sync::run::Backoff
 pub magic_sync::run::server::Settings::retention_alarm: core::option::Option<core::num::nonzero::NonZeroU64>
 pub magic_sync::run::server::Settings::retry_every: core::time::Duration
 pub magic_sync::run::server::Settings::role: core::option::Option<alloc::string::String>
+pub magic_sync::run::server::Settings::schema_version: u64
 pub magic_sync::run::server::Settings::send_timeout: core::time::Duration
 pub magic_sync::run::server::Settings::silent_after_keepalives: core::num::nonzero::NonZeroU32
 pub magic_sync::run::server::Settings::standby: core::time::Duration

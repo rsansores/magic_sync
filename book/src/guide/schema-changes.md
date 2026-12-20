@@ -115,6 +115,42 @@ a replica restored from an older copy would take for its own — so there is
 none. Remove the call once the deploy ran: it allows the same change in
 every later one.
 
+## Replicas of another build
+
+A replica reads a row as its own build maps it. One of an earlier build
+ignores a field it does not know — a column added, a field the new mapping
+fills — and would hold less than the server records sending it. So each
+replica says, with what it applied, the version of each table's mapping it
+reads by ([the protocol, 5.2](../protocol.md#52-to-the-server-what-was-applied)):
+a `magic_sync` replica says what its codecs declare, the same list as the
+server's. A replica that says nothing is of the empty version.
+
+- A refresh goes only to the replicas of the version the server declares.
+  One of another is sent nothing of it, and keeps the fingerprints of what
+  it was sent.
+- A change sent meanwhile to a replica of another version goes as ever, and
+  is marked (`sync.held.lagged`): the replica may have read it otherwise.
+- Once the replica says it maps the table at the version declared — its
+  build updated — that table is refreshed for it alone: the rows whose bytes
+  differ from what it was sent, and the ones marked.
+
+So the order of a deploy does not matter for what each replica ends up
+holding: update the replicas first, and the server's refresh finds them of
+its version; update the server first, and each replica is sent the
+difference as it catches up.
+
+## Two builds at once
+
+A deploy that runs the old build and the new side by side, for a while,
+must not let them take turns running the relay: each would find the other's
+declaration and refresh what the other just wrote. Give each build your
+schema's version — the number of your last migration, say —
+in [`Settings::schema_version`]: a relay of a lower version than the one
+that last ran stands by, and leaves the lock to the later build. Going back
+to an earlier build on purpose is [`Settings::allow_rollback`]: it runs the
+relay, and sends what its declaration makes arrive different, as any
+deploy.
+
 ## Mappings and their bytes
 
 The server sees a column added and a codec of another message; it cannot
@@ -183,3 +219,5 @@ adds a comparison and, when it differs, a row to send — is where a smaller
 `refresh_batch` pays.
 
 [`Settings::refresh_batch`]: server.md
+[`Settings::schema_version`]: server.md
+[`Settings::allow_rollback`]: server.md
