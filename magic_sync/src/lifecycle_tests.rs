@@ -936,3 +936,86 @@ async fn digests_of_a_forgotten_replica_are_not_compared(pool: crate::DbPool) {
         0
     );
 }
+
+/// A replica sent nothing by an operator's word — suspended, or forgotten
+/// while the host counts it live — is never called synced: what it lacks
+/// waits for it to resume.
+#[sqlx::test(migrations = false)]
+async fn a_replica_sent_nothing_is_never_synced(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, b] = world.replicas;
+    let wire = Fake::default();
+    world.settle_all(&wire).await;
+    world.suspend(Scope::Replicas(&[a])).await;
+    world.forget(Scope::Replicas(&[b])).await;
+    world.item("one").await;
+    world.settle_all(&wire).await;
+    let overview = world.overview(Scope::All).await;
+    for replica in [a, b] {
+        let state = overview
+            .replicas
+            .first
+            .iter()
+            .find(|r| r.replica == replica)
+            .expect("listed")
+            .state;
+        assert_eq!(state, ReplicaState::CatchingUp);
+    }
+    assert_eq!(overview.states.synced, 0);
+}
+
+/// A replica forgotten while a filing of it is under way lets go of what
+/// that filing recorded too.
+#[sqlx::test(migrations = false)]
+async fn a_replica_forgotten_during_a_filing_holds_nothing_after_it(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    world.settle_all(&Fake::default()).await;
+    // As a filing of it takes its row, and records a row held.
+    let mut filing = world.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM sync.replicas WHERE replica_id = $1 FOR UPDATE")
+        .bind(a)
+        .execute(&mut *filing)
+        .await
+        .unwrap();
+    let forgetting = {
+        let engine = world.engine.clone();
+        let pool = world.pool.clone();
+        tokio::spawn(async move {
+            let mut conn = pool.acquire().await.unwrap();
+            engine
+                .forget(&mut conn, Scope::Replicas(&[a]))
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    sqlx::query(
+        "INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence, refused) \
+         VALUES ($1, 'items', 'refused', 0, 1, 1)",
+    )
+    .bind(a)
+    .execute(&mut *filing)
+    .await
+    .unwrap();
+    filing.commit().await.unwrap();
+    assert_eq!(forgetting.await.unwrap(), [a]);
+    assert_eq!(world.held(a).await, 0);
+}
+
+/// A replica held for an audience no longer declared is forgotten, as a
+/// live one of it is.
+#[sqlx::test(migrations = false)]
+async fn a_replica_held_for_an_audience_no_longer_declared_is_forgotten(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let c = world.newcomer().await;
+    world.hold(c, world.mark().await).await;
+    sqlx::query("UPDATE sync.replicas SET audience = 'kiosks' WHERE replica_id = $1")
+        .bind(c)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.pass(&Fake::default()).await;
+    assert_eq!(world.lifecycle(c).await, Lifecycle::Forgotten);
+    assert_eq!(world.retained(c).await, None);
+}

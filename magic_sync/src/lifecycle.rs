@@ -313,8 +313,9 @@ impl Engine {
     }
 
     /// Holds `replica`, of `partition`, at `mark`, in the caller's
-    /// transaction — any, however long: no pass plans for a replica not
-    /// live, so none waits for it: it has the partition as of the mark, and is not live
+    /// transaction — any: no pass plans for a replica not live, so none
+    /// waits for it — committed within `Settings::prune_after` of the mark
+    /// (see [`Engine::mark`]): it has the partition as of the mark, and is not live
     /// yet — written by a bulk load, say. It is sent nothing, and the
     /// notes of its partition written after the mark are kept for it, however
     /// long it waits, until the host makes it live, which provisions it,
@@ -504,17 +505,15 @@ impl Engine {
         let (all, partition, ids, audience) = self.scope(scope)?;
         let mut tx = changing(conn).await?;
         let conn: &mut Conn = &mut tx;
+        // The replicas' rows first, each waiting for a filing of it under
+        // way; then what is kept of them, each in a statement — a snapshot —
+        // of its own, after: what that filing recorded goes too.
         let forgotten: Vec<Uuid> = sqlx::query_scalar(&format!(
-            "WITH f AS (UPDATE sync.replicas r SET lifecycle = 'forgotten', mark = NULL, \
-                               lifecycle_at = clock_timestamp(), \
-                               partition_id = CASE WHEN r.live THEN r.partition_id END \
-                         WHERE r.lifecycle <> 'forgotten' AND {IN_SCOPE} \
-                         RETURNING r.replica_id), \
-                  held AS (DELETE FROM sync.held h USING f WHERE h.replica_id = f.replica_id), \
-                  untaken AS (DELETE FROM sync.gone t USING f WHERE t.replica_id = f.replica_id), \
-                  dropped AS (DELETE FROM sync.outbox o USING f WHERE o.replica_id = f.replica_id), \
-                  unchained AS (DELETE FROM sync.chains c USING f WHERE c.replica_id = f.replica_id) \
-             SELECT replica_id FROM f"
+            "UPDATE sync.replicas r SET lifecycle = 'forgotten', mark = NULL, \
+                    lifecycle_at = clock_timestamp(), \
+                    partition_id = CASE WHEN r.live THEN r.partition_id END \
+              WHERE r.lifecycle <> 'forgotten' AND {IN_SCOPE} \
+              RETURNING r.replica_id"
         ))
         .bind(all)
         .bind(partition)
@@ -522,6 +521,14 @@ impl Engine {
         .bind(audience)
         .fetch_all(&mut *conn)
         .await?;
+        for table in ["held", "gone", "outbox", "chains"] {
+            sqlx::query(&format!(
+                "DELETE FROM sync.{table} WHERE replica_id = ANY($1)"
+            ))
+            .bind(&forgotten)
+            .execute(&mut *conn)
+            .await?;
+        }
         tx.commit().await?;
         Ok(sorted(forgotten))
     }

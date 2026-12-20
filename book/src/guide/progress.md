@@ -53,9 +53,9 @@ reader's clock.
 Beside its state, each replica's `lifecycle` says where it is in its life
 on the server ([Provisioning a replica](provisioning.md#holding-suspending-and-forgetting-a-replica)):
 `provisioning` until it confirms its snapshot, `running`, `suspended` — sent
-nothing since `marked_at`, its state still judged, so changes owed to it
-keep it catching up — or `forgotten` while you still count it live; with
-`lifecycle_since`, since when.
+nothing since `marked_at` — or `forgotten` while you still count it live;
+with `lifecycle_since`, since when. One suspended or forgotten is catching
+up, never synced: what it lacks waits for it to resume.
 
 A replica is waiting for a fix (`AwaitingFix`) only for what is its own: a
 row set aside for it, an upload of its that waits in the inbox, a change of it

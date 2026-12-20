@@ -97,7 +97,10 @@ contract 2 (unchanged: fields, a type and an answer added).
   `Settings::retention_alarm` bytes (none by default) its `alarm` is set and
   the watch logs it. A replica's overview says its `lifecycle`,
   `lifecycle_since` and `marked_at`; a status lists a suspended replica, and
-  counts what it should hold, as it does every live one.
+  counts what it should hold, as it does every live one — catching up,
+  never synced, as one forgotten while the host counts it live. A replica
+  held for an audience no longer declared is forgotten, as a live one of it
+  is.
   **Behaviour:** a replica a host moves to another partition, or makes live,
   is provisioned whatever its lifecycle — a suspended one so moved too.
   Server schema step 8: `sync.notes.xact` (the notes before it take the

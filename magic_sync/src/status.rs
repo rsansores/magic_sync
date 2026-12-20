@@ -328,7 +328,9 @@ pub enum ReplicaState {
     /// cannot go as they are; rows that flow are not waiting — or held back: by a
     /// change the planner set aside that may concern it, or by the replica,
     /// a row of its own it deleted that waits to be sent again — or a wish
-    /// of its settings it has not answered yet.
+    /// of its settings it has not answered yet; or it is sent nothing,
+    /// suspended or forgotten (its `lifecycle`), and the changes it lacks
+    /// wait for it to resume.
     CatchingUp,
     /// It holds what it should, and the server has filed everything it last
     /// said it wrote.
@@ -1995,7 +1997,16 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|b| b.tables.iter().any(|t| t.waits));
                 let awaiting_fix = r.awaiting + r.unfiled + notes.own_parked;
-                let on_its_way = notes.pending > 0
+                let lifecycle = r
+                    .lifecycle
+                    .as_deref()
+                    .and_then(Lifecycle::of)
+                    .unwrap_or(Lifecycle::Forgotten);
+                // Sent nothing, by an operator's word: what it lacks the
+                // engine no longer counts, and it is never synced.
+                let held_back = matches!(lifecycle, Lifecycle::Suspended | Lifecycle::Forgotten);
+                let on_its_way = held_back
+                    || notes.pending > 0
                     || notes.parked > 0
                     || r.unconfirmed
                     || behind
@@ -2010,11 +2021,7 @@ impl Engine {
                         .get(&r.replica)
                         .map_or_else(String::new, |&a| self.audiences[a].name.to_owned()),
                     state,
-                    lifecycle: r
-                        .lifecycle
-                        .as_deref()
-                        .and_then(Lifecycle::of)
-                        .unwrap_or(Lifecycle::Forgotten),
+                    lifecycle,
                     lifecycle_since: r.lifecycle_at.unwrap_or(now),
                     marked_at: r.marked_at,
                     pending: notes.pending,

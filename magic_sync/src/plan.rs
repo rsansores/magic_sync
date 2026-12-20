@@ -1700,11 +1700,13 @@ impl Engine {
         }
         // A replica no audience took — of an audience no longer declared,
         // or seen before there were audiences and live in none now — is
-        // forgotten, as one no longer live is; and so is what the engine
-        // kept of an audience no longer declared.
+        // forgotten, as one no longer live is, and so is one held for an
+        // audience no longer declared; and so is what the engine kept of an
+        // audience no longer declared.
         sqlx::query(
             "WITH gone AS (SELECT replica_id FROM sync.replicas \
-                            WHERE live AND (audience IS NULL OR audience <> ALL($1))), \
+                            WHERE (live OR lifecycle = 'pending') \
+                              AND (audience IS NULL OR audience <> ALL($1))), \
                   forgotten AS (DELETE FROM sync.held h USING gone g WHERE h.replica_id = g.replica_id), \
                   untaken AS (DELETE FROM sync.gone t USING gone g WHERE t.replica_id = g.replica_id), \
                   dropped AS (DELETE FROM sync.outbox o USING gone g WHERE o.replica_id = g.replica_id), \
