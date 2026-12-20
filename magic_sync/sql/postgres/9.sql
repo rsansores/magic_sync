@@ -63,8 +63,13 @@ CREATE TABLE sync.accepted (
     relation   TEXT        NOT NULL,
     version    TEXT        NOT NULL,
     said_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    pending    BOOLEAN     NOT NULL DEFAULT false,
     PRIMARY KEY (replica_id, relation)
 );
+
+COMMENT ON COLUMN sync.accepted.pending IS
+    'The version changed since the relay last looked: the relay — of whatever build filed it — '
+    'refreshes the table for the replica if it is the version it declares.';
 
 COMMENT ON TABLE sync.accepted IS
     'The version of each table''s mapping each replica said it maps rows by, last it said: '

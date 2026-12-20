@@ -1409,6 +1409,10 @@ async fn whatever_a_replica_sends_up_the_server_never_stops_on_it(pool: PgPool) 
             "step {step}"
         );
         assert!(
+            count(&pool, "SELECT coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM sync.notes WHERE done_at IS NULL AND kind = 'refresh' GROUP BY replica_id, relation) c").await <= 1,
+            "step {step}: one refresh per replica and table at most"
+        );
+        assert!(
             count(&pool, "SELECT coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM sync.notes WHERE done_at IS NULL AND kind = 'resync' GROUP BY replica_id) c").await <= 1,
             "step {step}: one provisioning per replica at most"
         );

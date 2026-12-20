@@ -80,7 +80,7 @@ The step also adds `sync.notes.audience` and the note kinds `refresh`,
 `sync.accepted`, what each replica says of the version of each table's
 mapping; `sync.held.lagged`; and `sync.version.schema_version`, your
 schema's version the relay last ran with. A role granted table by table
-needs `SELECT`, `INSERT` and `UPDATE` on `sync.accepted`.
+needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `sync.accepted`.
 
 A replica of 0.9.0 says, with what it applied, the version of each
 table's mapping ([Changing the schema without

@@ -721,7 +721,9 @@ impl<S: Senders, T: Transport> Server<S, T> {
 
     /// One pass now, as the relay, for a host's tests or a tool: how many
     /// notes it planned and messages it sent, or `None` when another
-    /// process runs the relay. It compares no digests: that is
+    /// process runs the relay — or the one that last ran it was of a later
+    /// schema version than this one's ([`Settings::schema_version`]), and
+    /// going back is not allowed. It compares no digests: that is
     /// [`compare_now`](Self::compare_now).
     ///
     /// # Errors
@@ -1098,8 +1100,10 @@ impl<S: Senders, T: Transport> Server<S, T> {
     /// kept as the last one run with. A host that says none is of version 0.
     async fn may_lead(&self, lock: &mut Lock) -> Result<bool, Error> {
         let ours = i64::try_from(self.settings.schema_version).unwrap_or(i64::MAX);
+        // As the engine's role, as every statement of the relay's.
+        let mut tx = lock.fenced("BEGIN", self.settings.role.as_deref()).await?;
         let ran: Option<i64> = sqlx::query_scalar("SELECT schema_version FROM sync.version")
-            .fetch_one(&mut lock.conn)
+            .fetch_one(&mut *tx)
             .await?;
         if let Some(ran) = ran.filter(|ran| ours < *ran) {
             if !self.settings.allow_rollback {
@@ -1119,8 +1123,9 @@ impl<S: Senders, T: Transport> Server<S, T> {
         }
         sqlx::query("UPDATE sync.version SET schema_version = $1")
             .bind(ours)
-            .execute(&mut lock.conn)
+            .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
         Ok(true)
     }
 

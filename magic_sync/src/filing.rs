@@ -511,16 +511,23 @@ async fn said<P: Sync + 'static>(
         backlog(conn, sender, told).await?;
     }
     if !upload.versions.is_empty() {
-        versions(conn, codecs, sender, &upload.versions).await?;
+        // Apart, as the digests: versions that cannot be kept hold back
+        // nothing else the upload says.
+        crate::row::savepoint(conn).await?;
+        let kept = versions(conn, codecs, sender, &upload.versions).await;
+        if let Err(e) = crate::row::released(conn, kept).await? {
+            tracing::error!(%sender, "sync: a replica's versions could not be kept — left out: {e}");
+        }
     }
     Ok(())
 }
 
-/// What a replica says of the version of each table's mapping, kept; and
-/// for each table it now maps at the version `codecs` declare, having
-/// mapped it at another, a refresh of that table for it alone: what it was
-/// sent while it read rows otherwise, and every row whose bytes differ
-/// from what it was sent, go again. A table it does not say is as it was.
+/// What a replica says of the version of each table's mapping — of the
+/// tables `codecs` send down — kept, each one changed (from the empty one,
+/// the first time) marked for the relay
+/// to look at ([`crate::plan::Engine::caught_up`]): the relay, of whatever
+/// build files this, judges by what it declares. A table it does not say is
+/// as it was.
 async fn versions<P: Sync + 'static>(
     conn: &mut Conn,
     codecs: &[Codec<P>],
@@ -529,51 +536,24 @@ async fn versions<P: Sync + 'static>(
 ) -> Result<(), Error> {
     let (tables, versions): (Vec<&str>, Vec<&str>) = said
         .iter()
+        .filter(|v| {
+            codecs
+                .iter()
+                .any(|c| c.table.mirror.sent_down() && c.table.name == v.table)
+        })
         .map(|v| (v.table.as_str(), v.version.as_str()))
         .unzip();
-    // Each table with the version it said before (none: the empty one), as
-    // it is kept now.
-    let changed: Vec<(String, String)> = sqlx::query_as(
-        "WITH said AS (SELECT DISTINCT ON (t) t, v FROM unnest($2::text[], $3::text[]) AS s(t, v) \
-                         ORDER BY t), \
-              before AS (SELECT s.t, s.v, coalesce(a.version, '') AS was FROM said s \
-                           LEFT JOIN sync.accepted a ON a.replica_id = $1 AND a.relation = s.t), \
-              kept AS (INSERT INTO sync.accepted (replica_id, relation, version) \
-                       SELECT $1, t, v FROM said \
-                       ON CONFLICT (replica_id, relation) DO UPDATE SET version = EXCLUDED.version, \
-                         said_at = now() \
-                        WHERE sync.accepted.version <> EXCLUDED.version) \
-         SELECT t, v FROM before WHERE v <> was",
+    sqlx::query(
+        "INSERT INTO sync.accepted (replica_id, relation, version, pending) \
+         SELECT DISTINCT ON (t) $1, t, v, v <> '' FROM unnest($2::text[], $3::text[]) AS s(t, v) \
+          ORDER BY t \
+         ON CONFLICT (replica_id, relation) DO UPDATE SET version = EXCLUDED.version, \
+           said_at = now(), pending = true \
+          WHERE sync.accepted.version <> EXCLUDED.version",
     )
     .bind(sender)
     .bind(&tables)
     .bind(&versions)
-    .fetch_all(&mut *conn)
-    .await?;
-    let caught_up: Vec<&str> = changed
-        .iter()
-        .filter(|(table, version)| {
-            codecs
-                .iter()
-                .any(|c| c.table.name == table && c.table.version == version.as_str())
-        })
-        .map(|(table, _)| table.as_str())
-        .collect();
-    if caught_up.is_empty() {
-        return Ok(());
-    }
-    // One under way for it begins again.
-    sqlx::query(
-        "WITH r AS (SELECT audience FROM sync.replicas WHERE replica_id = $1 AND live), \
-              ended AS (UPDATE sync.notes SET done_at = now() \
-                         WHERE kind = 'refresh' AND replica_id = $1 AND relation = ANY($2) \
-                           AND done_at IS NULL) \
-         INSERT INTO sync.notes (kind, relation, audience, replica_id) \
-         SELECT 'refresh', t, r.audience, $1 FROM r, unnest($2::text[]) AS t \
-          WHERE r.audience IS NOT NULL",
-    )
-    .bind(sender)
-    .bind(&caught_up)
     .execute(&mut *conn)
     .await?;
     Ok(())

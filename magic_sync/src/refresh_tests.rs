@@ -2099,3 +2099,111 @@ async fn a_build_of_an_earlier_schema_stands_by_unless_allowed_back(pool: crate:
         .await;
     assert_eq!(stale, 0, "both refreshes done");
 }
+
+/// A version said in an upload a process of another build files — one that
+/// declares another, during a deploy that runs two — is judged by the relay,
+/// by what it declares: the replica caught up is refreshed all the same.
+#[sqlx::test(migrations = false)]
+async fn a_version_filed_by_another_build_is_judged_by_the_relay(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let replica = *world.replicas.keys().next().expect("a replica");
+    // Filed by the earlier build, which declares no version.
+    let earlier = crate::wish::with_wishes(vec![lists(), Codec::json::<Card>(None), wide_tags()])
+        .expect("the codecs");
+    let current = std::mem::replace(&mut world.codecs, earlier);
+    world.says(replica, &[("tags", "2")]).await;
+    world.codecs = current;
+    world.pass().await;
+    let refreshed: i64 = world
+        .count(&format!(
+            "SELECT count(*) FROM sync.notes WHERE kind = 'refresh' AND replica_id = '{replica}'"
+        ))
+        .await;
+    assert_eq!(refreshed, 1, "the relay refreshes it");
+}
+
+/// A version a replica says that cannot be kept — a text the database
+/// refuses — holds back nothing else its message says: what it applied is
+/// recorded.
+#[sqlx::test(migrations = false)]
+async fn a_version_that_cannot_be_kept_holds_back_what_was_applied(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let replica = *world.replicas.keys().next().expect("a replica");
+    sqlx::query("UPDATE sync.replicas SET applied_sequence = NULL WHERE replica_id = $1")
+        .bind(replica)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.says(replica, &[("tags", "\0")]).await;
+    let applied: Option<i64> =
+        sqlx::query_scalar("SELECT applied_sequence FROM sync.replicas WHERE replica_id = $1")
+            .bind(replica)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    assert!(applied.is_some(), "what it applied is recorded");
+}
+
+/// The relay's look at the host's schema version is the engine's, as the
+/// engine's role: a login that may not read where it is kept itself,
+/// running as a role that may, runs the relay.
+#[sqlx::test(migrations = false)]
+async fn the_schema_version_is_read_as_the_engines_role(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let suffix = Uuid::now_v7().simple();
+    let (owner, login) = (
+        format!("sync_owner_{suffix}"),
+        format!("sync_login_{suffix}"),
+    );
+    world
+        .exec(&format!(
+            "CREATE ROLE {owner} NOLOGIN SUPERUSER; \
+             CREATE ROLE {login} LOGIN NOINHERIT PASSWORD 'login'; \
+             GRANT {owner} TO {login}; \
+             GRANT USAGE ON SCHEMA sync TO {login}; \
+             GRANT ALL ON ALL TABLES IN SCHEMA sync TO {login}; \
+             GRANT ALL ON ALL SEQUENCES IN SCHEMA sync TO {login}; \
+             REVOKE ALL ON sync.version FROM {login};"
+        ))
+        .await;
+    let options = (*world.pool.connect_options())
+        .clone()
+        .username(&login)
+        .password("login")
+        .statement_cache_capacity(0);
+    let as_login = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .expect("a pool of the login");
+    let server = crate::run::server::Server::new(
+        as_login.clone(),
+        vec![crate::plan::Audience::new("test", REPLICAS, first())],
+        Wire::new(1),
+        crate::run::server::Anyone::new(as_login.clone()),
+        crate::run::server::Settings {
+            role: Some(owner.clone()),
+            ..crate::run::server::Settings::default()
+        },
+    )
+    .await
+    .expect("a server");
+    assert!(server.pass_now().await.expect("a pass").is_some());
+    as_login.close().await;
+    world
+        .exec(&format!(
+            "DROP OWNED BY {login}; DROP ROLE {login}; DROP ROLE {owner};"
+        ))
+        .await;
+}

@@ -1891,6 +1891,7 @@ impl Engine {
                   untaken AS (DELETE FROM sync.gone t USING gone g WHERE t.replica_id = g.replica_id), \
                   dropped AS (DELETE FROM sync.outbox o USING gone g WHERE o.replica_id = g.replica_id), \
                   unchained AS (DELETE FROM sync.chains c USING gone g WHERE c.replica_id = g.replica_id), \
+                  unsaid AS (DELETE FROM sync.accepted a USING gone g WHERE a.replica_id = g.replica_id), \
                   undeclared AS (DELETE FROM sync.audiences WHERE name <> ALL($1)), \
                   legacy AS (UPDATE sync.version SET declared = NULL WHERE declared IS NOT NULL) \
              UPDATE sync.replicas r SET live = false, partition_id = NULL, \
@@ -1940,6 +1941,54 @@ impl Engine {
         .bind(&tables)
         .execute(&mut *conn)
         .await?;
+        self.caught_up(conn).await
+    }
+
+    /// Refreshes each table for each live replica that said, since the
+    /// relay last looked, it maps the table at the version its audience
+    /// declares — having mapped it at another: what it was sent while it
+    /// read the table otherwise, and every row whose bytes differ from what
+    /// it was sent, go again, to it alone. A version said by an upload a
+    /// process of another build filed is judged here, by what this one
+    /// declares.
+    pub(crate) async fn caught_up(&self, conn: &mut Conn) -> Result<(), Error> {
+        for planner in &self.audiences {
+            let said: Vec<(Uuid, String, String)> = sqlx::query_as(
+                "UPDATE sync.accepted a SET pending = false FROM sync.replicas r \
+                  WHERE a.pending AND r.replica_id = a.replica_id AND r.live \
+                    AND r.audience = $1 \
+                 RETURNING a.replica_id, a.relation, a.version",
+            )
+            .bind(planner.name)
+            .fetch_all(&mut *conn)
+            .await?;
+            let (replicas, tables): (Vec<Uuid>, Vec<&str>) = said
+                .iter()
+                .filter(|(_, table, version)| {
+                    planner
+                        .index(table)
+                        .is_some_and(|i| planner.plans[i].version == version.as_str())
+                })
+                .map(|(replica, table, _)| (*replica, table.as_str()))
+                .unzip();
+            if replicas.is_empty() {
+                continue;
+            }
+            // One under way for it begins again.
+            sqlx::query(
+                "WITH c AS (SELECT * FROM unnest($1::uuid[], $2::text[]) AS c(r, t)), \
+                      ended AS (UPDATE sync.notes n SET done_at = now() FROM c \
+                                 WHERE n.kind = 'refresh' AND n.replica_id = c.r \
+                                   AND n.relation = c.t AND n.done_at IS NULL) \
+                 INSERT INTO sync.notes (kind, relation, audience, replica_id) \
+                 SELECT 'refresh', c.t, $3, c.r FROM c",
+            )
+            .bind(&replicas)
+            .bind(&tables)
+            .bind(planner.name)
+            .execute(&mut *conn)
+            .await?;
+        }
         Ok(())
     }
 
@@ -2708,6 +2757,7 @@ impl Planner {
              untaken AS (DELETE FROM sync.gone t USING gone g WHERE t.replica_id = g.replica_id), \
              dropped AS (DELETE FROM sync.outbox o USING gone g WHERE o.replica_id = g.replica_id), \
              unchained AS (DELETE FROM sync.chains c USING gone g WHERE c.replica_id = g.replica_id), \
+             unsaid AS (DELETE FROM sync.accepted a USING gone g WHERE a.replica_id = g.replica_id), \
              claimed AS (UPDATE sync.replicas r SET audience = {name} FROM seen s \
                           WHERE r.replica_id = s.replica_id AND r.audience IS NULL \
                             AND s.replica_id NOT IN (SELECT id FROM arrived) \

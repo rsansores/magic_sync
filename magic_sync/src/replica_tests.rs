@@ -6145,3 +6145,64 @@ mod wishes;
 
 #[path = "replica_status_tests.rs"]
 mod status_of;
+
+/// What the replica applied, what it refused and the version of each
+/// table's mapping go on its main lane together only while they fit the
+/// transport: the versions, said again with the next message, wait rather
+/// than make one larger than it takes.
+#[sqlx::test(migrations = false)]
+async fn the_versions_go_only_where_they_fit(pool: SqlitePool) {
+    let bytes = ENVELOPE_ROOM + 1;
+    let mut said = (0, 0);
+    for refused in 40..80 {
+        let settings = Settings {
+            outbox: Outbox {
+                limits: Limits::new(500, bytes).unwrap(),
+                ..Outbox::default()
+            },
+            ..Settings::default()
+        };
+        // A database of its own for each.
+        let file = std::env::temp_dir().join(format!("magic_sync_versions_{}.db", Uuid::now_v7()));
+        let pool = SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&file)
+                .create_if_missing(true),
+        )
+        .await
+        .expect("a database");
+        // Versions of a long label, which the room kept for what was
+        // applied does not cover.
+        const LONG: &str = "a version whose label is longer than the room a message keeps \
+                            for the last message applied, so that a message full of what the \
+                            replica refused has no room left for it";
+        let codecs = codecs().into_iter().map(|c| c.version(LONG)).collect();
+        let w = world_of(pool, TABLES, settings, codecs).await;
+        let broken: Vec<(WireKey, Vec<u8>)> = (0..refused)
+            .map(|_| (key(&[&Uuid::now_v7().to_string()]), vec![0xff]))
+            .collect();
+        w.receive(&down(1, "", vec![upserts("items", broken)]))
+            .await;
+        while let Some(up) = w.up(0, false).await {
+            assert!(
+                up.encoded_len() <= bytes,
+                "{} bytes in a message of {bytes}: {} refused, {} versions",
+                up.encoded_len(),
+                up.rejected.len(),
+                up.versions.len()
+            );
+            if up.sequence > 0 {
+                if up.versions.is_empty() {
+                    said.0 += 1;
+                } else {
+                    said.1 += 1;
+                }
+                break;
+            }
+        }
+        drop(w);
+        let _ = std::fs::remove_file(&file);
+    }
+    assert!(said.0 > 0 && said.1 > 0, "with and without room: {said:?}");
+    drop(pool);
+}

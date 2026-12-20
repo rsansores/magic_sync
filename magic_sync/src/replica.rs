@@ -2955,12 +2955,13 @@ pub(crate) async fn outbox<P: Sync + 'static>(
                     up.nonce = u64::try_from(a.nonce).unwrap_or_default();
                     up.mac = a.mac;
                     // And with it, after the rows, the version of each
-                    // table's mapping: room kept for it.
-                    say_versions = true;
-                    reserved += versions
-                        .iter()
-                        .map(|v| framed(v.encoded_len()))
-                        .sum::<usize>();
+                    // table's mapping, when it fits beside what the message
+                    // carries already — it is said again with the next.
+                    let said: usize = versions.iter().map(|v| framed(v.encoded_len())).sum();
+                    if up.encoded_len() + reserved + said <= limit {
+                        say_versions = true;
+                        reserved += said;
+                    }
                 }
             }
         }
