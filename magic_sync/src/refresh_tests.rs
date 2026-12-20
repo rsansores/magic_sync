@@ -746,7 +746,9 @@ impl World {
 /// Settles after a deploy, cut once mid-way — after a pass, one that
 /// records and never commits — and with an edit made between two batches,
 /// which arrives as it ended; answers what travelled, the edit's row
-/// included (once per replica of its partition: 2).
+/// included (once per replica of its partition: 2). The card edited is the
+/// tenth, whose code no deploy writes otherwise: its keys are random, and
+/// one the deploy sends anyway would travel once, not twice.
 async fn refreshed(world: &mut World) -> Sent {
     let before = world.sent;
     world.pass().await;
@@ -763,7 +765,7 @@ async fn refreshed(world: &mut World) -> Sent {
         .exec(&format!(
             "UPDATE fixture.cards SET title = 'edited' \
               WHERE id = (SELECT id FROM fixture.cards WHERE partition_id = '{partition}' \
-                           ORDER BY id DESC LIMIT 1)"
+                           ORDER BY title IN ('card 10', 'edited') DESC, id LIMIT 1)"
         ))
         .await;
     world.settle().await;
