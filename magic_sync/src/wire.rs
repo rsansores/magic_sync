@@ -868,7 +868,10 @@ pub(crate) fn json_encode<R: serde::Serialize>(
     else {
         return Err(misuse("serde does not write the row as an object".into()));
     };
-    let mut out = serde_json::Map::new();
+    // By name, whatever the order of the columns — and whatever order a
+    // map of serde_json's keeps, which a build that enables its
+    // `preserve_order` makes the order they are inserted in.
+    let mut out: std::collections::BTreeMap<&str, Value> = std::collections::BTreeMap::new();
     for column in columns {
         let value = fields.remove(column.field).ok_or_else(|| {
             misuse(format!(
@@ -881,11 +884,9 @@ pub(crate) fn json_encode<R: serde::Serialize>(
             (_, Value::Null) => continue,
             (_, value) => value,
         };
-        out.insert(column.name.to_owned(), value);
+        out.insert(column.name, value);
     }
-    // A map of serde_json's keeps its keys in order: the object is written
-    // by name, whatever the order of the columns.
-    serde_json::to_vec(&Value::Object(out)).map_err(|e| misuse(e.to_string()))
+    serde_json::to_vec(&out).map_err(|e| misuse(e.to_string()))
 }
 
 /// A row [`json_encode`] wrote, read back: a column that is not there is
@@ -1432,6 +1433,23 @@ mod tests {
             row,
             "a null spelled out reads as one left out"
         );
+        // The canonical form is the bytes, whatever order a map of
+        // serde_json's keeps in this build (`preserve_order`).
+        let members: std::collections::BTreeMap<String, &serde_json::value::RawValue> =
+            serde_json::from_slice(&bytes).unwrap();
+        let canonical = format!(
+            "{{{}}}",
+            members
+                .iter()
+                .map(|(name, value)| format!(
+                    "{}:{}",
+                    serde_json::to_string(name).unwrap(),
+                    value.get()
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert_eq!(String::from_utf8(bytes.clone()).unwrap(), canonical);
         #[cfg(feature = "postgres")]
         {
             assert_eq!(
