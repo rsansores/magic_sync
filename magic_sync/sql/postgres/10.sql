@@ -58,16 +58,20 @@ COMMENT ON TABLE sync.bulk_holders IS
     'The replicas a host said have what a load writes, besides what the engine sends them: '
     'held at its mark when they were not live yet.';
 
+-- No key: each transaction of a load records its own rows, so that pages
+-- side by side never wait for one another's uncommitted ones.
 CREATE TABLE sync.bulk_tables (
     load_id  BIGINT NOT NULL REFERENCES sync.bulk_loads (id) ON DELETE CASCADE,
-    relation TEXT   NOT NULL,
-    PRIMARY KEY (load_id, relation)
+    relation TEXT   NOT NULL
 );
+
+CREATE INDEX bulk_tables_load ON sync.bulk_tables (load_id);
 
 COMMENT ON TABLE sync.bulk_tables IS
     'The tables a load wrote rows of without noting them — as the engine knows a table, or a '
-    'group table by the name its grouped rows declare — recorded once a transaction by the '
-    'triggers: what a replica of another partition is compared for once the load is settled.';
+    'group table by the name its grouped rows declare — recorded by the triggers once a '
+    'transaction, load and table, a table as many times as transactions wrote it: what a '
+    'replica of another partition is compared for once the load is settled.';
 
 -- A refresh of the rows of one partition only, and a rule compared again
 -- for one replica.
@@ -130,16 +134,17 @@ END;
 $$;
 
 -- Records that the load the transaction is enlisted in wrote rows of
--- p_relation unnoted: once a transaction and table.
+-- p_relation unnoted: once a transaction, load and table.
 CREATE FUNCTION sync.bulk_touched(p_relation TEXT) RETURNS VOID LANGUAGE plpgsql AS $$
 DECLARE
     v_seen TEXT := coalesce(current_setting('sync.bulk_touched', true), '');
+    v_this TEXT := '|' || split_part(current_setting('sync.bulk'), '/', 1) || ':' || p_relation
+                   || '|';
 BEGIN
-    IF strpos(v_seen, '|' || p_relation || '|') = 0 THEN
+    IF strpos(v_seen, v_this) = 0 THEN
         INSERT INTO sync.bulk_tables (load_id, relation)
-        VALUES (split_part(current_setting('sync.bulk'), '/', 1)::BIGINT, p_relation)
-        ON CONFLICT DO NOTHING;
-        PERFORM set_config('sync.bulk_touched', v_seen || '|' || p_relation || '|', true);
+        VALUES (split_part(current_setting('sync.bulk'), '/', 1)::BIGINT, p_relation);
+        PERFORM set_config('sync.bulk_touched', v_seen || v_this, true);
     END IF;
 END;
 $$;

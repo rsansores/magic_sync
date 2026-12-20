@@ -1807,3 +1807,90 @@ async fn a_change_done_unplanned_is_retained_for_a_replica_suspended_before(pool
     world.prune_all().await;
     assert_eq!(world.retained(s).await.expect("suspended").notes, 1);
 }
+
+/// Pages of one load in transactions of their own, side by side, writing
+/// the same tables in any order, wait for none of the others: what each
+/// records of the tables it wrote takes no lock another holds.
+#[sqlx::test(migrations = false)]
+async fn pages_of_a_load_side_by_side_wait_for_none_of_the_others(pool: crate::DbPool) {
+    let world = seeded(pool).await;
+    let p = world.partition;
+    let load = world.begin_load(p, &[]).await;
+    let mut first = world.pool.begin().await.unwrap();
+    load.enlist(&mut first).await.unwrap();
+    world.region(&mut first, p, "first page").await;
+    let mut second = world.pool.begin().await.unwrap();
+    load.enlist(&mut second).await.unwrap();
+    let written = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        world.region(&mut second, p, "second page").await;
+    })
+    .await;
+    assert!(written.is_ok(), "the second page waited for the first");
+    second.commit().await.unwrap();
+    first.commit().await.unwrap();
+    let tables: Vec<String> =
+        sqlx::query_scalar("SELECT DISTINCT relation FROM sync.bulk_tables WHERE load_id = $1")
+            .bind(load.id())
+            .fetch_all(&world.pool)
+            .await
+            .unwrap();
+    assert_eq!(tables, ["regions"]);
+}
+
+/// A transaction enlisted in one load, then in another, records the tables
+/// it wrote for each.
+#[sqlx::test(migrations = false)]
+async fn a_transaction_enlisted_in_two_loads_records_the_tables_of_each(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let p = world.partition;
+    let q = Uuid::now_v7();
+    let one = world.begin_load(p, &[]).await;
+    let two = world.begin_load(q, &[]).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    for (load, partition) in [(one, p), (two, q)] {
+        load.enlist(&mut tx).await.unwrap();
+        sqlx::query("INSERT INTO fixture.items (id, partition_id, name) VALUES ($1, $2, 'x')")
+            .bind(Uuid::now_v7())
+            .bind(partition)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    let recorded: Vec<(i64, String)> =
+        sqlx::query_as("SELECT DISTINCT load_id, relation FROM sync.bulk_tables ORDER BY load_id")
+            .fetch_all(&world.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        recorded,
+        [
+            (one.id(), "items".to_owned()),
+            (two.id(), "items".to_owned())
+        ]
+    );
+}
+
+/// Only a table with the partition column is written by a load unnoted: one
+/// without keeps the trigger it had, `note_row`, in a partitioned audience
+/// too.
+#[sqlx::test(migrations = false)]
+async fn a_table_without_the_partition_column_keeps_its_trigger(pool: crate::DbPool) {
+    let world = labelled(pool).await;
+    let functions: Vec<(String, String)> = sqlx::query_as(
+        "SELECT c.relname::text, p.proname::text FROM pg_trigger t \
+           JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_proc p ON p.oid = t.tgfoid \
+          WHERE t.tgname = 'sync_note_row' AND c.relname IN ('items', 'labels') \
+          ORDER BY 1",
+    )
+    .fetch_all(&world.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        functions,
+        [
+            ("items".to_owned(), "note_partitioned_row".to_owned()),
+            ("labels".to_owned(), "note_row".to_owned()),
+        ]
+    );
+}

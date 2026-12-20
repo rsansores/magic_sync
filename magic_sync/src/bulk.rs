@@ -406,7 +406,7 @@ pub(crate) async fn settle(conn: &mut Conn, engine: &Engine) -> Result<(), Error
         .execute(&mut *conn)
         .await?;
         let tables: Vec<String> = sqlx::query_scalar(
-            "SELECT relation FROM sync.bulk_tables WHERE load_id = $1 ORDER BY relation",
+            "SELECT DISTINCT relation FROM sync.bulk_tables WHERE load_id = $1 ORDER BY relation",
         )
         .bind(load)
         .fetch_all(&mut *conn)

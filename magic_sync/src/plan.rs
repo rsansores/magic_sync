@@ -1763,7 +1763,8 @@ impl Engine {
             // A table with the partition column leaves out what a bulk load
             // writes of it there — but one whose columns other rows copy:
             // what changed is theirs too, wherever they go.
-            let function = if !noted.partition.is_empty()
+            let function = if !noted.effective.is_empty()
+                && !noted.partition.is_empty()
                 && !self.audiences.iter().any(|a| a.depends_on(&noted.table))
             {
                 "note_partitioned_row"
