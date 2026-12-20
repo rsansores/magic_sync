@@ -21,11 +21,11 @@
 //! | From | To | By |
 //! |---|---|---|
 //! | none, or `forgotten` | `provisioning` | the host making it live |
-//! | none, or `forgotten` | `pending` | [`Engine::hold`] |
+//! | none, or `forgotten` | `pending` | [`Engine::hold`], at a mark taken within `Settings::prune_after` that no prune went past |
 //! | `pending` | `provisioning` | the host making it live |
 //! | `provisioning` | `running` | the replica confirming its snapshot |
 //! | `provisioning`, `running` | `suspended` | [`Engine::suspend`] |
-//! | `suspended`, or `forgotten` while the host counts it live | `provisioning` | [`Engine::resume`] |
+//! | `suspended`, or `forgotten` while the host counts it live | `provisioning` | [`Engine::resume`], forgetting how sending to it went |
 //! | `suspended` | `provisioning` | the host moving it to another partition, as any live replica moved |
 //! | `pending`, `provisioning`, `running`, `suspended` | `forgotten` | [`Engine::forget`], or the host letting it go |
 //! | `pending` | `forgotten` | the host placing it out of the partition it is held in, or deleting its row |
@@ -185,6 +185,27 @@ pub(crate) const MARK: &str = "INSERT INTO sync.marks (snapshot, noted, xact, ta
             pg_current_xact_id_if_assigned(), clock_timestamp() \
      RETURNING id";
 
+/// Whether the mark `$1` may have lost a change to a prune, as a row —
+/// none for a mark not taken, or let go of — locking the mark against a
+/// prune letting it go, for [`Engine::hold`], once it locked how far the
+/// prunes went (`sync.pruned`) against one going further: taken longer ago than
+/// `prune_after`, as the relay keeps it (a rule of thumb); taken in a
+/// cluster the database left, its snapshot ahead of this one's; or gone
+/// past, the exact rule. A note pruned was committed before the prune that
+/// deleted it: a mark whose snapshot sees the last prune that deleted any
+/// lost none. One that does not lost one when a note pruned is numbered past
+/// what it saw drawn, or its transaction is one its snapshot may not see —
+/// at or past its oldest running — which the highest of them tells: a
+/// prune may have gone past it, and it is refused. Never by the clock.
+const PAST: &str = "SELECT coalesce(m.taken_at <= clock_timestamp() - s.prune_after, false), \
+            pg_snapshot_xmax(m.snapshot) > pg_snapshot_xmax(pg_current_snapshot()), \
+            coalesce(w.pruner < pg_snapshot_xmax(pg_current_snapshot()) \
+                     AND NOT pg_visible_in_snapshot(w.pruner, m.snapshot) \
+                     AND (w.noted > m.noted OR w.xact >= pg_snapshot_xmin(m.snapshot)), false) \
+       FROM sync.marks m CROSS JOIN sync.settings s CROSS JOIN sync.pruned w \
+      WHERE m.id = $1 \
+        FOR KEY SHARE OF m";
+
 /// The advisory lock ("SYNCLIFE") that orders a change of lifecycle against
 /// a pass: a pass holds it shared from before its snapshot until it
 /// committed ([`passing`], [`passed`]); a change takes it alone, for its
@@ -226,28 +247,45 @@ pub(crate) async fn passed(conn: &mut Conn) -> Result<(), Error> {
 /// COMMITTED`, so what the change reads after the lock follows every pass
 /// before it.
 async fn changing(conn: &mut Conn) -> Result<sqlx::Transaction<'_, crate::Db>, Error> {
-    use sqlx::{Connection as _, TransactionManager as _};
-    type Manager = <crate::Db as sqlx::Database>::TransactionManager;
-    let mut tx = if Manager::get_transaction_depth(conn) == 0 {
-        conn.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-            .await?
-    } else {
-        let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
-            .fetch_one(&mut *conn)
-            .await?;
-        if isolation != "read committed" {
-            return Err(Error::Misuse(format!(
-                "a replica's lifecycle changes in a READ COMMITTED transaction, and this one is \
-                 {isolation}: a pass may plan for it after the change, from a snapshot before"
-            )));
-        }
-        conn.begin().await?
-    };
+    let mut tx = read_committed(
+        conn,
+        "a replica's lifecycle changes in a READ COMMITTED transaction",
+        "a pass may plan for it after the change, from a snapshot before",
+    )
+    .await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(LOCK)
         .execute(&mut *tx)
         .await?;
     Ok(tx)
+}
+
+/// A transaction nested in the caller's, which must be `READ COMMITTED` —
+/// each statement then reads what committed before it, past the locks the
+/// one before took — or one of its own, `READ COMMITTED`, outside one:
+/// [`Error::Misuse`], saying `what` and `why`, in a transaction of another
+/// level.
+pub(crate) async fn read_committed<'c>(
+    conn: &'c mut Conn,
+    what: &str,
+    why: &str,
+) -> Result<sqlx::Transaction<'c, crate::Db>, Error> {
+    use sqlx::{Connection as _, TransactionManager as _};
+    type Manager = <crate::Db as sqlx::Database>::TransactionManager;
+    if Manager::get_transaction_depth(conn) == 0 {
+        return Ok(conn
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?);
+    }
+    let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
+        .fetch_one(&mut *conn)
+        .await?;
+    if isolation != "read committed" {
+        return Err(Error::Misuse(format!(
+            "{what}, and this one is {isolation}: {why}"
+        )));
+    }
+    Ok(conn.begin().await?)
 }
 
 /// What [`Engine::retention`] answers: every replica of a scope held or
@@ -318,8 +356,9 @@ impl Engine {
     /// running when it is taken changed after it; so does what the caller's
     /// own transaction writes, before the mark or after it. Hold a replica
     /// at it within `Settings::prune_after`: the changes after a mark no
-    /// replica is at are pruned as any other, and the mark with them —
-    /// a hold at it is then refused.
+    /// replica is at are pruned as any other, and the mark with them — a
+    /// hold at it is refused once it is older, or once a prune went past
+    /// it, whenever that was.
     ///
     /// # Errors
     ///
@@ -331,8 +370,10 @@ impl Engine {
 
     /// Holds `replica`, of `partition`, at `mark`, in the caller's
     /// transaction — any: no pass plans for a replica not live, so none
-    /// waits for it — committed within `Settings::prune_after` of the mark
-    /// (see [`Engine::mark`]): it has the partition as of the mark, and is not live
+    /// waits for it; a prune under way is waited for, and no prune deletes
+    /// a note until that transaction ends — at a mark taken within
+    /// `Settings::prune_after` that no prune went past (see
+    /// [`Engine::mark`]): it has the partition as of the mark, and is not live
     /// yet — written by a bulk load, say. It is sent nothing, and the
     /// notes of its partition written after the mark are kept for it, however
     /// long it waits, until the host makes it live, which provisions it,
@@ -345,7 +386,11 @@ impl Engine {
     /// [`Error::Misuse`] for a replica no audience's relation names, a
     /// partition given to replicas that have none or none given to ones that
     /// do, a partition the host's relation does not place it in, a mark not
-    /// taken (or one a prune let go of), or a replica the engine sees live (one the host makes live
+    /// taken (or one a prune let go of), taken longer ago than
+    /// `Settings::prune_after` as the relay keeps it, taken in a cluster the
+    /// database has left, or gone past by a prune — a note after it may be
+    /// pruned; in a transaction not `READ COMMITTED`, also one a prune
+    /// committed since its snapshot may have gone past — or a replica the engine sees live (one the host makes live
     /// before the relay looks is provisioned all the same);
     /// [`Error::Database`] when the database fails.
     pub async fn hold(
@@ -394,19 +439,62 @@ impl Engine {
                 )));
             }
         }
-        // Locked against a prune letting it go: one that let it go first is
-        // waited for, and the mark is then not taken.
-        let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM sync.marks WHERE id = $1 FOR KEY SHARE)",
-        )
-        .bind(mark.0)
-        .fetch_one(&mut *conn)
-        .await?;
-        if !taken {
-            return Err(Error::Misuse(format!(
-                "mark {} was not taken, or was let go of",
-                mark.0
-            )));
+        // The mark locked against a prune letting it go, and how far the
+        // prunes went locked against one going further — until the replica
+        // is held at it, and its notes are retained: a prune that went
+        // first is waited for, and judged; one after keeps them.
+        // The row first, in a statement of its own: the next one reads it,
+        // and the prunes' transactions, from a snapshot after the lock.
+        let judged = match sqlx::query("SELECT 1 FROM sync.pruned FOR SHARE")
+            .execute(&mut *conn)
+            .await
+        {
+            Ok(_) => {
+                sqlx::query_as::<_, (bool, bool, bool)>(PAST)
+                    .bind(mark.0)
+                    .fetch_optional(&mut *conn)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        let judged = match judged {
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("40001") => {
+                return Err(Error::Misuse(format!(
+                    "mark {} was not held: a prune ran since this transaction's snapshot, and \
+                     may have gone past it — hold from a READ COMMITTED transaction",
+                    mark.0
+                )));
+            }
+            judged => judged?,
+        };
+        match judged {
+            None => {
+                return Err(Error::Misuse(format!(
+                    "mark {} was not taken, or was let go of",
+                    mark.0
+                )));
+            }
+            Some((true, _, _)) => {
+                return Err(Error::Misuse(format!(
+                    "mark {} was taken longer ago than `prune_after`: the changes after it may \
+                     be pruned — take a new one",
+                    mark.0
+                )));
+            }
+            Some((_, true, _)) => {
+                return Err(Error::Misuse(format!(
+                    "mark {} was taken in a cluster the database has left: take a new one",
+                    mark.0
+                )));
+            }
+            Some((_, _, true)) => {
+                return Err(Error::Misuse(format!(
+                    "mark {} was gone past by a prune: a change after it may be pruned — take a \
+                     new one",
+                    mark.0
+                )));
+            }
+            Some((false, false, false)) => {}
         }
         let held: Option<bool> = sqlx::query_scalar(
             "INSERT INTO sync.replicas AS r \
@@ -477,7 +565,9 @@ impl Engine {
     /// Resumes every replica of `scope` that is suspended, or forgotten
     /// while the host still counts it live, in the caller's transaction (as
     /// [`Engine::suspend`] takes it): it is provisioned again from scratch,
-    /// and sent to from then on. Answers
+    /// and sent to from then on — how sending to it went before (failures,
+    /// the last error, when it is tried again, the heals' backoff) is
+    /// forgotten, as [`Engine::forget`] forgets it. Answers
     /// the replicas resumed. A replica the host no longer counts live is
     /// not resumed: it comes back when the host makes it live.
     ///
@@ -496,7 +586,8 @@ impl Engine {
         // (`sync.held`, `noted`).
         let resumed: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
             "UPDATE sync.replicas r SET lifecycle = 'active', mark = NULL, \
-                    lifecycle_at = clock_timestamp() \
+                    lifecycle_at = clock_timestamp(), \
+                    failures = 0, retry_after = NULL, last_error = NULL, refusals = 0, heals = 0 \
               WHERE r.live AND r.lifecycle IN ('suspended', 'forgotten') AND {IN_SCOPE} \
               RETURNING r.replica_id, r.partition_id"
         ))
@@ -540,7 +631,7 @@ impl Engine {
             "UPDATE sync.replicas r SET lifecycle = 'forgotten', mark = NULL, \
                     lifecycle_at = clock_timestamp(), \
                     partition_id = CASE WHEN r.live THEN r.partition_id END, \
-                    failures = 0, retry_after = NULL, last_error = NULL, refusals = 0 \
+                    failures = 0, retry_after = NULL, last_error = NULL, refusals = 0, heals = 0 \
               WHERE r.lifecycle <> 'forgotten' AND {IN_SCOPE} \
               RETURNING r.replica_id"
         ))

@@ -45,6 +45,30 @@ COMMENT ON COLUMN sync.marks.xact IS
     'The transaction that took it, when it had written something by then: what it writes '
     'counts as after the mark. NULL: none yet.';
 
+-- How far the prunes went: what a hold judges its mark by. A note pruned
+-- after a mark leaves a replica held at it short of it, so a hold refuses a
+-- mark the prunes may have gone past.
+CREATE TABLE sync.pruned (
+    id     INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    noted  BIGINT  NOT NULL DEFAULT 0,
+    xact   xid8,
+    pruner xid8
+);
+INSERT INTO sync.pruned DEFAULT VALUES;
+
+COMMENT ON TABLE sync.pruned IS
+    'How far the prunes went, one row: a prune locks it, and writes it with the notes it '
+    'deletes; a hold locks it shared, and refuses a mark a note pruned may be after. Never by '
+    'the clock.';
+COMMENT ON COLUMN sync.pruned.noted IS
+    'The highest number of a note pruned: a mark that saw fewer drawn may have lost one.';
+COMMENT ON COLUMN sync.pruned.xact IS
+    'The highest transaction of a note pruned, of this cluster: a mark whose snapshot has a '
+    'transaction running at or below it may have lost one. NULL: none.';
+COMMENT ON COLUMN sync.pruned.pruner IS
+    'The transaction of the last prune that deleted a note: every note pruned was committed '
+    'before a mark whose snapshot sees it, so none is after that mark. NULL: none yet.';
+
 ALTER TABLE sync.replicas
     ADD COLUMN lifecycle    TEXT        NOT NULL DEFAULT 'forgotten'
         CHECK (lifecycle IN ('pending', 'active', 'suspended', 'forgotten')),
@@ -77,8 +101,13 @@ COMMENT ON COLUMN sync.replicas.lifecycle_at IS
 
 -- The informative alarm a status raises over a replica that retains more:
 -- the relay writes it with the rest of what a status judges by.
-ALTER TABLE sync.settings ADD COLUMN retention_alarm BIGINT CHECK (retention_alarm > 0);
+ALTER TABLE sync.settings
+    ADD COLUMN retention_alarm BIGINT   CHECK (retention_alarm > 0),
+    ADD COLUMN prune_after     INTERVAL CHECK (prune_after > '0');
 
 COMMENT ON COLUMN sync.settings.retention_alarm IS
     'Bytes of notes a replica held or suspended may retain before a status says so, an alarm '
     'and nothing else. NULL: never.';
+COMMENT ON COLUMN sync.settings.prune_after IS
+    'How long the relay keeps a note done, as it last started with: a hold refuses a mark '
+    'taken longer ago. NULL until a relay runs.';

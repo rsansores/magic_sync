@@ -269,6 +269,9 @@ impl Settings {
             retention_alarm: self
                 .retention_alarm
                 .map(|b| i64::try_from(b.get()).unwrap_or(i64::MAX)),
+            prune_after: Some(
+                chrono::TimeDelta::from_std(self.prune_after).map_or(century, |d| d.min(century)),
+            ),
         }
     }
 }
@@ -1172,7 +1175,12 @@ impl<S: Senders, T: Transport> Server<S, T> {
         let pruned = async {
             let mut pruned = 0;
             loop {
-                let mut tx = self.begin().await?;
+                let mut tx = begin(
+                    &self.pool,
+                    "BEGIN ISOLATION LEVEL READ COMMITTED",
+                    self.settings.role.as_deref(),
+                )
+                .await?;
                 let now =
                     crate::plan::prune(&mut tx, self.settings.prune_after, PRUNED_AT_ONCE).await?;
                 tx.commit().await?;

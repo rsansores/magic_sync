@@ -4433,33 +4433,68 @@ pub(crate) async fn mark_done(conn: &mut Conn, ids: &[i64]) -> Result<(), Error>
 /// before them, and those a replica held or suspended retains
 /// ([`crate::lifecycle`]); answers how many: a backlog of them is pruned a
 /// statement — and a transaction — at a time, never in one. The marks no
-/// replica is at, taken longer ago than `age`, go with the first.
+/// replica is at, taken longer ago than `age`, go with the first. In the
+/// caller's transaction, `READ COMMITTED`, or one of its own outside one.
+///
+/// How far it went is kept (`sync.pruned`), locked from before the notes
+/// are read until the transaction ends: a hold of a mark it may have gone
+/// past waits for it, and is refused; one under way, which holds that row
+/// shared until its transaction ends, is not waited for — no note is pruned
+/// this time, and the next prune retains what the hold retains.
 pub(crate) async fn prune(
     conn: &mut Conn,
     age: std::time::Duration,
     limit: i64,
 ) -> Result<u64, Error> {
-    // A note of a row a replica holds a version from before it says what
-    // that version pointed at: it stays while the replica holds it — or may
-    // keep it, refusing the row's take-back.
-    let done = sqlx::query(&format!(
-        "DELETE FROM sync.notes WHERE id IN (SELECT n.id FROM sync.notes n \
-           WHERE n.done_at < now() - make_interval(secs => $1) \
-             AND NOT EXISTS (SELECT 1 FROM sync.held h WHERE n.kind = 'row' \
-                                AND h.relation = n.relation AND h.row_key = n.row_key \
-                                AND h.noted < n.id) \
-             AND NOT EXISTS (SELECT 1 FROM sync.gone g WHERE n.kind = 'row' \
-                                AND g.relation = n.relation AND g.row_key = n.row_key \
-                                AND g.noted < n.id) \
-             AND NOT EXISTS (SELECT 1 FROM sync.replicas r JOIN sync.marks m ON m.id = r.mark \
-                              WHERE r.mark IS NOT NULL AND {}) \
-           ORDER BY n.done_at LIMIT $2)",
-        crate::lifecycle::retains("n", "r", "m")
-    ))
-    .bind(age.as_secs_f64())
-    .bind(limit)
-    .execute(&mut *conn)
+    let mut tx = crate::lifecycle::read_committed(
+        conn,
+        "notes are pruned in a READ COMMITTED transaction",
+        "a prune reads the replicas held as of when it locked how far the prunes went",
+    )
     .await?;
+    let conn: &mut Conn = &mut tx;
+    let mut pruned = 0;
+    let free: Option<i32> = sqlx::query_scalar("SELECT 1 FROM sync.pruned FOR UPDATE SKIP LOCKED")
+        .fetch_optional(&mut *conn)
+        .await?;
+    if free.is_some() {
+        // A note of a row a replica holds a version from before it says
+        // what that version pointed at: it stays while the replica holds it
+        // — or may keep it, refusing the row's take-back. What is deleted
+        // is written down — by the notes' numbers, and their transactions
+        // of this cluster: one of a cluster ahead, the database moved since,
+        // was before every mark of this one, and one of that cluster is
+        // refused.
+        let done: i64 = sqlx::query_scalar(&format!(
+            "WITH gone AS (DELETE FROM sync.notes WHERE id IN (SELECT n.id FROM sync.notes n \
+               WHERE n.done_at < now() - make_interval(secs => $1) \
+                 AND NOT EXISTS (SELECT 1 FROM sync.held h WHERE n.kind = 'row' \
+                                    AND h.relation = n.relation AND h.row_key = n.row_key \
+                                    AND h.noted < n.id) \
+                 AND NOT EXISTS (SELECT 1 FROM sync.gone g WHERE n.kind = 'row' \
+                                    AND g.relation = n.relation AND g.row_key = n.row_key \
+                                    AND g.noted < n.id) \
+                 AND NOT EXISTS (SELECT 1 FROM sync.replicas r JOIN sync.marks m ON m.id = r.mark \
+                                  WHERE r.mark IS NOT NULL AND {}) \
+               ORDER BY n.done_at LIMIT $2) \
+               RETURNING id, xact), \
+             here AS (SELECT pg_snapshot_xmax(pg_current_snapshot()) AS xmax), \
+             went AS (UPDATE sync.pruned w \
+                         SET noted = greatest(w.noted, (SELECT max(id) FROM gone)), \
+                             xact = greatest(CASE WHEN w.xact < here.xmax THEN w.xact END, \
+                                             (SELECT g.xact FROM gone g WHERE g.xact < here.xmax \
+                                               ORDER BY g.xact DESC LIMIT 1)), \
+                             pruner = pg_current_xact_id() \
+                        FROM here WHERE EXISTS (SELECT 1 FROM gone)) \
+             SELECT count(*) FROM gone",
+            crate::lifecycle::retains("n", "r", "m")
+        ))
+        .bind(age.as_secs_f64())
+        .bind(limit)
+        .fetch_one(&mut *conn)
+        .await?;
+        pruned = u64::try_from(done).unwrap_or_default();
+    }
     // A mark a hold is taking is locked, and skipped; one a hold took after
     // this statement's snapshot is still referred to, and the statement
     // fails on its foreign key: the marks are let go of the next time, and
@@ -4481,7 +4516,8 @@ pub(crate) async fn prune(
         }
         Err(e) => return Err(e.into()),
     }
-    Ok(done.rows_affected())
+    tx.commit().await?;
+    Ok(pruned)
 }
 
 /// A grouped table's members and assigned tables, read off their foreign

@@ -50,6 +50,9 @@ pub(crate) struct Judging {
     /// Bytes of notes a replica held or suspended may retain before a
     /// status says so (`Settings::retention_alarm`): `None`, never.
     pub(crate) retention_alarm: Option<i64>,
+    /// How long the relay keeps a note done (`Settings::prune_after`): a
+    /// hold refuses a mark taken longer ago. `None`, unknown.
+    pub(crate) prune_after: Option<chrono::TimeDelta>,
 }
 
 impl Judging {
@@ -67,6 +70,7 @@ impl Judging {
             silent_after,
             started_at,
             retention_alarm: None,
+            prune_after: None,
         })
     }
 
@@ -77,11 +81,12 @@ impl Judging {
         sqlx::query(
             "UPDATE sync.settings \
                 SET behind_after = $1, silent_after_keepalives = $2, started_at = now(), \
-                    retention_alarm = $3",
+                    retention_alarm = $3, prune_after = $4",
         )
         .bind(self.behind_after)
         .bind(self.silent_after)
         .bind(self.retention_alarm)
+        .bind(self.prune_after)
         .execute(&mut *conn)
         .await?;
         Ok(())

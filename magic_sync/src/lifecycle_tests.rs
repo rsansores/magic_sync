@@ -84,6 +84,32 @@ impl World {
             .expect("pruned");
     }
 
+    /// Every note done, done two hours ago.
+    async fn age_done(&self) {
+        sqlx::query(
+            "UPDATE sync.notes SET done_at = now() - interval '2 hours' WHERE done_at IS NOT NULL",
+        )
+        .execute(&self.pool)
+        .await
+        .expect("aged");
+    }
+
+    /// Prunes the notes done more than an hour ago, and answers how many.
+    async fn prune_hour(&self) -> u64 {
+        let mut conn = self.pool.acquire().await.unwrap();
+        crate::plan::prune(&mut conn, Duration::from_secs(3600), 1_000)
+            .await
+            .expect("pruned")
+    }
+
+    /// Holds `replica` at `mark`, answering the refusal.
+    async fn try_hold(&self, replica: Uuid, mark: Mark) -> Result<(), Error> {
+        let mut conn = self.pool.acquire().await.unwrap();
+        self.engine
+            .hold(&mut conn, replica, Some(self.partition), mark)
+            .await
+    }
+
     /// Notes of rows of `items`, done or not.
     async fn item_notes(&self) -> i64 {
         self.count("SELECT count(*) FROM sync.notes WHERE kind = 'row' AND relation = 'items'")
@@ -345,7 +371,9 @@ async fn what_the_marking_transaction_writes_changed_after_its_mark(pool: crate:
 
 /// A database moved to a cluster whose transaction ids are behind the ones
 /// a mark saw: the notes written since are numbered past the mark, and so
-/// changed after it, whatever their transaction ids say.
+/// changed after it, whatever their transaction ids say. A replica held at
+/// it before the move retains them; a hold at it after the move is refused,
+/// as a prune here judges no note by that cluster's transactions.
 #[sqlx::test(migrations = false)]
 async fn a_note_numbered_past_a_mark_changed_after_it_whatever_its_transaction(
     pool: crate::DbPool,
@@ -364,8 +392,18 @@ async fn a_note_numbered_past_a_mark_changed_after_it_whatever_its_transaction(
     .fetch_one(&world.pool)
     .await
     .unwrap();
+    world.hold(c, world.mark().await).await;
+    sqlx::query("UPDATE sync.replicas SET mark = $2 WHERE replica_id = $1")
+        .bind(c)
+        .bind(mark)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let held = world
+        .try_hold(world.newcomer().await, Mark::from_id(mark))
+        .await;
+    assert!(matches!(held, Err(Error::Misuse(_))), "{held:?}");
     world.item("after").await;
-    world.hold(c, Mark::from_id(mark)).await;
     world.settle_all(&wire).await;
     world.prune_all().await;
     assert_eq!(world.item_notes().await, 1, "the note after the mark kept");
@@ -622,6 +660,7 @@ async fn the_status_shows_each_replicas_lifecycle_and_what_it_retains(pool: crat
         silent_after: 3,
         started_at: None,
         retention_alarm: Some(1),
+        prune_after: None,
     }
     .keep(&mut conn)
     .await
@@ -1202,7 +1241,8 @@ async fn a_prune_lets_go_of_no_mark_a_hold_is_taking(pool: crate::DbPool) {
     holding.commit().await.unwrap();
     assert_eq!(world.retained(c).await.expect("held").mark, Some(mark.id()));
 
-    // Held, and committed, after the prune's snapshot.
+    // A prune from a snapshot older than its locks is refused: it would
+    // not see a hold committed before it locked how far the prunes went.
     let other = world.mark().await;
     let mut prune = world
         .pool
@@ -1211,10 +1251,9 @@ async fn a_prune_lets_go_of_no_mark_a_hold_is_taking(pool: crate::DbPool) {
         .unwrap();
     sqlx::query("SELECT 1").execute(&mut *prune).await.unwrap();
     world.hold(d, other).await;
-    crate::plan::prune(&mut prune, Duration::ZERO, 1_000)
-        .await
-        .expect("pruned");
-    prune.commit().await.unwrap();
+    let refused = crate::plan::prune(&mut prune, Duration::ZERO, 1_000).await;
+    assert!(matches!(refused, Err(Error::Misuse(_))), "{refused:?}");
+    prune.rollback().await.unwrap();
     assert_eq!(
         world.retained(d).await.expect("held").mark,
         Some(other.id())
@@ -1391,4 +1430,190 @@ async fn a_hold_outside_a_transaction_keeps_its_mark_from_a_prune(pool: crate::D
     row.commit().await.unwrap();
     holding.await.unwrap().expect("held");
     assert_eq!(world.retained(c).await.expect("held").mark, Some(mark.id()));
+}
+
+/// A hold at a mark a prune went past — a change after it pruned, the mark
+/// itself still taken — is refused: the replica would lack that change.
+#[sqlx::test(migrations = false)]
+async fn a_hold_at_a_mark_a_prune_went_past_is_refused(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let wire = Fake::default();
+    world.settle_all(&wire).await;
+    let c = world.newcomer().await;
+    let mark = world.mark().await;
+    world.item("after").await;
+    world.settle_all(&wire).await;
+    world.age_done().await;
+    assert!(world.prune_hour().await > 0);
+    assert_eq!(
+        world.item_notes().await,
+        0,
+        "the change after the mark is pruned"
+    );
+    let held = world.try_hold(c, mark).await;
+    assert!(matches!(held, Err(Error::Misuse(_))), "{held:?}");
+    assert_eq!(world.retained(c).await, None);
+}
+
+/// A change by a transaction under way when the mark was taken — numbered
+/// before it — is after it: a prune that went past it refuses the hold.
+#[sqlx::test(migrations = false)]
+async fn a_hold_at_a_mark_whose_change_in_flight_was_pruned_is_refused(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let wire = Fake::default();
+    world.settle_all(&wire).await;
+    let c = world.newcomer().await;
+    let mut open = world.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO fixture.items (id, partition_id, name) VALUES ($1, $2, 'in flight')")
+        .bind(Uuid::now_v7())
+        .bind(world.partition)
+        .execute(&mut *open)
+        .await
+        .unwrap();
+    let mark = world.mark().await;
+    open.commit().await.unwrap();
+    world.settle_all(&wire).await;
+    world.age_done().await;
+    assert!(world.prune_hour().await > 0);
+    let held = world.try_hold(c, mark).await;
+    assert!(matches!(held, Err(Error::Misuse(_))), "{held:?}");
+}
+
+/// A hold within `prune_after` of a mark no prune went past holds — a
+/// prune since that deleted nothing, or only what was before the mark,
+/// went past nothing — and what changed after the mark is retained.
+#[sqlx::test(migrations = false)]
+async fn a_hold_at_an_intact_mark_within_prune_after_holds(pool: crate::DbPool) {
+    let world = world(pool).await;
+    sqlx::query("UPDATE sync.settings SET prune_after = interval '1 hour'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let wire = Fake::default();
+    world.item("before").await;
+    world.settle_all(&wire).await;
+    world.age_done().await;
+    assert!(world.prune_hour().await > 0, "what was before");
+    let c = world.newcomer().await;
+    let mark = world.mark().await;
+    world.item("after").await;
+    world.settle_all(&wire).await;
+    assert_eq!(world.prune_hour().await, 0, "the change after is young");
+    world.try_hold(c, mark).await.expect("held");
+    world.age_done().await;
+    world.prune_hour().await;
+    assert_eq!(world.item_notes().await, 1, "the change after is retained");
+    assert_eq!(world.retained(c).await.expect("held").notes, 1);
+}
+
+/// A mark taken longer ago than `prune_after`, as the relay keeps it, is
+/// refused, whatever the prunes did.
+#[sqlx::test(migrations = false)]
+async fn a_hold_at_a_mark_older_than_prune_after_is_refused(pool: crate::DbPool) {
+    let world = world(pool).await;
+    sqlx::query("UPDATE sync.settings SET prune_after = interval '1 hour'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let c = world.newcomer().await;
+    let mark = world.mark().await;
+    sqlx::query("UPDATE sync.marks SET taken_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(mark.id())
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let held = world.try_hold(c, mark).await;
+    assert!(matches!(held, Err(Error::Misuse(_))), "{held:?}");
+    let young = world.mark().await;
+    world
+        .try_hold(c, young)
+        .await
+        .expect("a mark within prune_after");
+}
+
+/// A prune under way past a mark holds off a hold at it until it commits,
+/// and the hold is refused; a hold under way holds off the prune of what
+/// it will retain — the prune waits for neither, and prunes nothing.
+#[sqlx::test(migrations = false)]
+async fn a_hold_and_a_prune_racing_on_a_mark_never_lose_a_change(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let wire = Fake::default();
+    world.settle_all(&wire).await;
+    let [c, d] = [world.newcomer().await, world.newcomer().await];
+
+    // The prune first.
+    let mark = world.mark().await;
+    world.item("one").await;
+    world.settle_all(&wire).await;
+    world.age_done().await;
+    let mut prune = world.pool.begin().await.unwrap();
+    let pruned = crate::plan::prune(&mut prune, Duration::from_secs(3600), 1_000)
+        .await
+        .unwrap();
+    assert!(pruned > 0);
+    let holding = {
+        let engine = world.engine.clone();
+        let pool = world.pool.clone();
+        let partition = world.partition;
+        tokio::spawn(async move {
+            let mut conn = pool.acquire().await.unwrap();
+            engine.hold(&mut conn, c, Some(partition), mark).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!holding.is_finished(), "the hold waits for the prune");
+    prune.commit().await.unwrap();
+    let held = holding.await.unwrap();
+    assert!(matches!(held, Err(Error::Misuse(_))), "{held:?}");
+
+    // The hold first.
+    let mark = world.mark().await;
+    world.item("two").await;
+    world.settle_all(&wire).await;
+    world.age_done().await;
+    let mut holding = world.pool.begin().await.unwrap();
+    world
+        .engine
+        .hold(&mut holding, d, Some(world.partition), mark)
+        .await
+        .unwrap();
+    let pruned = tokio::time::timeout(Duration::from_secs(5), world.prune_hour())
+        .await
+        .expect("the prune waits for no hold");
+    assert_eq!(pruned, 0, "nothing pruned under a hold");
+    holding.commit().await.unwrap();
+    world.prune_hour().await;
+    assert_eq!(world.item_notes().await, 1, "the change after the mark");
+    assert_eq!(world.retained(d).await.expect("held").notes, 1);
+}
+
+/// A replica resumed is not reported failing for a send that failed
+/// before it was suspended: how sending to it went is forgotten, and it
+/// waits no backoff of its own.
+#[sqlx::test(migrations = false)]
+async fn a_replica_resumed_is_not_failing_from_before(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    world.settle_all(&Fake::default()).await;
+    sqlx::query(
+        "UPDATE sync.replicas SET failures = 3, last_error = 'unreachable', refusals = 2, \
+                heals = 4, retry_after = now() + interval '1 hour' WHERE replica_id = $1",
+    )
+    .bind(a)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    world.suspend(Scope::Replicas(&[a])).await;
+    assert_eq!(world.resume(Scope::Replicas(&[a])).await, [a]);
+    let overview = world.overview(Scope::All).await;
+    assert_eq!(overview.states.unreachable, 0);
+    assert_eq!(
+        world
+            .count(
+                "SELECT count(*) FROM sync.replicas WHERE failures > 0 OR retry_after IS NOT NULL \
+                    OR last_error IS NOT NULL OR refusals > 0 OR heals > 0"
+            )
+            .await,
+        0
+    );
 }

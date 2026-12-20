@@ -27,7 +27,15 @@ contract 2 (unchanged: fields, a type and an answer added).
   pass plans from a snapshot before it for a replica it let go of
   (`hold`, of a replica no pass plans for, waits for no pass, in any
   transaction, and refuses a partition the host's relation does not place
-  the replica in). A pending or suspended replica keeps every note of its
+  the replica in). `hold` refuses a mark taken longer ago than
+  `Settings::prune_after` (kept in `sync.settings.prune_after`), and — the
+  exact rule, never by the clock — one a prune went past: each prune
+  records the highest number and transaction of a note it deleted
+  (`sync.pruned`), locked against a hold until it commits, and a hold locks
+  that row shared until its transaction ends, which no prune waits for — it
+  prunes nothing then. A prune runs in a `READ COMMITTED` transaction.
+  `resume`, as `forget`, clears how sending to the replica went — failures,
+  the last error, the retry time and the heals' backoff. A pending or suspended replica keeps every note of its
   partition — or of none — written after its mark past the prune, done or
   not (but provisionings, and retries of what was set aside), a suspended
   one those not planned when it was suspended too, however long it
@@ -48,12 +56,12 @@ contract 2 (unchanged: fields, a type and an answer added).
   suspended one so moved too.
   Server schema step 8: `sync.notes.xact` (the notes before it take the
   first transaction id: before any mark, with no rewrite of the table),
-  `sync.marks`, `sync.replicas.{lifecycle, mark, lifecycle_at}` (a replica
+  `sync.marks`, `sync.pruned`, `sync.replicas.{lifecycle, mark, lifecycle_at}` (a replica
   live is `active`, any other `forgotten`, as one recorded before the relay
-  sees it live is), `sync.settings.retention_alarm`; a host with
+  sees it live is), `sync.settings.{retention_alarm, prune_after}`; a host with
   migrations runs `plan::migration(8)` before the triggers' script, and one
   that grants the engine's role table by table grants it `sync.marks` and
-  its sequence, as the rest (a mark reads the notes' sequence, with the
+  its sequence, and `sync.pruned`, as the rest (a mark reads the notes' sequence, with the
   `USAGE` its triggers need). API: `lifecycle::{Lifecycle, Mark, Retention,
   Retained}`, `plan::Engine::{mark, hold, suspend, resume, forget,
   retention}`, `run::server::Settings::retention_alarm`,

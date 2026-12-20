@@ -75,10 +75,12 @@ written before any mark), the marks (`sync.marks`), and each replica's
 lifecycle (`sync.replicas.lifecycle`, `mark`, `lifecycle_at`): a replica not
 live is `forgotten`, as it was, and every other is sent to as before. A host
 that grants the engine's role table by table grants it `SELECT`, `INSERT`,
-`UPDATE` and `DELETE` on `sync.marks`, and `USAGE` on its sequence, as on
-the rest: a mark reads the notes' sequence with the `USAGE` its triggers
-already need. A change of lifecycle runs in a `READ COMMITTED` transaction,
-and waits for a pass under way to commit.
+`UPDATE` and `DELETE` on `sync.marks`, and `USAGE` on its sequence, and
+`SELECT` and `UPDATE` on `sync.pruned` (how far the prunes went), as on the
+rest: a mark reads the notes' sequence with the `USAGE` its triggers already
+need. A change of lifecycle runs in a `READ COMMITTED` transaction, and
+waits for a pass under way to commit; so does a prune, now. The relay keeps
+its `prune_after` in `sync.settings`, where a hold reads it.
 
 ## Your declarations
 

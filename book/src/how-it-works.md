@@ -398,6 +398,21 @@ whose transaction ids start elsewhere: a note numbered up to `noted` was
 written in the cluster that took the mark, and one numbered past it is
 after it, whatever its transaction id.
 
+A hold must not take a mark the prune went past: a note after it, already
+pruned, would be missing from the replica held at it. Each prune records how
+far it went (`sync.pruned`): the highest number of a note it deleted, the
+highest transaction of one of this cluster, and its own transaction. A hold
+refuses the mark when the snapshot does not see that last prune committed —
+one it sees deleted only what committed before the mark — and a note pruned
+is numbered past `noted`, or its transaction may be one the snapshot does
+not see (at or past its oldest running, `pg_snapshot_xmin`); never by the
+clock. A prune locks that row from before it reads the notes until it
+commits, and a hold locks it shared until its transaction ends: the hold
+waits for a prune under way and judges what it did, and a prune finding a
+hold under way prunes nothing this time. Besides, a hold refuses a mark
+taken longer ago than `prune_after`, and one taken in a cluster the database
+has left.
+
 ---
 
 ## 5. The life of a change, replica to server

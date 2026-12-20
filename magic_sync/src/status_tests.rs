@@ -643,6 +643,7 @@ async fn a_status_judges_by_what_the_server_kept(pool: crate::DbPool) {
         silent_after: 10,
         started_at: None,
         retention_alarm: None,
+        prune_after: None,
     }
     .keep(&mut conn)
     .await

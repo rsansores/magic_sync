@@ -61,14 +61,18 @@ transaction of yours, by these and nothing else:
   What it holds stays recorded, and every change of its partition after the
   mark, or not sent it by then, is kept for it, done or not, past
   `Settings::prune_after`.
-  **`resume`** provisions it again, and sends to it from then on.
+  **`resume`** provisions it again, and sends to it from then on; how
+  sending to it went before is forgotten, so a send that failed before it
+  was suspended does not report it unreachable.
 - **`engine().mark(&mut tx)`** takes a mark, and **`hold(&mut tx, replica,
   partition, mark)`** says a replica not live yet already has its partition
   as of it — written by a bulk load, say: it is sent nothing, and the
   changes of its partition after the mark are kept for it until you make it
   live, which provisions it. Moved to another partition, or its row
   deleted, before then, it is forgotten: the mark says nothing of where it
-  is now.
+  is now. Hold it within `Settings::prune_after` of the mark: `hold`
+  refuses a mark taken longer ago, and one a prune went past — a change
+  after it already pruned — whenever it was taken; take a new one.
 - **`forget`** lets go of a replica — pending, sent to or suspended: what
   the engine records it holding, what waits in its outbox, every change kept
   for it, how sending to it went. It is sent nothing until you make it live again or, while you still
@@ -80,7 +84,8 @@ an audience, or all of them — and answers the replicas it changed. Call `suspe
 or outside one: each waits for a pass under way to commit, and the next pass
 waits for it, so no pass plans from an earlier snapshot for a replica it let
 go of. `hold` waits for no pass, in any transaction: no pass plans for a
-replica not live. A replica
+replica not live. It waits for a prune under way, and a prune does not wait
+for it: until your transaction ends, the prunes delete no change. A replica
 you stop counting live is forgotten, suspended or not; one you make live is
 provisioned, whatever it was, and so is one live you move to another
 partition — a suspended one too.
@@ -92,6 +97,12 @@ partition — a suspended one too.
 > change was numbered before. The clock cannot say that — a change is
 > stamped when its transaction began, not when it committed — nor can the
 > numbers of the changes.
+>
+> What the prunes deleted is judged the same way: each records how far it
+> went — the highest number and transaction of a change it deleted — and a
+> hold refuses a mark a change pruned may be after. A mark taken before the
+> last prune that deleted anything committed lost nothing to it; one taken
+> in a cluster the database has left since is refused.
 >
 > Nothing here has a time limit or a cap, as a PostgreSQL replication slot
 > has none: the engine never forgets a replica by itself, and a replica
