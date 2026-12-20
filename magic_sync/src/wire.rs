@@ -882,11 +882,34 @@ pub(crate) fn json_encode<R: serde::Serialize>(
         let value = match (column.int64, value) {
             (true, Value::Number(n)) => Value::String(n.to_string()),
             (_, Value::Null) => continue,
-            (_, value) => value,
+            (_, value) => by_name(value),
         };
         out.insert(column.name, value);
     }
     serde_json::to_vec(&out).map_err(|e| misuse(e.to_string()))
+}
+
+/// `value` with every object in it, however deep, in the order of its
+/// members' names: what a map of serde_json's keeps already, unless a build
+/// enables its `preserve_order` — then a map keeps the order its members
+/// were inserted in, which a `HashMap` field's serde draws anew in every
+/// process. The same row is then still the same bytes.
+fn by_name(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::Object(members) => {
+            let mut members: Vec<(String, Value)> = members.into_iter().collect();
+            members.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(
+                members
+                    .into_iter()
+                    .map(|(name, value)| (name, by_name(value)))
+                    .collect(),
+            )
+        }
+        Value::Array(values) => Value::Array(values.into_iter().map(by_name).collect()),
+        other => other,
+    }
 }
 
 /// A row [`json_encode`] wrote, read back: a column that is not there is
@@ -1470,6 +1493,63 @@ mod tests {
         assert!(String::from_utf8(encoded(&full).unwrap())
             .unwrap()
             .contains(r#""body":"b""#));
+    }
+
+    /// A column that is a map of its own.
+    #[derive(
+        sqlx::FromRow, Clone, Debug, PartialEq, crate::Row, serde::Serialize, serde::Deserialize,
+    )]
+    #[row(table = "tagged", mirror = "catalog")]
+    struct Tagged {
+        id: Uuid,
+        tags: sqlx::types::Json<
+            std::collections::HashMap<String, Vec<std::collections::HashMap<String, i64>>>,
+        >,
+    }
+
+    /// An object nested in a column is written by name too, however deep:
+    /// the same row is the same bytes in every process, whatever order its
+    /// maps are drawn in.
+    #[test]
+    fn an_object_in_a_column_is_written_by_name() {
+        let inner: std::collections::HashMap<String, i64> =
+            (0..16).map(|n| (format!("k{n:02}"), n)).collect();
+        let row = Tagged {
+            id: Uuid::nil(),
+            tags: sqlx::types::Json(
+                (0..16)
+                    .map(|n| (format!("x{n:02}"), vec![inner.clone()]))
+                    .collect(),
+            ),
+        };
+        let text = String::from_utf8(encoded(&row).unwrap()).unwrap();
+        let names = |prefix: char| -> Vec<usize> {
+            text.match_indices(&format!("\"{prefix}"))
+                .map(|(at, _)| at)
+                .collect()
+        };
+        let order = |prefix: char| -> Vec<String> {
+            names(prefix)
+                .into_iter()
+                .map(|at| text[at + 1..at + 4].to_owned())
+                .collect()
+        };
+        let tags = order('x');
+        let mut sorted = tags.clone();
+        sorted.sort();
+        assert_eq!(tags.len(), 16, "{text}");
+        assert_eq!(tags, sorted, "{text}");
+        let keys = order('k');
+        for chunk in keys.chunks(16) {
+            let mut sorted = chunk.to_vec();
+            sorted.sort();
+            assert_eq!(chunk, sorted.as_slice(), "{text}");
+        }
+        let columns = Table::of::<Tagged>().columns;
+        assert_eq!(
+            json_decode::<Tagged>("tagged", &columns, text.as_bytes()).unwrap(),
+            row
+        );
     }
 
     #[test]
