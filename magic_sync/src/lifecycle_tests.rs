@@ -1220,3 +1220,35 @@ async fn a_prune_lets_go_of_no_mark_a_hold_is_taking(pool: crate::DbPool) {
         Some(other.id())
     );
 }
+
+/// A replica held in one partition that the host makes live in another
+/// before the relay looks is provisioned there, as any replica made live:
+/// it is not forgotten in the same breath.
+#[sqlx::test(migrations = false)]
+async fn a_replica_held_and_made_live_in_another_partition_is_provisioned(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let c = world.newcomer().await;
+    world.hold(c, world.mark().await).await;
+    let elsewhere = Uuid::now_v7();
+    sqlx::query("INSERT INTO fixture.items (id, partition_id, name) VALUES ($1, $2, 'there')")
+        .bind(Uuid::now_v7())
+        .bind(elsewhere)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE fixture.t_replicas SET partition_id = $2, live = true WHERE id = $1")
+        .bind(c)
+        .bind(elsewhere)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let wire = Fake::default();
+    world.pass(&wire).await;
+    assert_eq!(world.lifecycle(c).await, Lifecycle::Provisioning);
+    assert_eq!(world.retained(c).await, None);
+    assert_eq!(
+        wire.delivered()[&c],
+        BTreeSet::from(["there".to_owned()]),
+        "the snapshot of the partition it is live in"
+    );
+}

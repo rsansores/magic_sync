@@ -2417,7 +2417,8 @@ impl Planner {
         let name = literal(self.name);
         // A replica held in a partition the relation no longer places it in
         // is held no more: its mark says what it had of the partition it was
-        // held in, not of the one it is in now.
+        // held in, not of the one it is in now. One made live arrives
+        // instead, and is provisioned where it is.
         let placed = self.replicas.partition.map_or(String::new(), |column| {
             format!(
                 " AND x.{} IS NOT DISTINCT FROM r.partition_id",
@@ -2464,6 +2465,7 @@ impl Planner {
              vanished AS (UPDATE sync.replicas r SET partition_id = NULL, \
                             lifecycle = 'forgotten', mark = NULL, lifecycle_at = now() \
                            WHERE r.lifecycle = 'pending' AND r.audience = {name} \
+                             AND r.replica_id NOT IN (SELECT id FROM arrived) \
                              AND NOT EXISTS (SELECT 1 FROM {} x WHERE x.id = r.replica_id{placed})) \
              SELECT count(*) FROM claimed",
             Self::replicas_of(self.replicas),
