@@ -27,7 +27,8 @@ A **bulk load** writes one partition without a note per row:
   table bound to its partition: one broadcast in every audience that holds
   it, copied from by none and read by no view that routes a table, whose
   rows go to the replicas of their partition alone, and to one that holds a
-  row pointing at them. Everything else is noted as ever: a delete, a row
+  row pointing at them. Everything else is noted as ever: a delete, an update that changes a row's
+  key, a row
   of another table — one that follows another, or that a replica, a group
   or a view places, may go to a replica of another partition — a row that
   moves into or out of the partition, a group's members, and everything a

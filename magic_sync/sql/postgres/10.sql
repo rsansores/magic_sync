@@ -115,8 +115,13 @@ BEGIN
     -- Written by a bulk load, in its partition before and after.
     IF TG_OP <> 'DELETE' AND TG_ARGV[1] <> '' THEN
         v_bulk := sync.bulk_partition();
+        -- An update that keeps the row's key: one whose key changed is gone
+        -- from its old key, noted as ever.
         IF v_bulk IS NOT NULL
-           AND (TG_OP = 'INSERT' OR (to_jsonb(OLD) ->> TG_ARGV[1])::UUID = v_bulk)
+           AND (TG_OP = 'INSERT' OR ((to_jsonb(OLD) ->> TG_ARGV[1])::UUID = v_bulk
+                                     AND (SELECT bool_and((to_jsonb(OLD) ->> k)
+                                                          IS NOT DISTINCT FROM (to_jsonb(NEW) ->> k))
+                                            FROM unnest(v_key) AS a(k))))
            AND (to_jsonb(NEW) ->> TG_ARGV[1])::UUID = v_bulk THEN
             RETURN NULL;
         END IF;

@@ -150,8 +150,9 @@ impl Load {
     /// Enlists the caller's transaction — `READ COMMITTED` — in the load,
     /// until it ends: the triggers note none of its inserts and updates of
     /// a row of a table bound to its partition (broadcast) in the load's
-    /// partition before and after. A delete, a row of any other table, and
-    /// a row that crosses into or out of the partition are noted as ever.
+    /// partition before and after. A delete, an update of a row's key, a row
+    /// of any other table, and a row that crosses into or out of the
+    /// partition are noted as ever.
     /// Holds the load open until the transaction ends: [`finish`] waits for
     /// it.
     ///

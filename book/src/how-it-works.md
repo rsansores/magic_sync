@@ -432,7 +432,8 @@ and after. Every other trigger notes as ever: a row that follows another,
 or that a replica, a group or a view places, may travel to a replica of
 another partition. A delete, a row crossing into or out of the partition
 (noted on both sides, as any move), and whatever a transaction not enlisted
-writes are noted too. So a change another user makes during the load, or
+writes are noted too, and so is an update that changes a row's key. So a
+change another user makes during the load, or
 one a transaction still running at the load's mark commits after it, is a
 note after the mark, and what the load wrote is not: a replica that holds
 the load lacks only those. While the load is open, the prune keeps every

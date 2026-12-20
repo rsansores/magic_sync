@@ -940,3 +940,51 @@ async fn a_load_set_by_hand_holds_its_finish_too(pool: crate::DbPool) {
         .unwrap();
     assert!(matches!(other.enlist(&mut tx).await, Err(Error::Misuse(_))));
 }
+
+/// An update in the load's partition that changes a row's key is noted, as
+/// ever: the row is gone from its old key, which a replica of another
+/// partition may hold.
+#[sqlx::test(migrations = false)]
+async fn a_key_changed_by_a_load_is_noted(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let p = world.partition;
+    let id = world.write_items(None, p, &["keyed"]).await[0];
+    let load = world.begin_load(p, &[]).await;
+    let before = world.notes().await;
+    let mut tx = world.pool.begin().await.unwrap();
+    load.enlist(&mut tx).await.unwrap();
+    sqlx::query("UPDATE fixture.items SET name = 'renamed' WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE fixture.items SET id = gen_random_uuid() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let keys: Vec<String> = sqlx::query_scalar("SELECT row_key FROM sync.notes WHERE id > $1")
+        .bind(before)
+        .fetch_all(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        keys.len(),
+        2,
+        "the old key and the new, not the rename: {keys:?}"
+    );
+    assert_eq!(keys[0], id.to_string());
+}
+
+/// A pass that only marks changes done unplanned did work: the relay goes
+/// on to the next pass at once.
+#[sqlx::test(migrations = false)]
+async fn changes_done_unplanned_count_as_work(pool: crate::DbPool) {
+    let world = world(pool).await;
+    world
+        .write_items(None, Uuid::now_v7(), &["nobody's", "nobody's either"])
+        .await;
+    let outcome = world.pass(&Wire::new(0)).await;
+    assert_eq!((outcome.done, outcome.unplanned), (0, 2));
+}

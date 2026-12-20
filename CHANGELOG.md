@@ -178,7 +178,7 @@ added).
   of a table bound to its partition — broadcast in every audience that
   holds it, each partitioned by one column, copied from by none, read by no
   routing view — note none of its inserts and updates of a row in the
-  load's partition before and after. A delete, a row of any other table, a
+  load's partition before and after. A delete, an update of a row's key, a row of any other table, a
   row that crosses into or out of the partition, a group's members, what a
   routing view reads, and whatever a transaction not enlisted writes — an
   edit during the load, a transaction in flight at the mark — are noted as

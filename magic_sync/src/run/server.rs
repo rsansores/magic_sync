@@ -804,7 +804,9 @@ impl<S: Senders, T: Transport> Server<S, T> {
         for (replica, why) in &published.failing {
             tracing::warn!(%replica, why, "sync: a replica could not be sent to — it waits, the others carry on");
         }
-        Ok(outcome.done + outcome.refreshed + published.sent)
+        // Notes done unplanned are work done too: the next pass follows
+        // at once, as after any other.
+        Ok(outcome.done + outcome.refreshed + outcome.unplanned + published.sent)
     }
 
     /// The relay, for as long as this process holds `lock`: the passes and
