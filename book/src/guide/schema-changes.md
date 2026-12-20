@@ -36,10 +36,10 @@ same bytes, nothing to send.
 | A type that writes some values otherwise — text made a number, another scale | Only the rows whose value is written otherwise (`007` becomes `7`; `12` stays `12`). | Expand and contract: a new column of the new type, filled, readers moved, the old one dropped — each step cheap. |
 | A codec's version raised, its mapping changing k rows | Those k rows. | Raise it whenever a test of a mapping's bytes fails. |
 | A rule — `sync`, `active`, the routing view, groups, references, `from` | The rows the rule now sends a replica that it lacks, and the rows it no longer sends it taken back; what stays stays. In a view read `from`, only the rows whose bytes change. | A rule that moves many rows, at a quiet hour. |
-| A table new to the audience | That table, whole — every row its rule sends each replica — and nothing else. | Alone in its deploy, if large. |
+| A table new to the audience | That table, whole — every row its rule sends each replica, or, with no rule of its own, every row what a replica holds needs (the followers of its rows, the rows they point at) — and nothing else. | Alone in its deploy, if large. |
 | A table no longer held | Nothing. The server lets go of what it kept of it; each replica keeps its rows until its own migration drops the table. | — |
 | A table held again, after a deploy let go of it | Refused, unless allowed: its replicas may still hold rows of it the server deleted since, which only a snapshot sweeps. | A table dropped stays dropped; a new one under another name is new. |
-| A table's key — its columns, their types | Refused, unless allowed: see below. | Keys of a mirrored table never change. A new key is a new table: declare it, fill it, drop the old one once nothing reads it. |
+| A table's key — its columns, their types, a key column's scale or length | Refused, unless allowed: see below. | Keys of a mirrored table never change. A new key is a new table: declare it, fill it, drop the old one once nothing reads it. |
 | The replicas' relation, what makes one live, the partition column | Refused, unless allowed. | A migration with a window. |
 
 Several changes in one deploy send the sum of what each sends alone.

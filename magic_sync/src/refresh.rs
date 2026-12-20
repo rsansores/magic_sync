@@ -54,6 +54,17 @@ pub(crate) struct Pending {
     pub(crate) replica: Option<Uuid>,
 }
 
+/// Whether a send of the held row aliased `h` to its replica is still to
+/// go: a change of it not done yet, parked ones included, which goes to
+/// every replica holding it; or the row set aside for its replica, which
+/// a retry carries there — and only there.
+const PLANNED: &str = "(EXISTS (SELECT 1 FROM sync.notes n \
+                          WHERE n.kind = 'row' AND n.relation = h.relation \
+                            AND n.row_key = h.row_key AND n.done_at IS NULL) \
+                        OR EXISTS (SELECT 1 FROM sync.quarantine q \
+                          WHERE q.replica_id = h.replica_id AND q.relation = h.relation \
+                            AND q.row_key = h.row_key))";
+
 /// A refresh or a rebase as the notes keep it: its id, kind, table, the
 /// last key gone past, its partition and its replica.
 type Noted = (
@@ -174,9 +185,9 @@ pub(crate) async fn step<P: Sync + 'static>(
     let held: Vec<(Uuid, String, i64)> = sqlx::query_as(&format!(
         "SELECT h.replica_id, h.row_key, h.sent_hash FROM sync.held h {replicas} \
           WHERE h.relation = $1 AND h.row_key = ANY($5) AND h.sent_hash IS NOT NULL \
-            AND NOT {refused} AND NOT ({stale} AND {planned}) AND NOT {provisioning}",
+            AND NOT {refused} AND NOT ({stale} AND {PLANNED}) \
+            AND NOT {provisioning}",
         refused = crate::plan::REFUSED,
-        planned = crate::baseline::PLANNED_AGAIN,
         provisioning = crate::baseline::PROVISIONING,
     ))
     .bind(&note.table)

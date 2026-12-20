@@ -579,25 +579,7 @@ impl World {
         let mut conn = self.pool.acquire().await.expect("a connection");
         let planner = self.engine.only();
         for (replica, model) in &self.replicas {
-            let mut expected: BTreeMap<(String, String), Vec<u8>> = BTreeMap::new();
-            for &i in &planner.order {
-                let wanted = planner
-                    .wanted(&mut conn, i, None, Some(&[*replica]))
-                    .await
-                    .expect("wanted");
-                let keys: Vec<String> = wanted.into_iter().map(|(_, k)| k).collect();
-                if keys.is_empty() {
-                    continue;
-                }
-                let encoded = planner
-                    .encode(&mut conn, &self.codecs, i, &keys, usize::MAX)
-                    .await
-                    .expect("encoded");
-                assert!(encoded.failed.is_empty(), "{:?}", encoded.failed);
-                for (key, bytes) in encoded.rows {
-                    expected.insert((planner.table(i).to_owned(), key), bytes);
-                }
-            }
+            let expected = self.wanted(&mut conn, *replica).await;
             // What a replica keeps of a table it is no longer sent is its
             // own: the server lets go of it, and sends it nothing of it.
             let declared: BTreeSet<&str> =
@@ -609,7 +591,12 @@ impl World {
                 .cloned()
                 .collect();
             let wanted: BTreeSet<(String, String)> = expected.keys().cloned().collect();
-            assert_eq!(held, wanted, "{replica} holds the rows it should");
+            assert!(
+                held == wanted,
+                "{replica} holds the rows it should: more {:?}, fewer {:?}",
+                held.difference(&wanted).collect::<Vec<_>>(),
+                wanted.difference(&held).collect::<Vec<_>>()
+            );
             for (row, bytes) in &expected {
                 let holds = &model.rows[row];
                 if row.0 == "tags" {
@@ -671,27 +658,77 @@ impl World {
     /// bytes the server would send it.
     async fn expected(&self) -> BTreeMap<(Uuid, String, String), Vec<u8>> {
         let mut conn = self.pool.acquire().await.expect("a connection");
-        let planner = self.engine.only();
         let mut out = BTreeMap::new();
         for replica in self.replicas.keys() {
-            for &i in &planner.order {
-                let keys: Vec<String> = planner
-                    .wanted(&mut conn, i, None, Some(&[*replica]))
+            for ((table, key), bytes) in self.wanted(&mut conn, *replica).await {
+                out.insert((*replica, table, key), bytes);
+            }
+        }
+        out
+    }
+
+    /// What `replica` should hold, by table and key, as the server would
+    /// send it: what the rules send it, then what those rows need — the
+    /// comments that follow its cards, the boards its cards point at.
+    async fn wanted(
+        &self,
+        conn: &mut crate::Conn,
+        replica: Uuid,
+    ) -> BTreeMap<(String, String), Vec<u8>> {
+        let planner = self.engine.only();
+        let mut out: BTreeMap<(String, String), Vec<u8>> = BTreeMap::new();
+        let mut keys_of: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        for &i in &planner.order {
+            let keys: Vec<String> = planner
+                .wanted(conn, i, None, Some(&[replica]))
+                .await
+                .expect("wanted")
+                .into_iter()
+                .map(|(_, k)| k)
+                .collect();
+            keys_of.insert(i, keys);
+        }
+        let cards: Vec<Uuid> = planner
+            .index("cards")
+            .map(|i| {
+                keys_of[&i]
+                    .iter()
+                    // A card keyed by its partition too: its id is last.
+                    .map(|k| k.rsplit('|').next().unwrap_or(k).parse().expect("a card"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (table, sql) in [
+            (
+                "comments",
+                "SELECT id::text FROM fixture.comments WHERE card_id = ANY($1)",
+            ),
+            (
+                "boards",
+                "SELECT DISTINCT board_id::text FROM fixture.cards \
+                  WHERE id = ANY($1) AND board_id IS NOT NULL",
+            ),
+        ] {
+            if let Some(i) = planner.index(table) {
+                let keys: Vec<String> = sqlx::query_scalar(sql)
+                    .bind(&cards)
+                    .fetch_all(&mut *conn)
                     .await
-                    .expect("wanted")
-                    .into_iter()
-                    .map(|(_, k)| k)
-                    .collect();
-                if keys.is_empty() {
-                    continue;
-                }
-                let encoded = planner
-                    .encode(&mut conn, &self.codecs, i, &keys, usize::MAX)
-                    .await
-                    .expect("encoded");
-                for (key, bytes) in encoded.rows {
-                    out.insert((*replica, planner.table(i).to_owned(), key), bytes);
-                }
+                    .expect("what the cards need");
+                keys_of.insert(i, keys);
+            }
+        }
+        for (i, keys) in keys_of {
+            if keys.is_empty() {
+                continue;
+            }
+            let encoded = planner
+                .encode(conn, &self.codecs, i, &keys, usize::MAX)
+                .await
+                .expect("encoded");
+            assert!(encoded.failed.is_empty(), "{:?}", encoded.failed);
+            for (key, bytes) in encoded.rows {
+                out.insert((planner.table(i).to_owned(), key), bytes);
             }
         }
         out
@@ -1133,6 +1170,188 @@ struct Label {
     id: Uuid,
     partition_id: Uuid,
     name: String,
+}
+
+/// A table new to the audience with no rule of its own — rows that follow
+/// a card, a board cards point at — is sent as what brings it needs it:
+/// the followers of every card a replica holds, the boards its cards point
+/// at.
+#[sqlx::test(migrations = false)]
+async fn a_table_added_with_no_rule_of_its_own_is_sent_as_needed(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "CREATE TABLE fixture.comments ( \
+                 id UUID PRIMARY KEY, partition_id UUID NOT NULL, \
+                 card_id UUID NOT NULL REFERENCES fixture.cards (id), body TEXT NOT NULL); \
+             CREATE INDEX ON fixture.comments (card_id); \
+             INSERT INTO fixture.comments SELECT uuidv7(), partition_id, id, 'said' \
+               FROM fixture.cards WHERE code IN ('3', '4');",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                tags(),
+                Codec::json::<Comment>(None),
+            ],
+        )
+        .await;
+    assert_eq!(
+        world.settle().await,
+        Sent {
+            upserts: 2 * 2 * 2,
+            ..Sent::default()
+        },
+        "two comments a partition, to each of its two replicas"
+    );
+    world.check().await;
+    world
+        .deploy(
+            "CREATE TABLE fixture.boards ( \
+                 id UUID PRIMARY KEY, partition_id UUID NOT NULL, name TEXT NOT NULL); \
+             INSERT INTO fixture.boards SELECT uuidv7(), partition_id, 'board' \
+               FROM fixture.lists; \
+             INSERT INTO fixture.boards SELECT uuidv7(), partition_id, 'unused' \
+               FROM fixture.lists; \
+             ALTER TABLE fixture.cards ADD COLUMN board_id UUID REFERENCES fixture.boards (id); \
+             CREATE INDEX ON fixture.cards (board_id); \
+             ALTER TABLE fixture.cards DISABLE TRIGGER USER; \
+             UPDATE fixture.cards c SET board_id = b.id FROM fixture.boards b \
+              WHERE b.partition_id = c.partition_id AND b.name = 'board' AND c.code IN ('5', '6'); \
+             ALTER TABLE fixture.cards ENABLE TRIGGER USER;",
+            vec![
+                lists(),
+                Codec::json::<Board>(None),
+                Codec::json::<CardOnBoard>(None),
+                tags(),
+                Codec::json::<Comment>(None),
+            ],
+        )
+        .await;
+    assert_eq!(
+        world.settle().await,
+        Sent {
+            upserts: (1 + 2) * 2 * 2,
+            ..Sent::default()
+        },
+        "the board two cards a partition point at, and those cards, to each replica"
+    );
+    world.check().await;
+}
+
+/// Follows a card.
+#[derive(sqlx::FromRow, Clone, Debug, serde::Serialize, serde::Deserialize, crate::Row)]
+#[row(
+    table = "comments",
+    schema = "fixture",
+    mirror = "catalog",
+    sync = "follows(card_id)"
+)]
+struct Comment {
+    id: Uuid,
+    partition_id: Uuid,
+    card_id: Uuid,
+    body: String,
+}
+
+/// What cards point at: no rule of its own.
+#[derive(sqlx::FromRow, Clone, Debug, serde::Serialize, serde::Deserialize, crate::Row)]
+#[row(table = "boards", schema = "fixture", mirror = "catalog")]
+struct Board {
+    id: Uuid,
+    partition_id: Uuid,
+    name: String,
+}
+
+/// A card on a board.
+#[derive(sqlx::FromRow, Clone, Debug, serde::Serialize, serde::Deserialize, crate::Row)]
+#[row(
+    table = "cards",
+    schema = "fixture",
+    mirror = "catalog",
+    sync = "broadcast"
+)]
+struct CardOnBoard {
+    id: Uuid,
+    partition_id: Uuid,
+    list_id: Option<Uuid>,
+    title: String,
+    code: String,
+    shown: bool,
+    board_id: Option<Uuid>,
+}
+
+/// A key column whose type changed — a scale, a length — writes keys
+/// otherwise: refused as another key is, unless allowed.
+#[sqlx::test(migrations = false)]
+async fn a_key_column_retyped_is_refused_as_another_key(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let planner = world.engine.only();
+    let before = planner.shapes();
+    let mut after = before.clone();
+    let tags = after.tables.get_mut("tags").expect("tags");
+    let at = tags
+        .columns
+        .iter()
+        .position(|c| c == "id")
+        .expect("its key");
+    tags.types[at] = "numeric(12,3)".to_owned();
+    let refused = planner.changes(Some(&before), &after).unwrap_err();
+    assert!(
+        refused.to_string().contains("allow_full_table(\"tags\")"),
+        "{refused}"
+    );
+    let mut allowed = planner.clone();
+    allowed.allowed.tables.push("tags");
+    assert!(allowed.changes(Some(&before), &after).unwrap().reprovision);
+}
+
+/// A row set aside for one replica, tried again there, holds back no
+/// other replica's refresh of it: the retry goes only where the row was
+/// set aside.
+#[sqlx::test(migrations = false)]
+async fn a_retry_for_one_replica_holds_back_no_others_refresh(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    // The whole table in one batch: the retry is still pending as the
+    // refresh goes past the row.
+    world.batch = 100;
+    let partition = world.partitions[0];
+    let holders: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM fixture.t_replicas WHERE partition_id = $1 ORDER BY id")
+            .bind(partition)
+            .fetch_all(&world.pool)
+            .await
+            .unwrap();
+    let card: Uuid =
+        sqlx::query_scalar("SELECT id FROM fixture.cards WHERE partition_id = $1 AND code = '5'")
+            .bind(partition)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    // The card changed with no send to come for the second holder, and set
+    // aside for the first — which holds it no more as the server records
+    // it — where a retry carries it.
+    world
+        .exec(&format!(
+            "ALTER TABLE fixture.cards DISABLE TRIGGER USER; \
+             UPDATE fixture.cards SET title = 'changed' WHERE id = '{card}'; \
+             ALTER TABLE fixture.cards ENABLE TRIGGER USER; \
+             INSERT INTO sync.notes (kind, relation, row_key, done_at) \
+             VALUES ('row', 'cards', '{card}', now()); \
+             DELETE FROM sync.held WHERE replica_id = '{first}' AND row_key = '{card}'; \
+             INSERT INTO sync.quarantine (replica_id, relation, row_key, cause, reason) \
+             VALUES ('{first}', 'cards', '{card}', 'server', 'set aside'); \
+             INSERT INTO sync.notes (kind, relation, row_key) VALUES ('retry', 'cards', '{card}');",
+            first = holders[0]
+        ))
+        .await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.cards ADD COLUMN note TEXT",
+            vec![lists(), Codec::json::<CardNote>(None), tags()],
+        )
+        .await;
+    world.settle().await;
+    world.check().await;
 }
 
 /// A table the audience held once, let go of, and held again: its

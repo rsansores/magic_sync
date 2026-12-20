@@ -3052,7 +3052,22 @@ impl Planner {
                 changes.reruled.push(name.clone());
                 continue;
             };
-            if old.key != shape.key || old.relation != shape.relation {
+            // A key column whose type changed writes its key otherwise —
+            // a scale, a length — as surely as another key.
+            let key_columns: Vec<&str> = shape
+                .key
+                .iter()
+                .filter_map(|k| k.split(' ').next())
+                .collect();
+            let typed = |s: &Shape, column: &str| {
+                s.columns
+                    .iter()
+                    .position(|c| c == column)
+                    .and_then(|at| s.types.get(at).cloned())
+            };
+            let key_retyped = !old.types.is_empty()
+                && key_columns.iter().any(|c| typed(old, c) != typed(shape, c));
+            if old.key != shape.key || old.relation != shape.relation || key_retyped {
                 reprovision(
                     format!(
                         "`{name}` is keyed otherwise — {:?} of {}, from {:?} of {} — which \
@@ -3491,9 +3506,25 @@ impl Planner {
             .bind(&partitions)
             .fetch_all(&mut *conn)
             .await?;
+            // A table with no rule of its own is held as what points at it,
+            // or what it follows, needs it: those are put in question too,
+            // so what they keep brings it — every row of it they need.
+            let bringers: Vec<usize> = self
+                .references()
+                .filter(|(_, r)| r.parent == i)
+                .map(|(c, _)| c)
+                .chain(
+                    self.followers()
+                        .filter(|(f, _, _)| *f == i)
+                        .map(|(_, _, p)| p),
+                )
+                .collect();
             for replica in replicas {
                 reassigned.insert((i, replica));
                 requestioned.insert((i, replica));
+                for &b in &bringers {
+                    requestioned.insert((b, replica));
+                }
             }
         }
         sqlx::query("INSERT INTO sync_requestioned SELECT * FROM unnest($1::int4[], $2::uuid[])")
