@@ -26,6 +26,13 @@ pub fn product() -> Codec<()> {
 }
 // ANCHOR_END: codec
 
+// ANCHOR: version
+/// The same table, once its mapping changed what a row turns into.
+pub fn product_v2() -> Codec<()> {
+    Codec::new::<Product, ProductRow>(product_to_wire, product_from_wire, None).version("2")
+}
+// ANCHOR_END: version
+
 // ANCHOR: mapping
 fn product_to_wire(p: Product) -> Result<ProductRow, MapError> {
     Ok(ProductRow {

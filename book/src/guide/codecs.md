@@ -47,6 +47,31 @@ A row that does not encode is set aside on the server, for every replica
 that was to get it; one that does not decode on a replica is refused there,
 and reported. Either comes back once a fix lets it through.
 
+A row's bytes are its **canonical form**: the same row always turns into
+the same bytes. `Codec::json` writes the columns in the order of their names
+and leaves a column whose value is null out — a replica reads a column that
+is not there as null — so a column added, empty on every row, changes no
+row's bytes. A protobuf message leaves out a field at its default and writes
+the rest in the order of their tags already; give it no `map` field, whose
+entries are written in no fixed order.
+
+## The version of a mapping: `Codec::version`
+
+What a codec writes of a row can change while its message and its columns
+stay the same: a mapper that fills a field another way, or rounds a value
+otherwise. The server cannot see that, so the host says it, by a label it
+raises whenever the bytes a row turns into change:
+
+```rust,ignore
+{{#include ../../snippets/src/codecs.rs:version}}
+```
+
+The version is part of what the server declares of the table, beside its
+columns and its rule. None declared is the empty version, the one every
+build before versions declared. Keep the bytes of a fixed set of rows per
+table in a file beside your tests, and a test that fails when they change:
+that is what tells you to raise the version.
+
 ## What the server knows about a sender: `P` and `place`
 
 `Codec<P>` carries a type `P` of yours: what the server knows about a replica

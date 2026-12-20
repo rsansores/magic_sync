@@ -891,6 +891,30 @@ mod tests {
         );
     }
 
+    /// A row that travels as a protobuf message is fingerprinted by its
+    /// bytes ([`crate::wire::Codec::new`]): the same row must always encode
+    /// to the same bytes, which a `map` field breaks — its entries are
+    /// written in no fixed order. No message of `proto/sync.proto` has one,
+    /// the engine's own rows (a wish) among them; a host holds its own
+    /// messages to the same rule.
+    #[test]
+    fn no_message_of_sync_proto_has_a_map() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let files = protox::compile(["sync.proto"], [format!("{root}/proto")])
+            .expect("sync.proto compiles");
+        let mut found = Vec::new();
+        let mut messages: Vec<_> = files.file.iter().flat_map(|f| &f.message_type).collect();
+        while let Some(message) = messages.pop() {
+            for nested in &message.nested_type {
+                if nested.options.as_ref().is_some_and(|o| o.map_entry()) {
+                    found.push(format!("{}.{}", message.name(), nested.name()));
+                }
+                messages.push(nested);
+            }
+        }
+        assert!(found.is_empty(), "map fields: {found:?}");
+    }
+
     #[test]
     fn limits_are_what_they_were_built_with_and_carry_a_row() {
         let limits = Limits::new(3, ENVELOPE_ROOM + 7).unwrap();

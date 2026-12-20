@@ -267,8 +267,13 @@ fn a_json_rows_fingerprint_leaves_its_nulls_out() {
         memo: None,
         pages: None,
     });
-    assert_ne!(before, after, "the wire still carries the null");
+    assert_eq!(before, after, "the wire leaves the null out too");
     assert_eq!(sent_hash(true, &before), sent_hash(true, &after));
+    // As a build before 0.9.0 wrote it, the null spelled out.
+    let spelled = format!(
+        r#"{{"id":"{id}","memo":null,"pages":null,"partition_id":"{partition}","title":"t"}}"#
+    );
+    assert_eq!(sent_hash(true, spelled.as_bytes()), sent_hash(true, &after));
     let filled = encode(&Card {
         id,
         partition_id: partition,

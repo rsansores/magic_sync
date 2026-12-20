@@ -2560,6 +2560,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0xb0ed_c0e6_c5eb_ddf3,
         0x608a_d287_6f11_952d,
         0x829b_5572_d599_79c8,
+        0x1b62_6864_d351_c8d7,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -2691,6 +2692,41 @@ async fn a_schema_of_version_5_is_upgraded_keeping_what_replicas_hold(pool: crat
             .await
             .expect("the job");
     assert_eq!(baseline, (3, 0, None, None), "about to begin, three to go");
+}
+
+/// A database of version 8 is brought to 9 keeping what its audiences
+/// declared: the digest each ran with, and no parts yet — the first relay
+/// to run keeps them.
+#[sqlx::test(migrations = false)]
+async fn a_schema_of_version_8_is_upgraded_keeping_what_audiences_declared(pool: crate::DbPool) {
+    let mut conn = pool.acquire().await.expect("a connection");
+    sqlx::raw_sql("DROP SCHEMA IF EXISTS sync CASCADE")
+        .execute(&mut *conn)
+        .await
+        .expect("drop the schema");
+    for step in 1..=8 {
+        sqlx::raw_sql(&migration(step).expect("a released step"))
+            .execute(&mut *conn)
+            .await
+            .expect("the step");
+    }
+    sqlx::raw_sql("INSERT INTO sync.audiences (name, declared) VALUES ('a', 'digest')")
+        .execute(&mut *conn)
+        .await
+        .expect("an audience of version 8");
+    let mut tx = conn.begin().await.expect("a transaction");
+    migrate(&mut tx).await.expect("upgraded");
+    tx.commit().await.expect("upgraded");
+    assert_eq!(
+        version(&mut conn).await.unwrap(),
+        Some(crate::SERVER_SCHEMA_VERSION)
+    );
+    let kept: (String, String, Option<serde_json::Value>) =
+        sqlx::query_as("SELECT name, declared, tables FROM sync.audiences")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("kept");
+    assert_eq!(kept, ("a".to_owned(), "digest".to_owned(), None));
 }
 
 /// A database of version 6 is brought to 7 keeping what it records of its
@@ -4175,6 +4211,115 @@ async fn a_codec_that_writes_rows_otherwise_declares_otherwise(pool: crate::DbPo
         .only()
         .declared();
     assert_ne!(before, after);
+}
+
+/// The version of a codec's mapping is part of what a row carries: a deploy
+/// that raises it declares otherwise, and keeps it with the table. A
+/// declaration of no version is written as every build before versions
+/// wrote it (the golden declarations hold that).
+#[sqlx::test(migrations = false)]
+async fn a_codec_of_another_version_declares_otherwise(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    let codecs = codecs();
+    let mut tables: Vec<&Table> = codecs.iter().map(|c| &c.table).collect();
+    let before = Engine::new_one(&mut world.conn, &tables, REPLICAS)
+        .await
+        .expect("an engine");
+    let encoding = codecs
+        .iter()
+        .find(|c| c.table.name == "t_families")
+        .expect("families")
+        .table
+        .encoding;
+    let families = Table {
+        version: "2",
+        encoding,
+        ..Table::of::<Family>()
+    };
+    for table in &mut tables {
+        if table.name == families.name {
+            *table = &families;
+        }
+    }
+    let after = Engine::new_one(&mut world.conn, &tables, REPLICAS)
+        .await
+        .expect("an engine");
+    let (before, after) = (before.only(), after.only());
+    assert_ne!(before.declared(), after.declared());
+    assert!(
+        after.declared().contains(r#" version "2""#),
+        "{}",
+        after.declared()
+    );
+    let shapes = after.shapes();
+    for (name, shape) in &shapes.tables {
+        let expected = if name == "t_families" { "2" } else { "" };
+        assert_eq!(shape.version, expected, "{name}");
+        let mut unversioned = shape.clone();
+        unversioned.version = String::new();
+        assert_eq!(before.shapes().tables[name], unversioned, "{name}");
+    }
+}
+
+/// A database whose engine kept only the digest of what the audience
+/// declares — every build before the declaration was kept part by part —
+/// is taken as it is: the same declaration provisions nothing and sends
+/// nothing, and is kept part by part from then on. The format the relay
+/// keeps the declaration in is never taken for a change of it.
+#[sqlx::test(migrations = false)]
+async fn a_declaration_kept_only_as_its_digest_sends_nothing_and_is_kept_in_parts(
+    pool: crate::DbPool,
+) {
+    let mut world = world(pool).await;
+    world.settle().await;
+    let partition = world.partitions[0];
+    sqlx::query("INSERT INTO fixture.t_families (id, partition_id, name) VALUES ($1, $2, 'f')")
+        .bind(Uuid::now_v7())
+        .bind(partition)
+        .execute(&mut *world.conn)
+        .await
+        .expect("a family");
+    world.settle().await;
+    let drawn = "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM sync.messages";
+    let before: i64 = sqlx::query_scalar(drawn)
+        .fetch_one(&mut *world.conn)
+        .await
+        .expect("drawn");
+    let digest: String = sqlx::query_scalar("SELECT declared FROM sync.audiences")
+        .fetch_one(&mut *world.conn)
+        .await
+        .expect("the digest");
+    sqlx::raw_sql("UPDATE sync.audiences SET tables = NULL")
+        .execute(&mut *world.conn)
+        .await
+        .expect("as an earlier build kept it");
+    let mut tx = world.conn.begin().await.expect("a transaction");
+    world.engine.observe(&mut tx).await.expect("observed");
+    let resyncs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sync.notes WHERE kind = 'resync' AND done_at IS NULL",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("resyncs");
+    assert_eq!(resyncs, 0, "nothing provisioned again");
+    let (kept, tables): (String, serde_json::Value) =
+        sqlx::query_as("SELECT declared, tables FROM sync.audiences")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("kept");
+    tx.commit().await.expect("commit");
+    assert_eq!(kept, digest, "the same digest");
+    assert_eq!(
+        serde_json::from_value::<Shapes>(tables).expect("the parts"),
+        world.engine.only().shapes(),
+        "kept part by part"
+    );
+    world.settle().await;
+    let after: i64 = sqlx::query_scalar(drawn)
+        .fetch_one(&mut *world.conn)
+        .await
+        .expect("drawn");
+    assert_eq!(after, before, "nothing sent");
 }
 
 /// A replica holds a row in the version a parked change left it at, and

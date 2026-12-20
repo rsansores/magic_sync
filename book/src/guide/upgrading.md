@@ -42,6 +42,20 @@ when the server is back.
 Each replica upgrades its own database when its new build starts, whenever
 that is: a fleet is never upgraded at once, and does not need to be.
 
+### 0.9.0: the declaration kept part by part
+
+Schema 8 keeps what each audience declares part by part, table by table,
+beside the digest the relay compared until now (`sync.audiences.tables`):
+what a later deploy's declaration is compared with, to tell what changed of
+which table. The step adds the column; the first relay of the new build
+whose audience declares what the digest says keeps the parts, and provisions
+nothing — the same declaration, kept another way, is never a change.
+
+A table that travels as JSON is written without its null columns: a
+replica of every release reads a column that is not there as null, so
+nothing changes for one, and the fingerprints of what was sent are of that
+form already ([How it works](../how-it-works.md#fingerprints-of-what-was-sent)).
+
 ### 0.7.0: the fingerprints of what was sent
 
 Schema 6 gives every row the server records a replica holding a
@@ -95,8 +109,9 @@ more, a column added — provisions every live replica of that audience again,
 and no other, and lets go of what it kept for them of a table they hold no
 more. That is an alarm in the log,
 and a deploy's worth of traffic: change declarations on purpose. A change
-to how a codec encodes a row that leaves its columns alone is not seen:
-provision the replicas yourself ([Provisioning](provisioning.md)).
+to how a codec encodes a row that leaves its columns alone is not seen
+unless you raise the codec's version ([`Codec::version`](codecs.md#the-version-of-a-mapping-codecversion)),
+which is part of what the relay compares.
 
 On a replica, what it wrote of a table its build does not send up — one
 that no longer goes up, or not yet, after a rollback — stays, set aside and
