@@ -34,8 +34,11 @@ contract 2 (unchanged: fields, a type and an answer added).
   (`sync.pruned`), locked against a hold until it commits, and a hold locks
   that row shared until its transaction ends, which no prune waits for — it
   prunes nothing then. A prune runs in a `READ COMMITTED` transaction.
-  `resume`, as `forget`, clears how sending to the replica went — failures,
-  the last error, the retry time and the heals' backoff. A pending or suspended replica keeps every note of its
+  `resume`, as `forget` and the host letting a replica go, clears how
+  sending to the replica went — failures, the last error, the retry time,
+  refusals and the heals' backoff. A note planned after a suspension is
+  never stamped done before it, the clock set back or not: what a suspended
+  replica retains of what was planned after it is judged by that stamp. A pending or suspended replica keeps every note of its
   partition — or of none — written after its mark past the prune, done or
   not (but provisionings, and retries of what was set aside), a suspended
   one those not planned when it was suspended too, however long it

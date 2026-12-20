@@ -1617,3 +1617,71 @@ async fn a_replica_resumed_is_not_failing_from_before(pool: crate::DbPool) {
         0
     );
 }
+
+/// A replica the host lets go of while sends to it failed is not failing,
+/// nor waiting out their backoff, when the host makes it live again: how
+/// sending to it went is forgotten with the rest, as `forget` forgets it.
+#[sqlx::test(migrations = false)]
+async fn a_replica_the_host_lets_go_of_forgets_how_sending_to_it_went(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let wire = Fake::default();
+    world.settle_all(&wire).await;
+    sqlx::query(
+        "UPDATE sync.replicas SET failures = 3, last_error = 'unreachable', refusals = 2, \
+                heals = 4, retry_after = now() + interval '1 hour' WHERE replica_id = $1",
+    )
+    .bind(a)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    world.live(a, false).await;
+    world.pass(&wire).await;
+    assert_eq!(world.lifecycle(a).await, Lifecycle::Forgotten);
+    assert_eq!(
+        world
+            .count(
+                "SELECT count(*) FROM sync.replicas WHERE failures > 0 OR retry_after IS NOT NULL \
+                    OR last_error IS NOT NULL OR refusals > 0 OR heals > 0"
+            )
+            .await,
+        0
+    );
+    world.item("back").await;
+    world.live(a, true).await;
+    world.pass(&wire).await;
+    assert!(wire.delivered()[&a].contains("back"), "provisioned at once");
+}
+
+/// What was planned after a replica was suspended is retained for it
+/// even when the clock is set back after the suspension: a note is never
+/// stamped done before the suspension it was planned after.
+#[sqlx::test(migrations = false)]
+async fn a_suspended_replica_retains_what_was_planned_after_whatever_the_clock(
+    pool: crate::DbPool,
+) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let wire = Fake::default();
+    world.settle_all(&wire).await;
+    world.item("unplanned").await;
+    world.suspend(Scope::Replicas(&[a])).await;
+    // As if the clock was set back an hour once the mark was taken.
+    sqlx::query(
+        "UPDATE sync.marks m SET taken_at = taken_at + interval '1 hour' \
+           FROM sync.replicas r WHERE r.mark = m.id AND r.replica_id = $1",
+    )
+    .bind(a)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    world.settle_all(&wire).await;
+    assert_eq!(
+        world
+            .count("SELECT count(*) FROM sync.notes WHERE kind = 'row' AND done_at IS NULL")
+            .await,
+        0,
+        "planned for the others"
+    );
+    assert_eq!(world.retained(a).await.expect("suspended").notes, 1);
+}

@@ -153,7 +153,7 @@ pub(crate) fn retains(n: &str, r: &str, m: &str) -> String {
         "({n}.kind NOT IN ('resync', 'retry') \
           AND ({n}.partition_id IS NULL OR {n}.partition_id = {r}.partition_id) \
           AND ({} OR ({r}.lifecycle = 'suspended' \
-                       AND ({n}.done_at IS NULL OR {n}.done_at > {m}.taken_at))))",
+                       AND ({n}.done_at IS NULL OR {n}.done_at >= {m}.taken_at))))",
         after(n, m)
     )
 }
@@ -184,6 +184,22 @@ pub(crate) const MARK: &str = "INSERT INTO sync.marks (snapshot, noted, xact, ta
      SELECT pg_current_snapshot(), coalesce(pg_sequence_last_value('sync.notes_id_seq'), 0), \
             pg_current_xact_id_if_assigned(), clock_timestamp() \
      RETURNING id";
+
+/// How sending to a replica went — failures, the last error, when it is
+/// tried again, refusals, the heals' backoff — forgotten, as SQL to `SET`
+/// on `sync.replicas`: a replica forgotten, or resumed, is not failing for
+/// what failed before.
+pub(crate) const UNSENT: &str =
+    "failures = 0, retry_after = NULL, last_error = NULL, refusals = 0, heals = 0";
+
+/// When a note is done, as SQL: now, or — the clock set back since a
+/// replica was suspended — when the latest suspension was taken, so that a
+/// note planned after a suspension is never stamped before it, whatever the
+/// clock did: what a suspended replica retains ([`retains`]) of what was
+/// planned after it was suspended is judged by that stamp.
+pub(crate) const DONE_AT: &str = "greatest(now(), (SELECT max(dm.taken_at) FROM sync.replicas dr \
+                                     JOIN sync.marks dm ON dm.id = dr.mark \
+                                    WHERE dr.lifecycle = 'suspended'))";
 
 /// Whether the mark `$1` may have lost a change to a prune, as a row —
 /// none for a mark not taken, or let go of — locking the mark against a
@@ -587,7 +603,7 @@ impl Engine {
         let resumed: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
             "UPDATE sync.replicas r SET lifecycle = 'active', mark = NULL, \
                     lifecycle_at = clock_timestamp(), \
-                    failures = 0, retry_after = NULL, last_error = NULL, refusals = 0, heals = 0 \
+                    {UNSENT} \
               WHERE r.live AND r.lifecycle IN ('suspended', 'forgotten') AND {IN_SCOPE} \
               RETURNING r.replica_id, r.partition_id"
         ))
@@ -631,7 +647,7 @@ impl Engine {
             "UPDATE sync.replicas r SET lifecycle = 'forgotten', mark = NULL, \
                     lifecycle_at = clock_timestamp(), \
                     partition_id = CASE WHEN r.live THEN r.partition_id END, \
-                    failures = 0, retry_after = NULL, last_error = NULL, refusals = 0, heals = 0 \
+                    {UNSENT} \
               WHERE r.lifecycle <> 'forgotten' AND {IN_SCOPE} \
               RETURNING r.replica_id"
         ))

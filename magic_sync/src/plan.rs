@@ -1703,7 +1703,7 @@ impl Engine {
         // forgotten, as one no longer live is, and so is one held for an
         // audience no longer declared; and so is what the engine kept of an
         // audience no longer declared.
-        sqlx::query(
+        sqlx::query(&format!(
             "WITH gone AS (SELECT replica_id FROM sync.replicas \
                             WHERE (live OR lifecycle = 'pending') \
                               AND (audience IS NULL OR audience <> ALL($1))), \
@@ -1716,27 +1716,30 @@ impl Engine {
              UPDATE sync.replicas r SET live = false, partition_id = NULL, \
                     lifecycle = 'forgotten', mark = NULL, \
                     lifecycle_at = CASE WHEN r.lifecycle = 'forgotten' THEN r.lifecycle_at \
-                                        ELSE now() END \
+                                        ELSE now() END, {} \
                FROM gone g WHERE r.replica_id = g.replica_id",
-        )
+            crate::lifecycle::UNSENT
+        ))
         .bind(&names)
         .execute(&mut *conn)
         .await?;
         // A change of a table no audience notes any more — no longer
         // declared, or of an audience gone — is done: nothing plans it.
-        sqlx::query(
-            "UPDATE sync.notes SET done_at = now() \
-              WHERE done_at IS NULL AND kind IN ('row', 'retry') AND relation <> ALL($1)",
-        )
+        sqlx::query(&format!(
+            "UPDATE sync.notes SET done_at = {} \
+                  WHERE done_at IS NULL AND kind IN ('row', 'retry') AND relation <> ALL($1)",
+            crate::lifecycle::DONE_AT
+        ))
         .bind(self.noted_tables())
         .execute(&mut *conn)
         .await?;
         // And so is a change of a table no view routing a table reads any
         // more.
-        sqlx::query(
-            "UPDATE sync.notes SET done_at = now() \
-              WHERE done_at IS NULL AND kind = 'rerouted' AND relation <> ALL($1)",
-        )
+        sqlx::query(&format!(
+            "UPDATE sync.notes SET done_at = {} \
+                  WHERE done_at IS NULL AND kind = 'rerouted' AND relation <> ALL($1)",
+            crate::lifecycle::DONE_AT
+        ))
         .bind(self.routed_tables())
         .execute(&mut *conn)
         .await?;
@@ -2460,7 +2463,7 @@ impl Planner {
              released AS (UPDATE sync.replicas r SET live = false, partition_id = NULL, \
                             lifecycle = 'forgotten', mark = NULL, \
                             lifecycle_at = CASE WHEN r.lifecycle = 'forgotten' THEN r.lifecycle_at \
-                                                ELSE now() END \
+                                                ELSE now() END, {} \
                            FROM gone g WHERE r.replica_id = g.replica_id), \
              vanished AS (UPDATE sync.replicas r SET partition_id = NULL, \
                             lifecycle = 'forgotten', mark = NULL, lifecycle_at = now() \
@@ -2470,6 +2473,7 @@ impl Planner {
              SELECT count(*) FROM claimed",
             Self::replicas_of(self.replicas),
             resync_sql("SELECT id, partition FROM arrived"),
+            crate::lifecycle::UNSENT,
             self.replicas.relation
         ))
         .bind(declared)
@@ -4421,10 +4425,13 @@ pub async fn note_resync(
 
 /// Marks notes the engine has sent and recorded.
 pub(crate) async fn mark_done(conn: &mut Conn, ids: &[i64]) -> Result<(), Error> {
-    sqlx::query("UPDATE sync.notes SET done_at = now() WHERE id = ANY($1)")
-        .bind(ids)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(&format!(
+        "UPDATE sync.notes SET done_at = {} WHERE id = ANY($1)",
+        crate::lifecycle::DONE_AT
+    ))
+    .bind(ids)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
