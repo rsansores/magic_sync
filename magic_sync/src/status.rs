@@ -648,7 +648,10 @@ pub enum NoteKind {
     /// A group was given to or taken from `replica`.
     Assigned,
     /// What a routed table's view reads of `table` changed: the view is
-    /// asked again for every replica of a partition.
+    /// asked again for every replica of a partition. Or a deploy changed
+    /// `table`'s rule, or how its rows are written: what its rules send, or
+    /// its rows as they are written now, compared with what each replica
+    /// holds.
     Rerouted,
     /// `replica` is provisioned again.
     Resync,
@@ -763,7 +766,7 @@ mod stored {
             "row" | "retry" => NoteKind::Row,
             "members" => NoteKind::Members,
             "assigned" => NoteKind::Assigned,
-            "rerouted" => NoteKind::Rerouted,
+            "rerouted" | "reruled" | "refresh" | "rebase" => NoteKind::Rerouted,
             "resync" => NoteKind::Resync,
             _ => return Ok(None),
         };
@@ -1848,7 +1851,7 @@ impl Engine {
                 "SELECT n.id, n.kind, n.relation AS table, n.row_key AS key, \
                         n.replica_id AS replica, n.attempts, n.last_error, n.parked_at \
                    FROM sync.notes n WHERE {NOTES_IN_SCOPE} AND n.parked_at IS NOT NULL \
-                    AND {} \
+                    AND ({} OR (kind IN ('refresh', 'rebase') AND relation IS NOT NULL)) \
                   ORDER BY n.id LIMIT $4",
                 crate::plan::READABLE
             ))

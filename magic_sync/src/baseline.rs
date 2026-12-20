@@ -13,8 +13,10 @@
 //!   carries, its members whose value is `null` left out and the rest in
 //!   the order of their names, byte by byte, each written `"name":value` —
 //!   the name as JSON writes a string, the value exactly as the wire wrote it
-//!   — between `{` and `}`, separated by `,`, with no whitespace. The wire
-//!   itself still carries the nulls;
+//!   — between `{` and `}`, separated by `,`, with no whitespace: since
+//!   0.9.0 what the wire carries too ([`crate::wire`]); before, the wire
+//!   carried the nulls, and the fingerprint of what such a build sent is
+//!   the same;
 //! - any other table — a protobuf message of the host's ([`Codec::new`]),
 //!   which leaves out a field at its default and writes the rest in the
 //!   order of their tags already — the bytes on the wire as they are.
@@ -30,8 +32,8 @@
 //! ([`step`]) takes theirs: a batch at a time, in short transactions of
 //! their own beside the passes, it encodes each such row again with the
 //! codec this build declares — the one the replicas were sent with, since a
-//! build that declares otherwise provisions them again on its first pass —
-//! and records its fingerprint. It sends nothing, and changes nothing a
+//! build that writes a table's rows otherwise refuses to start until every
+//! fingerprint is taken ([`crate::refresh`]) — and records its fingerprint. It sends nothing, and changes nothing a
 //! replica holds. It assumes what the digests do: that a replica holds the
 //! version the server records it holding. So it leaves a row the replica
 //! refused — it holds what the server does not know, and the engine sends
@@ -136,7 +138,7 @@ type Held = (String, String, Uuid, Option<String>, bool, bool, bool);
 /// the relay and the planner look it up: the version the replica holds is
 /// older than the row when it is past `h.noted` — a change still to go, or
 /// one planned that left the replica its version.
-const NEWEST: &str = "(SELECT max(n.id) FROM sync.notes n \
+pub(crate) const NEWEST: &str = "(SELECT max(n.id) FROM sync.notes n \
                        WHERE n.kind = 'row' AND n.relation = h.relation \
                          AND n.row_key = h.row_key)";
 
@@ -162,9 +164,9 @@ const PLANNED_AGAIN: &str = "(EXISTS (SELECT 1 FROM sync.notes n \
 
 /// Whether the replica of the held row aliased `h` is to be provisioned
 /// again: every row its rules send it goes again, with its fingerprint,
-/// and what it holds now may not be what this build would send — a build
-/// that declares otherwise asks for it. Its rows wait for it.
-const PROVISIONING: &str = "EXISTS (SELECT 1 FROM sync.notes n \
+/// and what it holds now may not be what this build would send. Its rows
+/// wait for it.
+pub(crate) const PROVISIONING: &str = "EXISTS (SELECT 1 FROM sync.notes n \
                               WHERE n.kind = 'resync' AND n.replica_id = h.replica_id \
                                 AND n.done_at IS NULL)";
 

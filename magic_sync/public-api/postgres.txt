@@ -144,6 +144,8 @@ impl core::panic::unwind_safe::UnwindSafe for magic_sync::lifecycle::Retention
 pub mod magic_sync::plan
 pub struct magic_sync::plan::Audience<P>
 impl<P> magic_sync::plan::Audience<P>
+pub fn magic_sync::plan::Audience<P>::allow_full_table(self, &'static str) -> Self
+pub fn magic_sync::plan::Audience<P>::allow_reprovision(self) -> Self
 pub fn magic_sync::plan::Audience<P>::codecs(&self) -> &[magic_sync::wire::Codec<P>]
 pub fn magic_sync::plan::Audience<P>::name(&self) -> &'static str
 pub fn magic_sync::plan::Audience<P>::new(&'static str, magic_sync::plan::Replicas, alloc::vec::Vec<magic_sync::wire::Codec<P>>) -> Self
@@ -431,6 +433,7 @@ pub magic_sync::run::server::Settings::limits: magic_sync::envelope::Limits
 pub magic_sync::run::server::Settings::outbox_bytes: core::num::nonzero::NonZeroU64
 pub magic_sync::run::server::Settings::outbox_messages: core::num::nonzero::NonZeroU32
 pub magic_sync::run::server::Settings::prune_after: core::time::Duration
+pub magic_sync::run::server::Settings::refresh_batch: core::num::nonzero::NonZeroU32
 pub magic_sync::run::server::Settings::replica_backoff: magic_sync::run::Backoff
 pub magic_sync::run::server::Settings::retention_alarm: core::option::Option<core::num::nonzero::NonZeroU64>
 pub magic_sync::run::server::Settings::retry_every: core::time::Duration

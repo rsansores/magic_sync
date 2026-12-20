@@ -15,3 +15,40 @@ COMMENT ON COLUMN sync.audiences.tables IS
     '{<table>: {place, relation, key, rule, columns, reads, codec, version}}} — what the '
     'digest in declared is of, as the engine compares a deploy''s with it. NULL until a relay '
     'of schema 9 or later ran with the declaration whose digest declared holds.';
+
+-- A deploy that changes how a table's rows are written, or which replica
+-- holds which, sends only what would arrive different: no audience is
+-- provisioned again for it.
+--
+-- refresh: every row of relation the audience's replicas hold, a batch at a
+-- time, encoded again and sent where its fingerprint differs from what the
+-- replica was sent; rebase: the same, but nothing sent — the fingerprints
+-- taken again, as when only columns were dropped; reruled: what the
+-- audience's rules send the replicas of partition_id (every partition, when
+-- NULL) of relation compared with what they hold, the difference sent and
+-- taken back. A refresh or a rebase keeps in row_key the last key it went
+-- past, so that it goes on where it was.
+ALTER TABLE sync.notes ADD COLUMN audience TEXT;
+ALTER TABLE sync.notes DROP CONSTRAINT notes_kind_check;
+ALTER TABLE sync.notes ADD CONSTRAINT notes_kind_check
+    CHECK (kind IN ('row', 'retry', 'members', 'assigned', 'resync', 'rerouted', 'refresh',
+                    'rebase', 'reruled'));
+
+COMMENT ON COLUMN sync.notes.kind IS
+    'row: a row of relation changed. retry: a row set aside is tried again where it was set '
+    'aside, and nothing else. members: a row joined or left a group. assigned: a group was '
+    'given to or taken from replica_id. rerouted: what a routed table''s view reads of '
+    'relation changed in partition_id — in every partition, when NULL. resync: replica_id is '
+    'provisioned again. refresh: every row of relation the replicas of audience hold — of '
+    'partition_id, or replica_id, when given — is encoded again, a batch at a time, and sent '
+    'where it differs from what was sent; row_key is the last key gone past. rebase: the '
+    'same, its fingerprints taken again and nothing sent. reruled: what the rules of audience '
+    'send the replicas of partition_id of relation (every partition, when NULL) is compared '
+    'with what they hold.';
+COMMENT ON COLUMN sync.notes.audience IS
+    'The audience a refresh, a rebase or a reruled note is of: a table two audiences hold is '
+    'written and placed by each its own way. NULL for every other kind.';
+
+-- An audience's refreshes, rebases and rules to compare again, oldest first.
+CREATE INDEX notes_refresh ON sync.notes (audience, id)
+    WHERE kind IN ('refresh', 'rebase', 'reruled') AND done_at IS NULL;

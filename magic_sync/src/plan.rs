@@ -125,6 +125,19 @@ pub struct Audience<P> {
     pub(crate) name: &'static str,
     pub(crate) replicas: Replicas,
     pub(crate) codecs: Vec<Codec<P>>,
+    pub(crate) allowed: Allowed,
+}
+
+/// What a deploy may change of an audience that sends its replicas every
+/// row of a table again, or every table: the host's say, by name, for that
+/// deploy ([`Audience::allow_full_table`], [`Audience::allow_reprovision`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Allowed {
+    /// Tables whose key may change.
+    pub(crate) tables: Vec<&'static str>,
+    /// Its replicas, their partition, or a declaration the engine cannot
+    /// compare part by part, may change.
+    pub(crate) reprovision: bool,
 }
 
 impl<P> std::fmt::Debug for Audience<P> {
@@ -149,7 +162,36 @@ impl<P> Audience<P> {
             name,
             replicas,
             codecs,
+            allowed: Allowed::default(),
         }
+    }
+
+    /// The same audience, which a deploy may give `table` another key — its
+    /// columns, or their types: a change of which row is which, that no
+    /// replica can be sent as a difference. Without it the server refuses
+    /// to start on such a deploy, and says so; with it, every replica of the
+    /// audience is provisioned again, from scratch. A key that changes is a
+    /// new table: declare it as one, fill it, and drop the old one once
+    /// nothing reads it, and nothing is provisioned again. Remove the call
+    /// once the deploy ran: it allows that change in every later one too.
+    #[must_use]
+    pub fn allow_full_table(mut self, table: &'static str) -> Self {
+        self.allowed.tables.push(table);
+        self
+    }
+
+    /// The same audience, which a deploy may change its replicas' relation,
+    /// what makes one live or its partition column — which replica is
+    /// which — or change as the engine cannot tell part by part (a
+    /// database whose engine kept only a digest of the declaration, before
+    /// 0.9.0, and a deploy that also changes it). Without it the server
+    /// refuses to start on such a deploy; with it, every replica of the
+    /// audience is provisioned again, from scratch. Remove the call once
+    /// the deploy ran.
+    #[must_use]
+    pub fn allow_reprovision(mut self) -> Self {
+        self.allowed.reprovision = true;
+        self
     }
 
     /// Its name.
@@ -241,6 +283,8 @@ pub(crate) struct Plan {
     owned: Vec<&'static str>,
     /// Every column a row of it carries.
     columns: Vec<&'static str>,
+    /// The type of each, as the relation its columns are read from says.
+    types: Vec<String>,
     /// How large a row aliased `t` is, as SQL: every column it carries, as
     /// long as it is rather than as the database stores it.
     size: String,
@@ -267,6 +311,11 @@ pub(crate) struct Shape {
     pub(crate) rule: String,
     /// The columns a row carries.
     pub(crate) columns: Vec<String>,
+    /// The type of each column, as the relation it is read from says: a
+    /// type changed may write a value otherwise. Not in the digest, whose
+    /// text every earlier build wrote without it.
+    #[serde(default)]
+    pub(crate) types: Vec<String>,
     /// What a row's columns are read from when not the table, and the
     /// parents whose columns it copies.
     pub(crate) reads: String,
@@ -282,6 +331,31 @@ pub(crate) struct Shape {
 pub(crate) struct Shapes {
     pub(crate) replicas: String,
     pub(crate) tables: BTreeMap<String, Shape>,
+}
+
+/// The digest the engine keeps of a declaration's text.
+async fn digest(conn: &mut Conn, text: String) -> Result<String, Error> {
+    Ok(sqlx::query_scalar("SELECT encode(sync.digest($1), 'hex')")
+        .bind(text)
+        .fetch_one(&mut *conn)
+        .await?)
+}
+
+/// What a deploy changed of an audience's declaration, and what the
+/// engine sends for it ([`Planner::changes`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Changes {
+    /// Tables new to the audience, or whose rule changed, parents first:
+    /// what the rules send compared with what each replica holds.
+    pub(crate) reruled: Vec<String>,
+    /// Tables whose rows are written otherwise: each row held encoded
+    /// again, and sent where its bytes differ.
+    pub(crate) refreshed: Vec<String>,
+    /// Tables that only dropped columns: their fingerprints taken again.
+    pub(crate) rebased: Vec<String>,
+    /// Every replica of the audience provisioned again, as the host
+    /// allows.
+    pub(crate) reprovision: bool,
 }
 
 /// A plan: what a batch of changes asks of every replica. The rows it sends
@@ -351,6 +425,14 @@ pub(crate) enum Change {
     },
     /// A replica is provisioned again, from scratch.
     Resync { replica: Uuid },
+    /// What the rules of `audience` send of `table` to the replicas of
+    /// `partition` — of every partition, `None` — is compared with what they
+    /// hold, every row of it in question: a deploy changed its rule.
+    Reruled {
+        audience: String,
+        table: String,
+        partition: Option<Uuid>,
+    },
 }
 
 /// Rows of one table, encoded: by key text, and the ones that cannot go,
@@ -503,6 +585,8 @@ pub(crate) struct Planner {
     /// Parents before children.
     pub(crate) order: Vec<usize>,
     pub(crate) replicas: Replicas,
+    /// What a deploy may change that provisions its replicas again.
+    pub(crate) allowed: Allowed,
 }
 
 impl std::fmt::Debug for Planner {
@@ -523,6 +607,7 @@ pub(crate) struct Declared<'a> {
     pub(crate) name: &'static str,
     pub(crate) replicas: Replicas,
     pub(crate) tables: Vec<&'a Table>,
+    pub(crate) allowed: Allowed,
 }
 
 impl<'a> Declared<'a> {
@@ -534,6 +619,7 @@ impl<'a> Declared<'a> {
                 name: a.name,
                 replicas: a.replicas,
                 tables: a.codecs.iter().map(|c| &c.table).collect(),
+                allowed: a.allowed.clone(),
             })
             .collect()
     }
@@ -759,6 +845,10 @@ CREATE TEMP TABLE IF NOT EXISTS sync_kept (
 CREATE TEMP TABLE IF NOT EXISTS sync_sends (
     rel INTEGER, row_key TEXT, replica_id UUID, lacks BOOLEAN) ON COMMIT DELETE ROWS;
 CREATE TEMP TABLE IF NOT EXISTS sync_touched (replica_id UUID PRIMARY KEY) ON COMMIT DELETE ROWS;
+CREATE TEMP TABLE IF NOT EXISTS sync_requestioned (rel INTEGER, replica_id UUID,
+    PRIMARY KEY (rel, replica_id)) ON COMMIT DELETE ROWS;
+CREATE TEMP TABLE IF NOT EXISTS sync_refreshed (rel INTEGER, row_key TEXT, replica_id UUID,
+    PRIMARY KEY (rel, row_key, replica_id)) ON COMMIT DELETE ROWS;
 CREATE TEMP TABLE IF NOT EXISTS sync_settled (replica_id UUID, relation TEXT, row_key TEXT)
     ON COMMIT DELETE ROWS;
 ";
@@ -773,6 +863,7 @@ DELETE FROM sync_live; DELETE FROM sync_batch; DELETE FROM sync_changed;
 DELETE FROM sync_regrouped; DELETE FROM sync_reassigned; DELETE FROM sync_released;
 DELETE FROM sync_blocked; DELETE FROM sync_suspect; DELETE FROM sync_kept;
 DELETE FROM sync_sends; DELETE FROM sync_touched; DELETE FROM sync_settled;
+DELETE FROM sync_requestioned;
 ";
 
 /// Parses a key back into its parts, as the table's key columns type them.
@@ -1158,6 +1249,9 @@ impl Engine {
                 wrong.join("\n")
             )));
         }
+        for planner in &engine.audiences {
+            planner.check_declared(conn).await?;
+        }
         let missing = engine.indexes_missing(conn).await?;
         if !missing.is_empty() {
             let ddl: Vec<String> = missing.iter().map(Index::ddl).collect();
@@ -1191,6 +1285,13 @@ impl Engine {
         migrate(conn).await?;
         crate::row::parity(conn, &tables_of(audiences)).await?;
         let engine = Self::read(conn, audiences).await?;
+        for planner in &engine.audiences {
+            planner.check_declared(conn).await?;
+        }
+        // The tables new to every audience that holds them, as the engine
+        // last ran: the first pass sends each whole, by its rule, and
+        // nothing else.
+        let new = engine.new_tables(conn).await?;
         let live = live_triggers(conn).await?;
         for stray in engine.strays(&live) {
             let drop = format!(
@@ -1214,7 +1315,7 @@ impl Engine {
                 // Disabled, or firing for some writes only: what it let by
                 // was never noted.
                 unnoted |= !existing.plain;
-            } else if expected.function == "note_row" {
+            } else if expected.function == "note_row" && !new.contains(&expected.on.sql()) {
                 let has_rows: bool = sqlx::query_scalar(&format!(
                     "SELECT EXISTS (SELECT 1 FROM {})",
                     expected.on.sql()
@@ -1241,6 +1342,37 @@ impl Engine {
             }
         }
         Ok(engine)
+    }
+
+    /// The tables, as SQL names them, that are new to every audience that
+    /// holds them, as each kept what it declared when the engine last ran:
+    /// a table an audience that kept nothing, or only a digest, holds is
+    /// not new.
+    async fn new_tables(&self, conn: &mut Conn) -> Result<BTreeSet<String>, Error> {
+        let kept: Vec<(String, Option<serde_json::Value>)> =
+            sqlx::query_as("SELECT name, tables FROM sync.audiences")
+                .fetch_all(&mut *conn)
+                .await?;
+        let kept: HashMap<String, Shapes> = kept
+            .into_iter()
+            .filter_map(|(name, parts)| Some((name, serde_json::from_value(parts?).ok()?)))
+            .collect();
+        let mut new = BTreeSet::new();
+        let mut old = BTreeSet::new();
+        for planner in &self.audiences {
+            for plan in &planner.plans {
+                let relation = plan.relation.sql();
+                match kept.get(planner.name) {
+                    Some(shapes) if !shapes.tables.contains_key(plan.table) => {
+                        new.insert(relation);
+                    }
+                    _ => {
+                        old.insert(relation);
+                    }
+                }
+            }
+        }
+        Ok(new.difference(&old).cloned().collect())
     }
 
     /// The statements that create every trigger the server needs for
@@ -1397,9 +1529,10 @@ impl Engine {
                     audience.name
                 )));
             }
-            planners.push(
-                Planner::read(conn, audience.name, &audience.tables, audience.replicas).await?,
-            );
+            let mut planner =
+                Planner::read(conn, audience.name, &audience.tables, audience.replicas).await?;
+            planner.allowed = audience.allowed.clone();
+            planners.push(planner);
         }
         let mut engine = Engine {
             audiences: planners,
@@ -1780,6 +1913,23 @@ impl Engine {
         .bind(self.routed_tables())
         .execute(&mut *conn)
         .await?;
+        // And so is a refresh, a rebase or a rule to compare again of a
+        // table its audience no longer holds, or of an audience gone.
+        let (audiences, tables): (Vec<&str>, Vec<&str>) = self
+            .audiences
+            .iter()
+            .flat_map(|a| a.plans.iter().map(move |p| (a.name, p.table)))
+            .unzip();
+        sqlx::query(
+            "UPDATE sync.notes n SET done_at = now() \
+              WHERE n.done_at IS NULL AND n.kind IN ('refresh', 'rebase', 'reruled') \
+                AND NOT EXISTS (SELECT 1 FROM unnest($1::text[], $2::text[]) AS d(a, t) \
+                                 WHERE d.a = n.audience AND d.t = n.relation)",
+        )
+        .bind(&audiences)
+        .bind(&tables)
+        .execute(&mut *conn)
+        .await?;
         Ok(())
     }
 
@@ -1793,6 +1943,7 @@ impl Engine {
             Change::Members { table, .. } => !p.groups_through(table, |g| &g.members).is_empty(),
             Change::Assigned { table, .. } => !p.groups_through(table, |g| &g.assigned).is_empty(),
             Change::Rerouted { table, .. } => p.routes_through(table),
+            Change::Reruled { audience, .. } => p.name == audience,
             Change::Resync { .. } => true,
         };
         knows(planner) || !self.audiences.iter().any(knows)
@@ -2050,6 +2201,7 @@ impl Planner {
                     .map(|c| c.name)
                     .collect(),
                 columns: t.columns.iter().map(|c| c.name).collect(),
+                types: Vec::new(),
                 size: String::new(),
                 encoding: t.encoding,
                 version: t.version,
@@ -2241,6 +2393,11 @@ impl Planner {
             )
             .await?;
             let columns = typed_columns(conn, &plan.read).await?;
+            plan.types = plan
+                .columns
+                .iter()
+                .map(|c| type_of(&columns, c).unwrap_or_default())
+                .collect();
             // The length of text and bytes is read off the stored value
             // without decompressing it; anything else, as its text.
             plan.size = plan
@@ -2275,6 +2432,7 @@ impl Planner {
             by_name,
             order,
             replicas,
+            allowed: Allowed::default(),
         })
     }
 
@@ -2371,6 +2529,7 @@ impl Planner {
                     p.active, p.route, p.group
                 ),
                 columns: p.columns.iter().map(|c| (*c).to_owned()).collect(),
+                types: p.types.clone(),
                 reads,
                 codec: p.encoding.to_owned(),
                 version: p.version.to_owned(),
@@ -2569,49 +2728,24 @@ impl Planner {
     }
 
     /// Compares what decides which rows the audience's replicas hold and
-    /// what a row carries with what the engine last ran with: when it
-    /// changed — a deploy that routes a table otherwise, mirrors one more or
-    /// one less, sends another column — every live replica of the audience
-    /// is provisioned again, and what the engine kept for them of a table
-    /// the audience no longer holds is let go of. On the first run after an engine of one audience learned of
-    /// audiences, an audience that took over that engine's replicas
-    /// (`legacy`), or declares what it ran with, compares with what it ran
-    /// with.
+    /// what a row carries with what the engine last ran with, table by
+    /// table ([`Planner::changes`]), and notes what a change sends: the
+    /// difference of rows a rule now sends — a table new to the audience
+    /// whole — and each row a table now writes otherwise whose bytes
+    /// differ, and nothing else; what the engine kept for the replicas of a
+    /// table the audience no longer holds is let go of. A change the engine
+    /// cannot send as a difference is refused ([`Error::Misuse`]), and
+    /// nothing is kept of it, unless the host allows it: then every replica
+    /// of the audience is provisioned again. On the first run after an
+    /// engine of one audience learned of audiences, an audience that took
+    /// over that engine's replicas (`legacy`), or declares what it ran
+    /// with, compares with what it ran with.
     async fn redeclared(&self, conn: &mut Conn, legacy: bool) -> Result<(), Error> {
-        let declared = self.declared();
-        let shapes = serde_json::to_value(self.shapes())
-            .map_err(|e| Error::Misuse(format!("the declaration as JSON: {e}")))?;
-        let now: String = sqlx::query_scalar("SELECT encode(sync.digest($1), 'hex')")
-            .bind(&declared)
-            .fetch_one(&mut *conn)
-            .await?;
-        let own: Option<(String, Option<serde_json::Value>)> =
-            sqlx::query_as("SELECT declared, tables FROM sync.audiences WHERE name = $1")
-                .bind(self.name)
-                .fetch_optional(&mut *conn)
-                .await?;
-        if let Some((own, tables)) = &own {
-            if *own == now {
-                // The same declaration: kept part by part as this build
-                // keeps it, should an earlier build have kept only its
-                // digest. Nothing is sent.
-                if tables.as_ref() != Some(&shapes) {
-                    sqlx::query("UPDATE sync.audiences SET tables = $2 WHERE name = $1")
-                        .bind(self.name)
-                        .bind(&shapes)
-                        .execute(&mut *conn)
-                        .await?;
-                }
-                return Ok(());
-            }
-        }
-        let before = match own.map(|(own, _)| own) {
-            Some(own) => Some(own),
-            None => sqlx::query_scalar::<_, Option<String>>("SELECT declared FROM sync.version")
-                .fetch_one(&mut *conn)
-                .await?
-                .filter(|ran| legacy || *ran == now),
+        let Some((now, shapes, changes)) = self.compared(conn, legacy).await? else {
+            return Ok(());
         };
+        let parts = serde_json::to_value(&shapes)
+            .map_err(|e| Error::Misuse(format!("the declaration as JSON: {e}")))?;
         sqlx::query(
             "INSERT INTO sync.audiences (name, declared, tables) VALUES ($1, $2, $3) \
              ON CONFLICT (name) DO UPDATE SET declared = EXCLUDED.declared, \
@@ -2619,13 +2753,12 @@ impl Planner {
         )
         .bind(self.name)
         .bind(&now)
-        .bind(&shapes)
+        .bind(&parts)
         .execute(&mut *conn)
         .await?;
-        if before.is_none_or(|before| before == now) {
+        let Some(changes) = changes else {
             return Ok(());
-        }
-        tracing::warn!(audience = self.name, "sync: what places the rows changed since the engine last ran — every replica of the audience is provisioned again");
+        };
         let tables: Vec<&str> = self.plans.iter().map(|p| p.table).collect();
         for sql in [
             "DELETE FROM sync.held WHERE relation <> ALL($1) \
@@ -2641,13 +2774,293 @@ impl Planner {
                 .execute(&mut *conn)
                 .await?;
         }
-        sqlx::query(&resync_sql(&format!(
-            "SELECT s.id, s.partition FROM {}",
-            self.replicas_sql()
-        )))
-        .execute(&mut *conn)
-        .await?;
+        if changes.reprovision {
+            tracing::warn!(audience = self.name, "sync: a deploy changed what the engine cannot send as a difference, as the host allows — every replica of the audience is provisioned again");
+            sqlx::query(&resync_sql(&format!(
+                "SELECT s.id, s.partition FROM {}",
+                self.replicas_sql()
+            )))
+            .execute(&mut *conn)
+            .await?;
+            return Ok(());
+        }
+        tracing::info!(
+            audience = self.name,
+            reruled = ?changes.reruled,
+            refreshed = ?changes.refreshed,
+            rebased = ?changes.rebased,
+            "sync: a deploy changed the declaration — only what would arrive different is sent"
+        );
+        // The rows a rule now sends first, then what is written otherwise:
+        // a refresh waits for the rules noted before it.
+        for table in &changes.reruled {
+            sqlx::query(&format!(
+                "INSERT INTO sync.notes (kind, relation, audience, partition_id) \
+                 SELECT DISTINCT 'reruled', $1, $2, s.partition FROM {}",
+                self.replicas_sql()
+            ))
+            .bind(table)
+            .bind(self.name)
+            .execute(&mut *conn)
+            .await?;
+        }
+        for (kind, tables) in [
+            ("refresh", &changes.refreshed),
+            ("rebase", &changes.rebased),
+        ] {
+            for table in tables {
+                // One under way begins again: what it went past was compared
+                // with what an earlier build wrote.
+                sqlx::query(
+                    "UPDATE sync.notes SET done_at = now() \
+                      WHERE kind IN ('refresh', 'rebase') AND relation = $1 AND audience = $2 \
+                        AND replica_id IS NULL AND done_at IS NULL",
+                )
+                .bind(table)
+                .bind(self.name)
+                .execute(&mut *conn)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO sync.notes (kind, relation, audience) VALUES ($1, $2, $3)",
+                )
+                .bind(kind)
+                .bind(table)
+                .bind(self.name)
+                .execute(&mut *conn)
+                .await?;
+            }
+        }
         Ok(())
+    }
+
+    /// Refuses to build an engine over a database whose last relay ran with
+    /// a declaration this one changes in a way it cannot send as a
+    /// difference, unless the host allows it — or that needs the
+    /// fingerprints of what was sent before they are all taken — as the
+    /// relay would refuse it: [`Planner::redeclared`]'s judgment, writing
+    /// nothing.
+    pub(crate) async fn check_declared(&self, conn: &mut Conn) -> Result<(), Error> {
+        // Replicas recorded under no audience: an engine of one audience
+        // ran, and the first audience to see them takes what it ran with.
+        let legacy: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS (SELECT 1 FROM sync.replicas r JOIN {} ON s.id = r.replica_id \
+                             WHERE r.live AND r.audience IS NULL)",
+            Self::replicas_of(self.replicas)
+        ))
+        .fetch_one(&mut *conn)
+        .await?;
+        self.compared(conn, legacy).await.map(|_| ())
+    }
+
+    /// The declaration's digest and parts, and what changed since the
+    /// engine last ran: `None` when nothing is to be written; changes
+    /// `None` when there were none to act on — the same declaration kept
+    /// another way, or the first the audience ran with.
+    async fn compared(
+        &self,
+        conn: &mut Conn,
+        legacy: bool,
+    ) -> Result<Option<(String, Shapes, Option<Changes>)>, Error> {
+        let now = digest(conn, self.declared()).await?;
+        let shapes = self.shapes();
+        let own: Option<(String, Option<serde_json::Value>)> =
+            sqlx::query_as("SELECT declared, tables FROM sync.audiences WHERE name = $1")
+                .bind(self.name)
+                .fetch_optional(&mut *conn)
+                .await?;
+        let kept = |parts: Option<serde_json::Value>| -> Option<Shapes> {
+            parts.and_then(|p| serde_json::from_value(p).ok())
+        };
+        let before: Option<(String, Option<Shapes>)> = match own {
+            Some((own, parts)) => Some((own, kept(parts))),
+            None => sqlx::query_scalar::<_, Option<String>>("SELECT declared FROM sync.version")
+                .fetch_one(&mut *conn)
+                .await?
+                .filter(|ran| legacy || *ran == now)
+                .map(|ran| (ran, None)),
+        };
+        let Some((ran, parts)) = before else {
+            return Ok(Some((now, shapes, None)));
+        };
+        if ran == now {
+            // The same declaration — but for what its digest does not
+            // cover, the columns' types — kept part by part as this build
+            // keeps it, should an earlier build have kept only its digest.
+            let Some(parts) = parts else {
+                return Ok(Some((now, shapes, None)));
+            };
+            if parts == shapes {
+                return Ok(None);
+            }
+            let changes = self.changes(Some(&parts), &shapes)?;
+            let changes = (changes != Changes::default()).then_some(changes);
+            if let Some(changes) = &changes {
+                self.fingerprinted(conn, changes).await?;
+            }
+            return Ok(Some((now, shapes, changes)));
+        }
+        // A digest only: what an earlier build declared, which declared no
+        // versions — this one's with none is that text.
+        let parts = match parts {
+            Some(parts) => Some(parts),
+            None => {
+                let mut unversioned = self.clone();
+                for plan in &mut unversioned.plans {
+                    plan.version = "";
+                }
+                (digest(conn, unversioned.declared()).await? == ran).then(|| unversioned.shapes())
+            }
+        };
+        let changes = self.changes(parts.as_ref(), &shapes)?;
+        self.fingerprinted(conn, &changes).await?;
+        Ok(Some((now, shapes, Some(changes))))
+    }
+
+    /// Refuses `changes` that refresh or rebase a table while the
+    /// fingerprints of what was sent are not all taken.
+    async fn fingerprinted(&self, conn: &mut Conn, changes: &Changes) -> Result<(), Error> {
+        if !changes.reprovision
+            && !(changes.refreshed.is_empty() && changes.rebased.is_empty())
+            && !crate::refresh::fingerprinted(conn).await?
+        {
+            return Err(Error::Misuse(format!(
+                "audience `{}`: the deploy changes how {:?} write their rows, which is sent as \
+                 the rows whose bytes differ from what each replica was sent — and the engine is \
+                 still taking the fingerprints of what was sent before it kept them \
+                 (`overview.baseline`): run the earlier declaration until they are all taken",
+                self.name,
+                changes
+                    .refreshed
+                    .iter()
+                    .chain(&changes.rebased)
+                    .collect::<Vec<_>>()
+            )));
+        }
+        Ok(())
+    }
+
+    /// What changed between what the audience declared when the engine
+    /// last ran (`before`, part by part; `None`, a digest only) and what it
+    /// declares now, table by table, and what that sends:
+    ///
+    /// - a table new to the audience, or whose rule changed — the relation
+    ///   its rows are read from, its route, what it points at, its groups,
+    ///   the view that routes it: what its rules send each replica is
+    ///   compared with what it holds (`reruled`), the difference sent and
+    ///   taken back;
+    /// - a table whose rows are written otherwise — a column added, its
+    ///   codec, the version of its mapping, the view its columns are read
+    ///   `from`, the parents it copies: every row a replica holds encoded
+    ///   again and sent where its bytes differ (`refresh`);
+    /// - a table that only dropped columns, written by the same codec at the
+    ///   same version: nothing sent, its fingerprints taken again
+    ///   (`rebase`);
+    /// - a table no longer held: what was kept of it let go of.
+    ///
+    /// A key that changes — its columns, their types, or the table it is of
+    /// — the replicas' relation, what makes one live or its partition
+    /// column, and a change the engine cannot compare part by part, cannot
+    /// be sent as a difference: refused, unless the host allows it
+    /// ([`Audience::allow_full_table`], [`Audience::allow_reprovision`]),
+    /// which provisions every replica of the audience again.
+    pub(crate) fn changes(&self, before: Option<&Shapes>, now: &Shapes) -> Result<Changes, Error> {
+        let mut changes = Changes::default();
+        let mut refused = Vec::new();
+        let mut reprovision = |why: String, allowed: bool| {
+            if allowed {
+                changes.reprovision = true;
+            } else {
+                refused.push(why);
+            }
+        };
+        let Some(before) = before else {
+            reprovision(
+                "it changed since the engine last ran, which kept only a digest of what it \
+                 declared (a build before 0.9.0): the engine cannot tell what changed — run \
+                 this build with the declaration the engine last ran with first, or allow every \
+                 replica of the audience to be provisioned again (`Audience::allow_reprovision`)"
+                    .to_owned(),
+                self.allowed.reprovision,
+            );
+            return self.judged(changes, refused);
+        };
+        if before.replicas != now.replicas {
+            reprovision(
+                format!(
+                    "its replicas changed — `{}`, from `{}` — which changes which replica is \
+                     which: allow every replica of the audience to be provisioned again \
+                     (`Audience::allow_reprovision`)",
+                    now.replicas, before.replicas
+                ),
+                self.allowed.reprovision,
+            );
+        }
+        let mut tables: Vec<(&String, &Shape)> = now.tables.iter().collect();
+        tables.sort_by_key(|(_, shape)| shape.place);
+        for (name, shape) in tables {
+            let Some(old) = before.tables.get(name) else {
+                changes.reruled.push(name.clone());
+                continue;
+            };
+            if old.key != shape.key || old.relation != shape.relation {
+                reprovision(
+                    format!(
+                        "`{name}` is keyed otherwise — {:?} of {}, from {:?} of {} — which \
+                         changes which row is which: declare it as a new table and drop the \
+                         old one once nothing reads it, or allow every row of it to be sent \
+                         again (`Audience::allow_full_table(\"{name}\")`)",
+                        shape.key, shape.relation, old.key, old.relation
+                    ),
+                    self.allowed.tables.contains(&name.as_str()) || self.allowed.reprovision,
+                );
+                continue;
+            }
+            if old.rule != shape.rule {
+                changes.reruled.push(name.clone());
+            }
+            // A type changed may write a value otherwise; parts kept
+            // without types say nothing of them.
+            let retyped = !old.types.is_empty()
+                && old.columns.iter().zip(&old.types).any(|(c, t)| {
+                    shape
+                        .columns
+                        .iter()
+                        .zip(&shape.types)
+                        .any(|(n, u)| n == c && u != t)
+                });
+            let written = retyped
+                || (&old.codec, &old.version, &old.reads)
+                    != (&shape.codec, &shape.version, &shape.reads);
+            if !written && old.columns == shape.columns {
+                continue;
+            }
+            // Only columns dropped, the rest as they were and in their
+            // order: nothing a replica holds arrives different but for
+            // what it no longer reads.
+            let mut kept = old.columns.iter();
+            let dropped = shape.columns.len() < old.columns.len()
+                && shape.columns.iter().all(|c| kept.any(|o| o == c));
+            if !written && dropped {
+                changes.rebased.push(name.clone());
+            } else {
+                changes.refreshed.push(name.clone());
+            }
+        }
+        self.judged(changes, refused)
+    }
+
+    /// `changes`, or why the server refuses them.
+    fn judged(&self, changes: Changes, refused: Vec<String>) -> Result<Changes, Error> {
+        if refused.is_empty() {
+            return Ok(changes);
+        }
+        Err(Error::Misuse(format!(
+            "audience `{}`: the deploy changes what cannot be sent as a difference, and nothing \
+             allows it — the server refuses to start rather than send every replica \
+             everything:\n{}",
+            self.name,
+            refused.join("\n")
+        )))
     }
 
     /// How a broadcast row meets the replicas of its partition.
@@ -2797,9 +3210,10 @@ impl Planner {
     }
 
     async fn plan_around(&self, conn: &mut Conn, mut delta: Delta) -> Result<Delta, Error> {
-        let made: bool = sqlx::query_scalar("SELECT to_regclass('pg_temp.sync_kept') IS NOT NULL")
-            .fetch_one(&mut *conn)
-            .await?;
+        let made: bool =
+            sqlx::query_scalar("SELECT to_regclass('pg_temp.sync_refreshed') IS NOT NULL")
+                .fetch_one(&mut *conn)
+                .await?;
         if !made {
             // The sets a large plan keeps outgrow the default temp_buffers,
             // and then every row a round adds is read back from disk. The
@@ -2908,6 +3322,9 @@ impl Planner {
         let mut released: BTreeSet<(usize, String, usize, String)> = BTreeSet::new();
         let mut regrouped: BTreeSet<(usize, String)> = BTreeSet::new();
         let mut reassigned: BTreeSet<(usize, Uuid)> = BTreeSet::new();
+        // Tables whose rule a deploy changed, with the partitions to compare
+        // again: `None`, every one.
+        let mut reruled: BTreeMap<usize, Option<BTreeSet<Uuid>>> = BTreeMap::new();
         // Parents changed whose columns rows of the audience copy, by key,
         // with their note.
         let mut copied: Vec<(&str, &str, i64)> = Vec::new();
@@ -2982,9 +3399,62 @@ impl Planner {
                         }
                     }
                 }
+                Change::Reruled {
+                    audience,
+                    table,
+                    partition,
+                } => {
+                    if audience != self.name {
+                        continue;
+                    }
+                    let Some(i) = self.index(table) else {
+                        // A table its audience no longer holds: nothing to
+                        // compare (the relay marks it done).
+                        continue;
+                    };
+                    let partitions = reruled.entry(i).or_insert_with(|| Some(BTreeSet::new()));
+                    match (partitions.as_mut(), partition) {
+                        (Some(partitions), Some(partition)) => {
+                            partitions.insert(*partition);
+                        }
+                        _ => *partitions = None,
+                    }
+                }
                 Change::Resync { .. } => {}
             }
         }
+        // A table whose rule changed is asked again for every replica of
+        // the partition, as a routed one is — and every row it holds of the
+        // table is in question, so that what it keeps spreads to the parents
+        // and followers the rule now gives it, and what it no longer needs
+        // is taken back.
+        let mut requestioned: BTreeSet<(usize, Uuid)> = BTreeSet::new();
+        for (i, partitions) in reruled {
+            let every = partitions.is_none();
+            let partitions: Vec<Uuid> = partitions.into_iter().flatten().collect();
+            let replicas: Vec<Uuid> = sqlx::query_scalar(&format!(
+                "SELECT s.id FROM {} WHERE $1 OR s.partition = ANY($2)",
+                self.replicas_sql()
+            ))
+            .bind(every)
+            .bind(&partitions)
+            .fetch_all(&mut *conn)
+            .await?;
+            for replica in replicas {
+                reassigned.insert((i, replica));
+                requestioned.insert((i, replica));
+            }
+        }
+        sqlx::query("INSERT INTO sync_requestioned SELECT * FROM unnest($1::int4[], $2::uuid[])")
+            .bind(
+                requestioned
+                    .iter()
+                    .map(|(i, _)| i32::try_from(*i).unwrap_or(i32::MAX))
+                    .collect::<Vec<_>>(),
+            )
+            .bind(requestioned.iter().map(|(_, r)| *r).collect::<Vec<_>>())
+            .execute(&mut *conn)
+            .await?;
         // A view asked again for a partition is asked for every replica
         // of it, as if each were given a group: what the view answers for
         // it is compared with all it holds of the table.
@@ -3902,6 +4372,22 @@ impl Planner {
                 .await?;
             }
         }
+        // Every row a replica holds of a table whose rule changed is in
+        // question, kept by the rule or by what needs it.
+        for i in self.present(conn, "sync_requestioned").await? {
+            let replicas = format!(
+                "SELECT x.replica_id FROM sync_requestioned x JOIN sync_live l USING (replica_id) \
+                  WHERE x.rel = {i} AND NOT l.fresh"
+            );
+            sqlx::query(&format!(
+                "INSERT INTO sync_suspect (replica_id, rel, row_key, round) \
+                 SELECT h.replica_id, {i}, h.row_key, 0 FROM ({}) h \
+                 ON CONFLICT DO NOTHING",
+                held_by_replica(&literal(self.plans[i].table), &replicas)
+            ))
+            .execute(&mut *conn)
+            .await?;
+        }
         analyze(conn, "sync_sends").await
     }
 
@@ -3990,6 +4476,11 @@ impl Planner {
             format!("SELECT replica_id FROM ({}) AS d", Self::DROPPED),
         ];
         sources.push("SELECT DISTINCT replica_id FROM sync_sends".to_owned());
+        sources.push(
+            "SELECT DISTINCT r.replica_id FROM sync_refreshed r \
+               JOIN sync_live l ON l.replica_id = r.replica_id AND NOT l.fresh"
+                .to_owned(),
+        );
         for source in sources {
             sqlx::query(&format!(
                 "INSERT INTO sync_touched {source} ON CONFLICT DO NOTHING"
@@ -4106,6 +4597,24 @@ impl Planner {
             parts.push(format!(
                 "(SELECT k.rel, k.row_key, k.replica_id FROM sync_kept k \
                    WHERE k.rel = {i} AND k.sends ORDER BY k.row_key)"
+            ));
+            // What a refresh sends besides — a row its replica holds, sent
+            // again as it is encoded now — unless the plan sends it, takes
+            // it back or cannot send it, or provisions its replica.
+            parts.push(format!(
+                "(SELECT r.rel, r.row_key, r.replica_id FROM sync_refreshed r \
+                   JOIN sync_live l ON l.replica_id = r.replica_id AND NOT l.fresh \
+                  WHERE r.rel = {i} \
+                    AND NOT EXISTS (SELECT 1 FROM sync_kept k WHERE k.replica_id = r.replica_id \
+                                       AND k.rel = {i} AND k.row_key = r.row_key AND k.sends) \
+                    AND NOT EXISTS (SELECT 1 FROM sync_sends s WHERE s.replica_id = r.replica_id \
+                                       AND s.rel = {i} AND s.row_key = r.row_key) \
+                    AND NOT EXISTS (SELECT 1 FROM ({}) d WHERE d.replica_id = r.replica_id \
+                                       AND d.rel = {i} AND d.row_key = r.row_key) \
+                    AND NOT EXISTS (SELECT 1 FROM sync_blocked b WHERE b.replica_id = r.replica_id \
+                                       AND b.rel = {i} AND b.row_key = r.row_key) \
+                  ORDER BY r.row_key)",
+                Self::DROPPED
             ));
         }
         sqlx::Executor::execute(
@@ -4386,6 +4895,44 @@ impl Planner {
         self.plan_around(conn, delta).await
     }
 
+    /// Adds to what the pass sends the rows of `i` a refresh sends — each
+    /// `keys[n]` to `replicas[n]`, which holds it — as the plan in this
+    /// transaction left it: the messages carry them unless the plan sends,
+    /// takes back or cannot send one ([`Engine::open_sent`]).
+    pub(crate) async fn refreshed(
+        &self,
+        conn: &mut Conn,
+        i: usize,
+        replicas: &[Uuid],
+        keys: &[&str],
+    ) -> Result<(), Error> {
+        sqlx::query(
+            "INSERT INTO sync_refreshed (rel, row_key, replica_id) \
+             SELECT $1, k, r FROM unnest($2::text[], $3::uuid[]) AS u(k, r) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(i32::try_from(i).unwrap_or(i32::MAX))
+        .bind(keys)
+        .bind(replicas)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO sync_touched \
+             SELECT DISTINCT r.replica_id FROM sync_refreshed r \
+               JOIN sync_live l ON l.replica_id = r.replica_id AND NOT l.fresh \
+             ON CONFLICT DO NOTHING",
+        )
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Forgets what a refresh added to the pass of another audience.
+    pub(crate) async fn unrefreshed(&self, conn: &mut Conn) -> Result<(), Error> {
+        sqlx::Executor::execute(&mut *conn, "DELETE FROM sync_refreshed").await?;
+        Ok(())
+    }
+
     /// The rows the delta could not send, each per replica it was to go to.
     pub(crate) fn unsent(&self, delta: &Delta) -> Vec<Unsent> {
         delta
@@ -4416,6 +4963,7 @@ struct Noted {
     replica_id: Option<Uuid>,
     partition_id: Option<Uuid>,
     previous: Option<serde_json::Value>,
+    audience: Option<String>,
 }
 
 impl Noted {
@@ -4443,6 +4991,11 @@ impl Noted {
                 table: self.relation?,
                 partition: self.partition_id,
             },
+            "reruled" => Change::Reruled {
+                audience: self.audience?,
+                table: self.relation?,
+                partition: self.partition_id,
+            },
             _ => return None,
         })
     }
@@ -4455,6 +5008,7 @@ pub(crate) const READABLE: &str =
      OR (kind = 'members' AND relation IS NOT NULL AND previous IS NOT NULL) \
      OR (kind = 'assigned' AND relation IS NOT NULL AND replica_id IS NOT NULL) \
      OR (kind = 'rerouted' AND relation IS NOT NULL) \
+     OR (kind = 'reruled' AND relation IS NOT NULL AND audience IS NOT NULL) \
      OR (kind = 'resync' AND replica_id IS NOT NULL))";
 
 /// The pending notes, oldest first: not parked, and of a kind this build
@@ -4472,7 +5026,7 @@ pub(crate) async fn pending(conn: &mut Conn, limit: i64) -> Result<Vec<Note>, Er
         )));
     }
     let rows: Vec<Noted> = sqlx::query_as(&format!(
-        "SELECT id, kind, relation, row_key, replica_id, partition_id, previous \
+        "SELECT id, kind, relation, row_key, replica_id, partition_id, previous, audience \
            FROM sync.notes WHERE done_at IS NULL AND parked_at IS NULL AND {READABLE} \
             AND noted_at <= now() \
           ORDER BY id LIMIT $1"
@@ -4863,6 +5417,7 @@ impl Engine {
             name: "test",
             replicas,
             tables: tables.to_vec(),
+            allowed: Allowed::default(),
         }
     }
 

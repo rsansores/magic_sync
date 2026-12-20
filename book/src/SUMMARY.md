@@ -19,6 +19,7 @@
 - [The dashboard](guide/dashboard.md)
 - [Recipes](guide/recipes.md)
 - [Upgrading](guide/upgrading.md)
+- [Changing the schema without resending](guide/schema-changes.md)
 
 # Under the hood
 

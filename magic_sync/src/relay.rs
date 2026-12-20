@@ -122,6 +122,8 @@ pub(crate) struct Relay<'a, P> {
     /// Bytes of rows a pass may hold in the messages it fills, or reads in
     /// one chunk, before it ends them early, and writes the messages ready.
     pub(crate) buffered: usize,
+    /// Keys of a table a refresh goes past per pass ([`crate::refresh`]).
+    pub(crate) refresh_batch: i64,
 }
 
 /// What recording a pass did.
@@ -140,11 +142,17 @@ pub(crate) struct Outcome {
     pub(crate) deletes: usize,
     /// Replicas whose outbox outgrew its bound: provisioned again.
     pub(crate) collapsed: Vec<Uuid>,
+    /// Keys a refresh or a rebase went past ([`crate::refresh`]).
+    pub(crate) refreshed: usize,
+    /// Rows, per replica, a refresh sent.
+    pub(crate) resent: usize,
 }
 
 /// What recording one audience's plan did.
 #[derive(Debug, Default)]
 struct Recorded {
+    refreshed: usize,
+    resent: usize,
     quarantined: usize,
     written: usize,
     upserts: usize,
@@ -220,7 +228,14 @@ impl<P: Sync + 'static> Relay<'_, P> {
     /// it resends: then it fails to serialize, which is transient.
     pub(crate) async fn record(&self, conn: &mut Conn) -> Result<Outcome, Error> {
         let notes = pending(conn, self.batch).await?;
-        if notes.is_empty() {
+        // Each audience's refresh, a batch of it, beside the notes: a live
+        // change waits for one batch at most.
+        let planned: Vec<i64> = notes.iter().map(|n| n.id).collect();
+        let mut refreshes = Vec::new();
+        for planner in &self.engine.audiences {
+            refreshes.push(crate::refresh::next(conn, planner.name, &planned).await?);
+        }
+        if notes.is_empty() && refreshes.iter().all(Option::is_none) {
             return Ok(Outcome::default());
         }
         // Shared: a filing that finds this database restored takes a new
@@ -237,7 +252,13 @@ impl<P: Sync + 'static> Relay<'_, P> {
         // whatever another made of it: a note one sets aside is set aside,
         // and planned again by all once it is tried again — an audience that
         // planned it finds nothing new.
-        for (planner, codecs) in self.engine.audiences.iter().zip(&self.codecs) {
+        for ((planner, codecs), refresh) in self
+            .engine
+            .audiences
+            .iter()
+            .zip(&self.codecs)
+            .zip(refreshes)
+        {
             let ours: Vec<Note> = notes
                 .iter()
                 .filter(|n| self.engine.concerns(planner, &n.change))
@@ -248,7 +269,7 @@ impl<P: Sync + 'static> Relay<'_, P> {
                 continue;
             }
             let (parked, of) = self
-                .record_audience(conn, planner, codecs, ours, (epoch, &secret))
+                .record_audience(conn, planner, codecs, ours, refresh, (epoch, &secret))
                 .await?;
             planned.retain(|n| !parked.iter().any(|(id, _)| *id == n.id));
             let fresh: Vec<(i64, String)> = parked
@@ -261,6 +282,8 @@ impl<P: Sync + 'static> Relay<'_, P> {
             outcome.upserts += of.upserts;
             outcome.deletes += of.deletes;
             outcome.collapsed.extend(of.collapsed);
+            outcome.refreshed += of.refreshed;
+            outcome.resent += of.resent;
             covered.extend(of.covered);
         }
         let done: Vec<i64> = planned.iter().map(|n| n.id).chain(covered).collect();
@@ -292,10 +315,63 @@ impl<P: Sync + 'static> Relay<'_, P> {
         planner: &Planner,
         codecs: &[Codec<P>],
         notes: Vec<Note>,
+        refresh: Option<crate::refresh::Pending>,
         (epoch, secret): (Uuid, &[u8]),
     ) -> Result<(Vec<(i64, String)>, Recorded), Error> {
         let (mut delta, _, parked) = self.plan(conn, planner, notes).await?;
         let mut recorded = Recorded::default();
+        // What a refresh sends besides, once the notes are planned: a row
+        // the plan sends anyway, takes back or cannot send is the plan's.
+        planner.unrefreshed(conn).await?;
+        if let Some(refresh) = &refresh {
+            // In a savepoint: a refresh that fails for good — its table's
+            // rows do not load — is parked, as a note the planner fails on
+            // is, and holds back nothing else; it is taken again after a
+            // deploy, from where it was.
+            sqlx::query("SAVEPOINT sync_refresh")
+                .execute(&mut *conn)
+                .await?;
+            let stepped = crate::refresh::step(
+                conn,
+                planner,
+                codecs,
+                refresh,
+                self.refresh_batch,
+                self.limits.largest_row(),
+            )
+            .await;
+            match stepped {
+                Ok(stepped) => {
+                    sqlx::query("RELEASE SAVEPOINT sync_refresh")
+                        .execute(&mut *conn)
+                        .await?;
+                    recorded.refreshed = stepped.keys;
+                    recorded.resent = stepped.sent;
+                    if !stepped.blocked.is_empty() {
+                        delta = planner.replan(conn, delta, stepped.blocked).await?;
+                    }
+                }
+                Err(e) if e.is_transient() => return Err(e),
+                Err(e) => {
+                    sqlx::query("ROLLBACK TO SAVEPOINT sync_refresh")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query(
+                        "UPDATE sync.notes SET parked_at = now(), attempts = attempts + 1, \
+                           last_error = $2 WHERE id = $1",
+                    )
+                    .bind(refresh.id)
+                    .bind(stored(&e.to_string()))
+                    .execute(&mut *conn)
+                    .await?;
+                    tracing::error!(
+                        note = refresh.id,
+                        table = refresh.table,
+                        "sync: a refresh parked — it goes on where it was after a deploy: {e}"
+                    );
+                }
+            }
+        }
         // A message follows the last one its replica was sent in this epoch;
         // a replica sent none since it was last provisioned can only begin
         // with a snapshot.
