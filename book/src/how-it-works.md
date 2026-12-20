@@ -372,7 +372,8 @@ notes are planned for it, and whether they are kept for it
   planner sends it nothing, takes nothing back, and reads nothing it holds.
   What it uploads is filed as ever; the way down alone stops.
 - `pending` (`Engine::hold`) — not live yet, held at a mark: it has its
-  partition as of the mark.
+  partition as of the mark. Moved out of that partition, or its row gone,
+  it is forgotten.
 - `forgotten` — nothing kept: what it holds, its outbox and its chain gone,
   as a replica the host stops counting live always was.
 

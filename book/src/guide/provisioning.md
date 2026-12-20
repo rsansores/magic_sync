@@ -66,7 +66,9 @@ transaction of yours, by these and nothing else:
   partition, mark)`** says a replica not live yet already has its partition
   as of it — written by a bulk load, say: it is sent nothing, and the
   changes of its partition after the mark are kept for it until you make it
-  live, which provisions it.
+  live, which provisions it. Moved to another partition, or its row
+  deleted, before then, it is forgotten: the mark says nothing of where it
+  is now.
 - **`forget`** lets go of a replica — pending, sent to or suspended: what
   the engine records it holding, what waits in its outbox, every change kept
   for it. It is sent nothing until you make it live again or, while you still
@@ -77,10 +79,11 @@ an audience, or all of them — and answers the replicas it changed. Call `suspe
 `resume` and `forget` in a short `READ COMMITTED` transaction (the default),
 or outside one: each waits for a pass under way to commit, and the next pass
 waits for it, so no pass plans from an earlier snapshot for a replica it let
-go of. `hold` waits for nothing, in any transaction: no pass plans for a
+go of. `hold` waits for no pass, in any transaction: no pass plans for a
 replica not live. A replica
-you stop counting live is forgotten, suspended or not; one you make live, or
-move to another partition, is provisioned, whatever it was.
+you stop counting live is forgotten, suspended or not; one you make live is
+provisioned, whatever it was, and so is one live you move to another
+partition — a suspended one too.
 
 > **What happens:** a mark is a snapshot of the server's transactions, never
 > a time. A change counts as after the mark when the transaction that made

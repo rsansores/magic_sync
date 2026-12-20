@@ -1094,3 +1094,129 @@ async fn a_hold_a_pass_left_behind_is_let_go_by_the_next(pool: crate::DbPool) {
             .expect("no hold is left");
     assert_eq!(forgotten, [a]);
 }
+
+/// A replica held in a partition the host's relation then places it out
+/// of is forgotten: its mark says what it had of the partition it was held
+/// in, and nothing of that one is kept for it any more.
+#[sqlx::test(migrations = false)]
+async fn a_replica_held_and_moved_to_another_partition_is_forgotten(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let c = world.newcomer().await;
+    world.hold(c, world.mark().await).await;
+    sqlx::query("UPDATE fixture.t_replicas SET partition_id = $2 WHERE id = $1")
+        .bind(c)
+        .bind(Uuid::now_v7())
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.pass(&Fake::default()).await;
+    assert_eq!(world.lifecycle(c).await, Lifecycle::Forgotten);
+    assert_eq!(world.retained(c).await, None);
+}
+
+/// A suspended replica the host moves to another partition is provisioned
+/// in it, as any replica moved is, and keeps nothing of the one it left.
+#[sqlx::test(migrations = false)]
+async fn a_suspended_replica_moved_to_another_partition_is_provisioned(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let wire = Fake::default();
+    world.item("one").await;
+    world.settle_all(&wire).await;
+    wire.delivered();
+    world.suspend(Scope::Replicas(&[a])).await;
+    assert!(world.retained(a).await.is_some());
+    let elsewhere = Uuid::now_v7();
+    sqlx::query("INSERT INTO fixture.items (id, partition_id, name) VALUES ($1, $2, 'there')")
+        .bind(Uuid::now_v7())
+        .bind(elsewhere)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE fixture.t_replicas SET partition_id = $2 WHERE id = $1")
+        .bind(a)
+        .bind(elsewhere)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.pass(&wire).await;
+    assert_eq!(world.lifecycle(a).await, Lifecycle::Provisioning);
+    assert_eq!(world.retained(a).await, None);
+    assert_eq!(
+        wire.delivered()[&a],
+        BTreeSet::from(["there".to_owned()]),
+        "the snapshot of its new partition"
+    );
+}
+
+/// A hold waiting on a prune that lets its mark go finds the mark not
+/// taken: a misuse, not a broken foreign key.
+#[sqlx::test(migrations = false)]
+async fn a_hold_of_a_mark_a_prune_lets_go_of_finds_it_not_taken(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let c = world.newcomer().await;
+    let mark = world.mark().await;
+    let mut prune = world.pool.begin().await.unwrap();
+    crate::plan::prune(&mut prune, Duration::ZERO, 1_000)
+        .await
+        .unwrap();
+    let holding = {
+        let engine = world.engine.clone();
+        let pool = world.pool.clone();
+        let partition = world.partition;
+        tokio::spawn(async move {
+            let mut conn = pool.acquire().await.unwrap();
+            engine.hold(&mut conn, c, Some(partition), mark).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    prune.commit().await.unwrap();
+    let held = holding.await.unwrap();
+    assert!(matches!(held, Err(crate::Error::Misuse(_))), "{held:?}");
+}
+
+/// A prune lets go of no mark a hold is taking, nor of one held since its
+/// snapshot: it neither waits for the hold nor fails, and what it pruned
+/// stays pruned.
+#[sqlx::test(migrations = false)]
+async fn a_prune_lets_go_of_no_mark_a_hold_is_taking(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [c, d] = [world.newcomer().await, world.newcomer().await];
+    let mark = world.mark().await;
+
+    // Held in a transaction under way.
+    let mut holding = world.pool.begin().await.unwrap();
+    world
+        .engine
+        .hold(&mut holding, c, Some(world.partition), mark)
+        .await
+        .unwrap();
+    let mut conn = world.pool.acquire().await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::plan::prune(&mut conn, Duration::ZERO, 1_000),
+    )
+    .await
+    .expect("the prune waits for no hold")
+    .expect("pruned");
+    holding.commit().await.unwrap();
+    assert_eq!(world.retained(c).await.expect("held").mark, Some(mark.id()));
+
+    // Held, and committed, after the prune's snapshot.
+    let other = world.mark().await;
+    let mut prune = world
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1").execute(&mut *prune).await.unwrap();
+    world.hold(d, other).await;
+    crate::plan::prune(&mut prune, Duration::ZERO, 1_000)
+        .await
+        .expect("pruned");
+    prune.commit().await.unwrap();
+    assert_eq!(
+        world.retained(d).await.expect("held").mark,
+        Some(other.id())
+    );
+}

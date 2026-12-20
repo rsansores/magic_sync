@@ -18,13 +18,14 @@ contract 2 (unchanged: fields, a type and an answer added).
   snapshot, then `running`; `suspended` (`Engine::suspend`) — sent nothing
   since a mark, what it uploads filed as ever, what it holds kept;
   `forgotten` (`Engine::forget`, or the host letting it go, as before) —
-  nothing kept. `Engine::resume` provisions a suspended replica again, from
-  scratch for now, as making a held one live does; `suspend`, `resume` and
+  nothing kept. `Engine::resume` provisions a suspended replica again — or
+  one forgotten while the host still counts it live — from scratch for now,
+  as making a held one live does; `suspend`, `resume` and
   `forget` take a `Scope`, as the status reads do, in the caller's
   transaction — `READ COMMITTED`: a change of lifecycle waits for a pass
   under way to commit, and the next pass for it (an advisory lock), so no
   pass plans from a snapshot before it for a replica it let go of
-  (`hold`, of a replica no pass plans for, waits for none, in any
+  (`hold`, of a replica no pass plans for, waits for no pass, in any
   transaction, and refuses a partition the host's relation does not place
   the replica in). A pending or suspended replica keeps every note of its
   partition — or of none — written after its mark past the prune, done or
@@ -40,9 +41,11 @@ contract 2 (unchanged: fields, a type and an answer added).
   counts what it should hold, as it does every live one — catching up,
   never synced, as one forgotten while the host counts it live. A replica
   held for an audience no longer declared, or whose row the host's relation
-  no longer has, is forgotten, as a live one is.
-  **Behaviour:** a replica a host moves to another partition, or makes live,
-  is provisioned whatever its lifecycle — a suspended one so moved too.
+  no longer has or places in another partition, is forgotten, as a live one
+  is.
+  **Behaviour:** a replica a host makes live, or moves to another partition
+  while it counts it live, is provisioned whatever its lifecycle — a
+  suspended one so moved too.
   Server schema step 8: `sync.notes.xact` (the notes before it take the
   first transaction id: before any mark, with no rewrite of the table),
   `sync.marks`, `sync.replicas.{lifecycle, mark, lifecycle_at}` (a replica

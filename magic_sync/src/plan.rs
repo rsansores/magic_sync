@@ -2409,11 +2409,21 @@ impl Planner {
     /// engine last ran, every one of its live replicas is provisioned again.
     /// One that arrived is sent to whatever its lifecycle was — held at a
     /// mark, suspended, forgotten ([`crate::lifecycle`]); one gone is
-    /// forgotten, and so is one held whose row the relation no longer has. A replica suspended, or forgotten while the host still
+    /// forgotten, and so is one held whose row the relation no longer has,
+    /// or places in another partition. A replica suspended, or forgotten while the host still
     /// counts it live, neither arrives nor goes: it stays as it is. The
     /// relay runs it before every pass.
     pub(crate) async fn observe(&self, conn: &mut Conn, declared: &[&str]) -> Result<(), Error> {
         let name = literal(self.name);
+        // A replica held in a partition the relation no longer places it in
+        // is held no more: its mark says what it had of the partition it was
+        // held in, not of the one it is in now.
+        let placed = self.replicas.partition.map_or(String::new(), |column| {
+            format!(
+                " AND x.{} IS NOT DISTINCT FROM r.partition_id",
+                ident(column)
+            )
+        });
         // A replica held at a mark that arrives in its partition is where a
         // provisioning by adoption from the mark takes the place of the one
         // from scratch, once the protocol carries it; until then, its mark
@@ -2454,7 +2464,7 @@ impl Planner {
              vanished AS (UPDATE sync.replicas r SET partition_id = NULL, \
                             lifecycle = 'forgotten', mark = NULL, lifecycle_at = now() \
                            WHERE r.lifecycle = 'pending' AND r.audience = {name} \
-                             AND NOT EXISTS (SELECT 1 FROM {} x WHERE x.id = r.replica_id)) \
+                             AND NOT EXISTS (SELECT 1 FROM {} x WHERE x.id = r.replica_id{placed})) \
              SELECT count(*) FROM claimed",
             Self::replicas_of(self.replicas),
             resync_sql("SELECT id, partition FROM arrived"),
@@ -4448,13 +4458,27 @@ pub(crate) async fn prune(
     .bind(limit)
     .execute(&mut *conn)
     .await?;
-    sqlx::query(
-        "DELETE FROM sync.marks m WHERE m.taken_at < now() - make_interval(secs => $1) \
-            AND NOT EXISTS (SELECT 1 FROM sync.replicas r WHERE r.mark = m.id)",
+    // A mark a hold is taking is locked, and skipped; one a hold took after
+    // this statement's snapshot is still referred to, and the statement
+    // fails on its foreign key: the marks are let go of the next time, and
+    // the notes pruned stay pruned.
+    let mut marks = sqlx::Connection::begin(&mut *conn).await?;
+    let let_go = sqlx::query(
+        "DELETE FROM sync.marks WHERE id IN (SELECT m.id FROM sync.marks m \
+           WHERE m.taken_at < now() - make_interval(secs => $1) \
+             AND NOT EXISTS (SELECT 1 FROM sync.replicas r WHERE r.mark = m.id) \
+           FOR UPDATE SKIP LOCKED)",
     )
     .bind(age.as_secs_f64())
-    .execute(&mut *conn)
-    .await?;
+    .execute(&mut *marks)
+    .await;
+    match let_go {
+        Ok(_) => marks.commit().await?,
+        Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("23503") => {
+            marks.rollback().await?;
+        }
+        Err(e) => return Err(e.into()),
+    }
     Ok(done.rows_affected())
 }
 

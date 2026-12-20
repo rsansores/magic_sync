@@ -25,8 +25,10 @@
 //! | `pending` | `provisioning` | the host making it live |
 //! | `provisioning` | `running` | the replica confirming its snapshot |
 //! | `provisioning`, `running` | `suspended` | [`Engine::suspend`] |
-//! | `suspended` | `provisioning` | [`Engine::resume`] |
+//! | `suspended`, or `forgotten` while the host counts it live | `provisioning` | [`Engine::resume`] |
+//! | `suspended` | `provisioning` | the host moving it to another partition, as any live replica moved |
 //! | `pending`, `provisioning`, `running`, `suspended` | `forgotten` | [`Engine::forget`], or the host letting it go |
+//! | `pending` | `forgotten` | the host placing it out of the partition it is held in, or deleting its row |
 //! | `running` | `provisioning` | [`note_resync`](crate::plan::note_resync), or anything else that provisions it again |
 //!
 //! Each transition runs in the caller's transaction, as one statement or
@@ -334,15 +336,16 @@ impl Engine {
     /// yet — written by a bulk load, say. It is sent nothing, and the
     /// notes of its partition written after the mark are kept for it, however
     /// long it waits, until the host makes it live, which provisions it,
-    /// or [`Engine::forget`] lets it go. A replica held again takes the new
-    /// mark.
+    /// or [`Engine::forget`] lets it go — or the host's relation no longer
+    /// places it in that partition, or has no row of it, which forgets it.
+    /// A replica held again takes the new mark.
     ///
     /// # Errors
     ///
     /// [`Error::Misuse`] for a replica no audience's relation names, a
     /// partition given to replicas that have none or none given to ones that
     /// do, a partition the host's relation does not place it in, a mark not
-    /// taken, or a replica the engine sees live (one the host makes live
+    /// taken (or one a prune let go of), or a replica the engine sees live (one the host makes live
     /// before the relay looks is provisioned all the same);
     /// [`Error::Database`] when the database fails.
     pub async fn hold(
@@ -387,11 +390,14 @@ impl Engine {
                 )));
             }
         }
-        let taken: bool =
-            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sync.marks WHERE id = $1)")
-                .bind(mark.0)
-                .fetch_one(&mut *conn)
-                .await?;
+        // Locked against a prune letting it go: one that let it go first is
+        // waited for, and the mark is then not taken.
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM sync.marks WHERE id = $1 FOR KEY SHARE)",
+        )
+        .bind(mark.0)
+        .fetch_one(&mut *conn)
+        .await?;
         if !taken {
             return Err(Error::Misuse(format!(
                 "mark {} was not taken, or was let go of",
