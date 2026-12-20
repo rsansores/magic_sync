@@ -52,14 +52,15 @@ transaction of yours, by these and nothing else:
 | `pending` | no | — | the changes of its partition after its mark |
 | `provisioning` | a snapshot, until it confirms it | filed | what it holds |
 | `running` | every change | filed | what it holds |
-| `suspended` | no | filed, as ever | what it holds, and the changes of its partition after its mark |
+| `suspended` | no | filed, as ever | what it holds, and the changes of its partition after its mark, or not sent it by then |
 | `forgotten` | no | as any replica's that holds nothing | nothing |
 
 - **`engine().suspend(&mut tx, scope)`** stops sending to every replica of
   the scope at a mark taken then: nothing more is planned for it, while
   what it uploads — sales, the state of its equipment — is filed as ever.
   What it holds stays recorded, and every change of its partition after the
-  mark is kept for it, done or not, past `Settings::prune_after`.
+  mark, or not sent it by then, is kept for it, done or not, past
+  `Settings::prune_after`.
   **`resume`** provisions it again, and sends to it from then on.
 - **`engine().mark(&mut tx)`** takes a mark, and **`hold(&mut tx, replica,
   partition, mark)`** says a replica not live yet already has its partition

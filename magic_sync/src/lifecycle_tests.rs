@@ -1057,3 +1057,40 @@ async fn a_replica_with_a_provisioning_noted_for_later_is_provisioning(pool: cra
     world.suspend(Scope::Replicas(&[a])).await;
     assert_eq!(world.retained(a).await.expect("suspended").mark, None);
 }
+
+/// A change noted before a replica was suspended, and not sent it by then,
+/// is kept for it as one after the mark is: it is sent it nothing more.
+#[sqlx::test(migrations = false)]
+async fn what_was_not_sent_a_replica_when_suspended_is_kept_for_it(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, b] = world.replicas;
+    let wire = Fake::default();
+    world.settle_all(&wire).await;
+    world.item("before").await;
+    world.suspend(Scope::Replicas(&[a])).await;
+    world.settle_all(&wire).await;
+    let delivered = wire.delivered();
+    assert!(delivered[&b].contains("before") && !delivered.contains_key(&a));
+    world.prune_all().await;
+    assert_eq!(world.item_notes().await, 1);
+    assert_eq!(world.retained(a).await.expect("retains").notes, 1);
+}
+
+/// A pass whose hold of the lock was not let go of — its letting go
+/// failed — takes it once more, not twice: the next pass's lets it go, and
+/// no change of lifecycle waits for ever.
+#[sqlx::test(migrations = false)]
+async fn a_hold_a_pass_left_behind_is_let_go_by_the_next(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let mut conn = world.pool.acquire().await.unwrap();
+    crate::lifecycle::passing(&mut conn).await.unwrap();
+    // Its letting go failed; the next pass on the same session.
+    crate::lifecycle::passing(&mut conn).await.unwrap();
+    crate::lifecycle::passed(&mut conn).await.unwrap();
+    let forgotten =
+        tokio::time::timeout(Duration::from_secs(5), world.forget(Scope::Replicas(&[a])))
+            .await
+            .expect("no hold is left");
+    assert_eq!(forgotten, [a]);
+}

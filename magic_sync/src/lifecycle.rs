@@ -80,8 +80,8 @@ pub enum Lifecycle {
     /// Sent every change, as it is planned.
     Running,
     /// Sent nothing since a mark, while what it uploads is filed as ever;
-    /// what it holds, and the notes of its partition after the mark, are
-    /// kept for it.
+    /// what it holds, and the notes of its partition after the mark or not
+    /// sent it by then, are kept for it.
     Suspended,
     /// Nothing is kept for it, and nothing sent it until the host makes it
     /// live again — or, while the host still counts it live,
@@ -138,14 +138,20 @@ pub(crate) fn after(n: &str, m: &str) -> String {
 /// Whether the replica aliased `r` (`sync.replicas`), held or suspended at
 /// the mark aliased `m`, retains the note aliased `n`, as SQL: one of its
 /// partition, or of none, written after the mark — what changed of what it
-/// may hold since, whichever audience plans it. A provisioning is no
-/// change, nor is a retry of what was set aside for some replica: it changes
-/// nothing a replica may hold, and comes again every `retry_every` while the
-/// row stays set aside — as it does for a replica sent nothing.
+/// may hold since, whichever audience plans it — or, of one suspended, not
+/// planned by then: still to be, or planned after it was suspended, so for
+/// the others alone. A pass and a suspension take turns ([`LOCK`]): a note
+/// planned before it was planned for it too, and done before the mark was
+/// taken; one planned after, done after. A provisioning is no change, nor
+/// is a retry of what was set aside for some replica: it changes nothing a
+/// replica may hold, and comes again every `retry_every` while the row stays
+/// set aside — as it does for a replica sent nothing.
 pub(crate) fn retains(n: &str, r: &str, m: &str) -> String {
     format!(
-        "({n}.kind NOT IN ('resync', 'retry') AND ({n}.partition_id IS NULL OR {n}.partition_id = {r}.partition_id) \
-          AND {})",
+        "({n}.kind NOT IN ('resync', 'retry') \
+          AND ({n}.partition_id IS NULL OR {n}.partition_id = {r}.partition_id) \
+          AND ({} OR ({r}.lifecycle = 'suspended' \
+                       AND ({n}.done_at IS NULL OR {n}.done_at > {m}.taken_at))))",
         after(n, m)
     )
 }
@@ -189,11 +195,18 @@ const LOCK: i64 = 0x5359_4e43_4c49_4645;
 
 /// Takes [`LOCK`] shared for a pass, on the session: before the pass's
 /// transaction begins, so its snapshot follows any change that held it.
+/// Once on a session, whatever a [`passed`] that failed left: a hold left
+/// behind is let go of by the next pass's.
 pub(crate) async fn passing(conn: &mut Conn) -> Result<(), Error> {
-    sqlx::query("SELECT pg_advisory_lock_shared($1)")
-        .bind(LOCK)
-        .execute(&mut *conn)
-        .await?;
+    sqlx::query(
+        "SELECT pg_advisory_lock_shared($1) WHERE NOT EXISTS ( \
+           SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid() \
+              AND mode = 'ShareLock' AND objsubid = 1 \
+              AND classid = ($1 >> 32)::oid AND objid = ($1 & 4294967295)::oid)",
+    )
+    .bind(LOCK)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -275,7 +288,7 @@ pub struct Retained {
     /// When that mark was taken.
     pub marked_at: Option<DateTime<Utc>>,
     /// Notes kept for it: of its partition, or of none, written after the
-    /// mark.
+    /// mark — and, of one suspended, those not sent it by then.
     pub notes: i64,
     /// What they take, as stored.
     pub bytes: i64,
@@ -415,7 +428,8 @@ impl Engine {
     /// taken now: nothing more is planned
     /// for it — what was written for it before goes on its way — while what
     /// it uploads is filed as ever, and what it holds, and the notes of its
-    /// partition after the mark, are kept for it, however long, until
+    /// partition after the mark or not yet planned by then, are kept for it,
+    /// however long, until
     /// [`Engine::resume`] or [`Engine::forget`]. One suspended before it
     /// confirmed a snapshot keeps no notes: it is provisioned from scratch
     /// when it resumes. Answers the replicas suspended.
@@ -465,10 +479,10 @@ impl Engine {
         let conn: &mut Conn = &mut tx;
         // Where a provisioning by adoption — from the suspension's mark,
         // what did not change since as identities alone — takes the place of
-        // the one from scratch, once the protocol carries it. The mark is
-        // when it was suspended, not what it had by then: a change noted
-        // before it and not yet sent it is in none of the notes kept; what
-        // the replica holds (`sync.held`, its `noted`) says which it lacks.
+        // the one from scratch, once the protocol carries it: what it
+        // lacks is what changed after its mark, what was not planned by
+        // then — both kept — and what it holds older than its newest note
+        // (`sync.held`, `noted`).
         let resumed: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
             "UPDATE sync.replicas r SET lifecycle = 'active', mark = NULL, \
                     lifecycle_at = clock_timestamp() \

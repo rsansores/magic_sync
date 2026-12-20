@@ -89,8 +89,9 @@ contract 2 (unchanged: fields, a type and an answer added).
   transaction, and refuses a partition the host's relation does not place
   the replica in). A pending or suspended replica keeps every note of its
   partition — or of none — written after its mark past the prune, done or
-  not (but provisionings, and retries of what was set aside), however long
-  it waits: nothing has a time limit or a cap, and the
+  not (but provisionings, and retries of what was set aside), a suspended
+  one those not planned when it was suspended too, however long it
+  waits: nothing has a time limit or a cap, and the
   engine never forgets a replica by itself. `Engine::retention` lists each
   replica held or suspended with its mark, since when, the notes kept for it
   and their bytes, and how much of it came in the last day; past

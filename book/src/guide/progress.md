@@ -89,7 +89,8 @@ whatever it was sent. It counts every replica's rows, whatever the scope.
 ## What a replica waiting keeps
 
 A replica held at a mark, or suspended, is sent nothing, and every change of
-its partition after its mark is kept for it — however long it waits: the
+its partition after its mark — or, suspended, not sent it by then — is kept
+for it, however long it waits: the
 engine never forgets one by itself. `engine().retention(&mut conn, scope)`
 lists each one of the scope, those that keep the most first: its
 `lifecycle` (`pending` or `suspended`), `since` when, its `mark` and when it

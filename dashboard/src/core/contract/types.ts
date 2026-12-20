@@ -920,7 +920,7 @@ mark: number | null,
 marked_at: string | null, 
 /**
  * Notes kept for it: of its partition, or of none, written after the
- * mark.
+ * mark — and, of one suspended, those not sent it by then.
  */
 notes: number, 
 /**

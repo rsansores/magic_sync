@@ -378,8 +378,11 @@ notes are planned for it, and whether they are kept for it
 
 A pending or suspended replica keeps, past the prune, every note of its
 partition — or of none — written after its mark, done or not (but a
-provisioning, or a retry of what was set aside): the prune skips them, and nothing else lets go of them but the replica sent to again,
-or forgotten. There is no time limit and no cap; `Engine::retention` says
+provisioning, or a retry of what was set aside), and a suspended one every
+such note not planned by then, as no pass plans for it since: a pass and a
+change of lifecycle take turns, so a note planned before the suspension was
+planned for it too. The prune skips them, and nothing else lets go of them
+but the replica sent to again, or forgotten. There is no time limit and no cap; `Engine::retention` says
 what each keeps, and how fast it grows.
 
 A **mark** (`sync.marks`) is `pg_current_snapshot()` with the last number
