@@ -2562,7 +2562,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0x608a_d287_6f11_952d,
         0x829b_5572_d599_79c8,
         0x3bc9_ad49_0af0_8d39,
-        0x3f6d_86dd_dd09_b29c,
+        0x8378_e2d4_c2b3_6edc,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -2870,11 +2870,13 @@ async fn a_schema_of_version_7_is_upgraded_keeping_its_replicas_and_notes(pool: 
 }
 
 /// A database of version 9 is brought to 10: its triggers note as before
-/// until they are written as the engine prints them now — a table bound to
-/// its partition by `sync.note_bound_row`, which leaves out what a bulk
-/// load writes there.
+/// until they are written as the engine prints them now — a table with the
+/// partition column by `sync.note_partitioned_row`, which leaves out what a
+/// bulk load writes there.
 #[sqlx::test(migrations = false)]
-async fn a_schema_of_version_9_is_upgraded_and_its_bound_tables_noted_anew(pool: crate::DbPool) {
+async fn a_schema_of_version_9_is_upgraded_and_its_partitioned_tables_noted_anew(
+    pool: crate::DbPool,
+) {
     let mut conn = pool.acquire().await.expect("a connection");
     sqlx::raw_sql("DROP SCHEMA IF EXISTS sync CASCADE")
         .execute(&mut *conn)
@@ -2920,7 +2922,7 @@ async fn a_schema_of_version_9_is_upgraded_and_its_bound_tables_noted_anew(pool:
     // before; and the engine says which trigger to write.
     let refused = Engine::new_one(&mut conn, &[&codec.table], replicas).await;
     assert!(
-        matches!(&refused, Err(Error::Misuse(m)) if m.contains("note_bound_row")),
+        matches!(&refused, Err(Error::Misuse(m)) if m.contains("note_partitioned_row")),
         "{:?}",
         refused.err()
     );
@@ -2933,7 +2935,7 @@ async fn a_schema_of_version_9_is_upgraded_and_its_bound_tables_noted_anew(pool:
         .fetch_one(&mut *conn)
         .await
         .expect("the trigger");
-    assert_eq!(written, "note_bound_row");
+    assert_eq!(written, "note_partitioned_row");
     let partition = Uuid::now_v7();
     let mut tx = conn.begin().await.expect("a transaction");
     let load = crate::bulk::begin(&mut tx, partition, "after the upgrade")

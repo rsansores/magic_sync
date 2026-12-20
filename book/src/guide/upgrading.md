@@ -137,20 +137,23 @@ its `prune_after` in `sync.settings`, where a hold reads it.
 
 ### Server schema 10: bulk loads
 
-Step 10 adds the bulk loads (`sync.bulk_loads`, `sync.bulk_holders`) and the
-function `sync.note_bound_row`, which the trigger of a table bound to its
-partition — broadcast in every audience that holds it, each partitioned,
-copied from by none, read by no routing view — now calls instead of
-`sync.note_row`, with the same arguments: write the triggers again as
+Step 10 adds the bulk loads (`sync.bulk_loads`, `sync.bulk_holders`, and
+`sync.bulk_tables`, the tables each wrote unnoted), `sync.notes.rows_of`,
+and the functions `sync.note_partitioned_row` and
+`sync.note_partitioned_group`, which the trigger of a table with the
+partition column — but one whose columns another table copies — and of a
+group table with it now call instead of `sync.note_row` and
+`sync.note_group`, with the same arguments: write the triggers again as
 `Engine::triggers` prints them, in the migration that runs the step;
 `Server::new` refuses to start until they are, and `Server::install` writes
 them. Until then they note every write, as before. A host that grants roles
 table by table grants every role that writes a mirrored table `SELECT` on
-`sync.bulk_loads`, which the triggers read; the one that runs loads
-`SELECT`, `INSERT` and `UPDATE` on it (and `USAGE` on its sequence),
+`sync.bulk_loads`, which the triggers read, and `INSERT` on
+`sync.bulk_tables`, which they write; the one that runs loads `SELECT`,
+`INSERT` and `UPDATE` on `sync.bulk_loads` (and `USAGE` on its sequence),
 `INSERT` on `sync.bulk_holders`, and what a mark needs; the engine's role
-all four on both, as on the rest. The relay now marks done, unplanned, the
-changes nobody is owed ([Bulk loads](bulk.md#changes-nobody-is-owed)).
+all four on the three, as on the rest. The relay now marks done, unplanned,
+the changes nobody is owed ([Bulk loads](bulk.md#changes-nobody-is-owed)).
 
 ## Your declarations
 

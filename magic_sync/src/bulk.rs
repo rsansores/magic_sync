@@ -32,24 +32,29 @@
 //!   ([`Engine::hold`], `pending`), and the notes of its partition after the
 //!   mark are kept for it.
 //! - [`Load::enlist`] enlists the caller's transaction, `READ COMMITTED`
-//!   (`sync.bulk`, set for it): the triggers note none of its inserts and
-//!   updates of a row in the load's partition before and after, of a table
-//!   bound to its partition — broadcast in every audience that holds it,
-//!   copied from by none, read by no routing view: such a row goes to the
-//!   replicas of its partition, and to one that holds a row pointing at it.
-//!   A delete, a row of any other table — one that follows another, or that
-//!   a replica, a group or a view places, may go to a replica of another
-//!   partition — a row that crosses into or out of the partition, a group's
-//!   members, and whatever a transaction not enlisted writes — another
-//!   user's edit during the load — are noted as ever. A `sync.bulk` that
-//!   names no open load, or another transaction, enlists in nothing: every
-//!   write is noted, and PostgreSQL warns.
+//!   (`sync.bulk`, set for it): of every table with the partition column —
+//!   whatever its rule — the triggers note none of its inserts of a row in
+//!   the load's partition, nor its updates of one there before and after
+//!   that keep the row's key and what it points at, nor its inserts there
+//!   into a group's tables; they record which tables the load wrote so
+//!   (`sync.bulk_tables`). A delete, an update of a row's key or of what it
+//!   points at, a row that crosses into or out of the partition, a row of a
+//!   table without the partition column or whose columns another copies,
+//!   what a routing view reads, a group table's update, and whatever a
+//!   transaction not enlisted writes — another user's edit during the load
+//!   — are noted as ever. A `sync.bulk` that names no open load, or another
+//!   transaction, enlists in nothing: every write is noted, and PostgreSQL
+//!   warns.
 //! - [`finish`] closes it, once every transaction enlisted in it ended. The
 //!   next pass of the relay settles it: every replica of the partition sent
-//!   to is provisioned again — it has none of what the load wrote — and so
-//!   is one of another partition that holds a row of it; one held stays
-//!   held, to be provisioned when the host makes it live. While a load is
-//!   open, the changes of its partition after its mark are kept past the
+//!   to is provisioned again — it has none of what the load wrote — and one
+//!   of another partition is sent only the difference, of the tables the
+//!   load wrote: the rows of the partition it holds, encoded again, where
+//!   they differ from what it was sent; and, where a row of the load's may
+//!   be given to it or taken from it — assigned, in a group, following a row
+//!   it holds — what its rules give it compared with what it holds. One held
+//!   stays held, to be provisioned when the host makes it live. While a load
+//!   is open, the changes of its partition after its mark are kept past the
 //!   prune, for a replica it is held by later.
 //!
 //! A replica held, or one running that holds the load by other means, is
@@ -148,11 +153,13 @@ impl Load {
     }
 
     /// Enlists the caller's transaction — `READ COMMITTED` — in the load,
-    /// until it ends: the triggers note none of its inserts and updates of
-    /// a row of a table bound to its partition (broadcast) in the load's
-    /// partition before and after. A delete, an update of a row's key, a row
-    /// of any other table, and a row that crosses into or out of the
-    /// partition are noted as ever.
+    /// until it ends: the triggers of a table with the partition column note
+    /// none of its inserts of a row in the load's partition, nor its updates
+    /// of one there before and after that keep the row's key and what it
+    /// points at, nor its inserts there into a group's tables. A delete, an
+    /// update of a row's key or of what it points at, a row of a table
+    /// without the partition column or whose columns another copies, and a
+    /// row that crosses into or out of the partition are noted as ever.
     /// Holds the load open until the transaction ends: [`finish`] waits for
     /// it.
     ///
@@ -241,7 +248,8 @@ pub async fn begin(conn: &mut Conn, partition: Uuid, why: &str) -> Result<Load, 
 /// Finishes `load`, in the caller's transaction — after every transaction
 /// enlisted in it ended, which it waits for: none is enlisted in it since.
 /// The relay's next pass that sees it committed provisions again every
-/// replica of its partition sent to, which has none of what the load wrote.
+/// replica of its partition sent to, which has none of what the load wrote,
+/// and notes for a replica of another what it may be owed of it.
 /// A load finished already is left as it is: finishing it again is
 /// harmless.
 ///
@@ -365,20 +373,25 @@ pub async fn loads(conn: &mut Conn, partition: Option<Uuid>) -> Result<Loads, Er
 /// Settles every load finished and not settled yet, in the relay's pass —
 /// its snapshot sees what each load wrote, as each finished only after every
 /// transaction that wrote in it unnoted ended: every replica of its
-/// partition sent to is provisioned again, and so is every one of another
-/// partition sent to that holds a row of a partitioned table now in the
-/// load's — one a row of its own points at, which the load may have
-/// changed. One the load is held by, too, from scratch, until a
-/// provisioning by adoption from the load's mark takes its place; one held
-/// or suspended is left as it is, and provisioned when it is sent to.
+/// partition sent to is provisioned again — one the load is held by too,
+/// from scratch, until a provisioning by adoption from the load's mark takes
+/// its place; one held or suspended is left as it is, and provisioned when
+/// it is sent to. A replica of another partition sent to is sent only the
+/// difference, of the tables the load wrote ([`Engine::reach`]): what its
+/// rule gives it of a table that may give it a row of the load's is
+/// compared with what it holds (`reruled`, for it alone), and the rows of
+/// the load's partition it holds are encoded again and sent where they
+/// differ from what it was sent (`refresh`, for it alone, `rows_of` the
+/// partition) — the rules first, as for a deploy: each a note of its own,
+/// planned beside the live ones, a refresh a batch at a time, resumable.
 pub(crate) async fn settle(conn: &mut Conn, engine: &Engine) -> Result<(), Error> {
-    let settled: Vec<Uuid> = sqlx::query_scalar(
+    let settled: Vec<(i64, Uuid)> = sqlx::query_as(
         "UPDATE sync.bulk_loads SET settled_at = now() \
-          WHERE settled_at IS NULL AND finished_at IS NOT NULL RETURNING partition_id",
+          WHERE settled_at IS NULL AND finished_at IS NOT NULL RETURNING id, partition_id",
     )
     .fetch_all(&mut *conn)
     .await?;
-    for partition in settled {
+    for (load, partition) in settled {
         sqlx::query(&resync_sql(
             "SELECT r.replica_id, r.partition_id FROM sync.replicas r \
               WHERE r.live AND r.lifecycle = 'active' AND r.partition_id = $1",
@@ -386,16 +399,33 @@ pub(crate) async fn settle(conn: &mut Conn, engine: &Engine) -> Result<(), Error
         .bind(partition)
         .execute(&mut *conn)
         .await?;
-        let (replicas, partitions): (Vec<Uuid>, Vec<Option<Uuid>>) = engine
-            .holders_elsewhere(conn, partition)
-            .await?
-            .into_iter()
-            .unzip();
-        sqlx::query(&resync_sql("SELECT * FROM unnest($1::uuid[], $2::uuid[])"))
-            .bind(&replicas)
-            .bind(&partitions)
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT relation FROM sync.bulk_tables WHERE load_id = $1 ORDER BY relation",
+        )
+        .bind(load)
+        .fetch_all(&mut *conn)
+        .await?;
+        let reach = engine.reach(conn, partition, &tables).await?;
+        for (kind, which) in [("reruled", true), ("refresh", false)] {
+            let notes: Vec<_> = reach
+                .iter()
+                .filter(|r| if which { r.rerule } else { r.refresh })
+                .collect();
+            sqlx::query(
+                "INSERT INTO sync.notes (kind, relation, audience, partition_id, replica_id, rows_of) \
+                 SELECT $1, u.t, u.a, CASE WHEN $1 = 'reruled' THEN u.p END, u.r, \
+                        CASE WHEN $1 = 'refresh' THEN $6::uuid END \
+                   FROM unnest($2::text[], $3::text[], $4::uuid[], $5::uuid[]) AS u(t, a, r, p)",
+            )
+            .bind(kind)
+            .bind(notes.iter().map(|r| r.table).collect::<Vec<_>>())
+            .bind(notes.iter().map(|r| r.audience).collect::<Vec<_>>())
+            .bind(notes.iter().map(|r| r.replica).collect::<Vec<_>>())
+            .bind(notes.iter().map(|r| r.partition).collect::<Vec<_>>())
+            .bind(partition)
             .execute(&mut *conn)
             .await?;
+        }
     }
     Ok(())
 }

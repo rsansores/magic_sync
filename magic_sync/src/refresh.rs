@@ -56,6 +56,10 @@ pub(crate) struct Pending {
     pub(crate) after: Option<String>,
     pub(crate) partition: Option<Uuid>,
     pub(crate) replica: Option<Uuid>,
+    /// Only the rows of the table in this partition: what a bulk load
+    /// wrote unnoted, for a replica of another ([`crate::bulk`]). A row
+    /// whose fingerprint was never taken is sent.
+    pub(crate) rows_of: Option<Uuid>,
 }
 
 /// Whether a send of the held row aliased `h` to its replica is still to
@@ -70,12 +74,14 @@ const PLANNED: &str = "(EXISTS (SELECT 1 FROM sync.notes n \
                             AND q.row_key = h.row_key))";
 
 /// A refresh or a rebase as the notes keep it: its id, kind, table, the
-/// last key gone past, its partition and its replica.
+/// last key gone past, its partition, its replica and the partition of the
+/// rows it is of.
 type Noted = (
     i64,
     String,
     String,
     Option<String>,
+    Option<Uuid>,
     Option<Uuid>,
     Option<Uuid>,
 );
@@ -90,7 +96,7 @@ pub(crate) async fn next(
     planned: &[i64],
 ) -> Result<Option<Pending>, Error> {
     let row: Option<Noted> = sqlx::query_as(
-        "SELECT n.id, n.kind, n.relation, n.row_key, n.partition_id, n.replica_id \
+        "SELECT n.id, n.kind, n.relation, n.row_key, n.partition_id, n.replica_id, n.rows_of \
                FROM sync.notes n \
               WHERE n.audience = $1 AND n.kind IN ('refresh', 'rebase') AND n.done_at IS NULL \
                 AND n.parked_at IS NULL AND n.relation IS NOT NULL AND n.noted_at <= now() \
@@ -104,17 +110,24 @@ pub(crate) async fn next(
     .bind(planned)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(
-        row.map(|(id, kind, table, after, partition, replica)| Pending {
+    Ok(row.map(
+        |(id, kind, table, after, partition, replica, rows_of)| Pending {
             id,
             rebase: kind == "rebase",
             table,
             after,
             partition,
             replica,
-        }),
-    )
+            rows_of,
+        },
+    ))
 }
+
+/// A row a replica holds, as a batch compares it: its replica, its key,
+/// the fingerprint of what was sent (none taken: `None`), whether it was
+/// sent while the replica read the table otherwise, and whether the replica
+/// maps the table at the version declared.
+type Held = (Uuid, String, Option<i64>, Option<bool>, bool);
 
 /// What one batch of a refresh or a rebase did.
 #[derive(Debug, Default)]
@@ -164,9 +177,16 @@ pub(crate) async fn step<P: Sync + 'static>(
                       AND r.audience = $2 \
                       AND ($3::uuid IS NULL OR r.partition_id = $3) \
                       AND ($4::uuid IS NULL OR r.replica_id = $4)";
+    // Of the rows of one partition, for a bulk load's: a table that has
+    // lost the column since is taken whole.
+    let rows_of = note
+        .rows_of
+        .and_then(|_| planner.in_partition(i, "h.row_key", "$7"))
+        .unwrap_or_else(|| "true".to_owned());
     let keys: Vec<String> = sqlx::query_scalar(&format!(
         "SELECT DISTINCT h.row_key FROM sync.held h {replicas} \
           WHERE h.relation = $1 AND ($5::text IS NULL OR h.row_key > $5) \
+            AND ($7::uuid IS NULL OR {rows_of}) \
           ORDER BY h.row_key LIMIT $6"
     ))
     .bind(&note.table)
@@ -175,6 +195,7 @@ pub(crate) async fn step<P: Sync + 'static>(
     .bind(note.replica)
     .bind(note.after.as_deref())
     .bind(batch)
+    .bind(note.rows_of)
     .fetch_all(&mut *conn)
     .await?;
     stepped.keys = keys.len();
@@ -184,18 +205,20 @@ pub(crate) async fn step<P: Sync + 'static>(
     // takes its fingerprint — its replica to be provisioned again, a row
     // the replica refused, or none fingerprinted. A row changed since its
     // version was sent and planned again no way is compared as any: what
-    // it is sent now is the row as it is.
+    // it is sent now is the row as it is. For a bulk load's, a row none
+    // fingerprinted is compared too, and sent: what it holds is not known.
     let stale = crate::plan::stale(crate::baseline::NEWEST);
     // Each with whether its replica maps the table at the version declared
     // — none said is the empty version. One of another would read the rows
     // otherwise: what would arrive different is not sent it but marked
     // lagged, and sent once it says it is of the version declared.
-    let held: Vec<(Uuid, String, i64, Option<bool>, bool)> = sqlx::query_as(&format!(
+    let held: Vec<Held> = sqlx::query_as(&format!(
         "SELECT h.replica_id, h.row_key, h.sent_hash, coalesce(h.lagged, a.misread), \
                 coalesce(a.version, '') = $6 \
            FROM sync.held h {replicas} \
            LEFT JOIN sync.accepted a ON a.replica_id = h.replica_id AND a.relation = h.relation \
-          WHERE h.relation = $1 AND h.row_key = ANY($5) AND h.sent_hash IS NOT NULL \
+          WHERE h.relation = $1 AND h.row_key = ANY($5) \
+            AND (h.sent_hash IS NOT NULL OR $7::uuid IS NOT NULL) \
             AND NOT {refused} AND NOT ({stale} AND {PLANNED}) \
             AND NOT {provisioning}",
         refused = crate::plan::REFUSED,
@@ -207,6 +230,7 @@ pub(crate) async fn step<P: Sync + 'static>(
     .bind(note.replica)
     .bind(&keys)
     .bind(planner.plans[i].version)
+    .bind(note.rows_of)
     .fetch_all(&mut *conn)
     .await?;
     let wanted: Vec<String> = held
@@ -233,21 +257,22 @@ pub(crate) async fn step<P: Sync + 'static>(
     for (replica, key, sent, lagged, current) in &held {
         let lagged = *lagged == Some(true);
         if let Some(now) = hashes.get(key.as_str()) {
+            let now_sent = Some(*now) == *sent;
             if note.rebase {
                 // Only columns dropped: the replica holds what it was sent
                 // and more, whatever its version.
-                if now != sent {
+                if !now_sent {
                     differ.0.push(*replica);
                     differ.1.push(key.as_str());
                     differ.2.push(*now);
                 }
             } else if !current {
                 // Of another version: sent once it is of this one.
-                if now != sent && !lagged {
+                if !now_sent && !lagged {
                     lagging.0.push(*replica);
                     lagging.1.push(key.as_str());
                 }
-            } else if now != sent || lagged {
+            } else if !now_sent || lagged {
                 // Or sent while the replica read the table otherwise: what
                 // it made of it is not what was sent.
                 differ.0.push(*replica);
