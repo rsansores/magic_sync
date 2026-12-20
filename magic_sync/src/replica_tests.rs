@@ -6206,3 +6206,44 @@ async fn the_versions_go_only_where_they_fit(pool: SqlitePool) {
     assert!(said.0 > 0 && said.1 > 0, "with and without room: {said:?}");
     drop(pool);
 }
+
+/// A replica started again — of a build that maps a table otherwise —
+/// says its last applied again with its first message, and with it how it
+/// maps each table, though nothing new came: the server learns of the
+/// build at once, not with the next message it sends.
+#[sqlx::test(migrations = false)]
+async fn a_replica_started_again_says_its_versions_at_once(pool: SqlitePool) {
+    let w = world(pool).await;
+    w.receive(&down(
+        1,
+        "",
+        vec![upserts("items", vec![item(Uuid::now_v7(), "one")])],
+    ))
+    .await;
+    let first = w.up(0, false).await.expect("what it applied");
+    assert!(first.sequence > 0);
+    assert!(w.up(0, false).await.is_none(), "nothing new to say");
+    let codecs: Vec<Codec<()>> = codecs().into_iter().map(|c| c.version("2")).collect();
+    let again = Replica::new(
+        w.pool.clone(),
+        codecs,
+        w.me,
+        w.uplink.clone(),
+        Settings::default(),
+    )
+    .await
+    .expect("started again");
+    again.send_lane(0, false).await.expect("sent");
+    let up = w
+        .uplink
+        .taken()
+        .pop()
+        .map(|(_, up)| up)
+        .expect("said at once");
+    assert_eq!(up.sequence, first.sequence, "its last applied, again");
+    assert!(
+        !up.versions.is_empty() && up.versions.iter().all(|v| v.version == "2"),
+        "{:?}",
+        up.versions
+    );
+}

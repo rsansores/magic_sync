@@ -138,8 +138,10 @@ added).
   than the server records sending it. A replica now says, on its first
   lane with what it applied, the version of each table's mapping (`Up`'s
   new field `versions`, protocol 1 unchanged: a field added; PROTOCOL.md
-  5.2 and A.7, and the conformance list); one that says nothing is of the
-  empty version. A refresh sends nothing to a replica of another version
+  5.2 and A.7, and the conformance list) — and says its last applied again
+  with its first message once it starts, so a build that maps a table
+  otherwise says so at once; one that says nothing is of the empty
+  version. A refresh sends nothing to a replica of another version
   than the one declared: it marks what would arrive different
   (`sync.held.lagged`), as it marks a change sent to one; once it says it
   is of the version declared, that table is refreshed for it alone — the

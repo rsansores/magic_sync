@@ -257,10 +257,17 @@ pub(crate) async fn step<P: Sync + 'static>(
         } else if encoded.absent.contains(key) {
             // Gone from the server: what goes of it is a delete, which its
             // own change sends.
-        } else if let Some(why) = encoded.failed.get(key).filter(|_| *current) {
-            stepped
-                .blocked
-                .insert((*replica, i, key.clone()), why.clone());
+        } else if let Some(why) = encoded.failed.get(key) {
+            if *current {
+                stepped
+                    .blocked
+                    .insert((*replica, i, key.clone()), why.clone());
+            } else if !lagged && !note.rebase {
+                // Looked at again once the replica is of the version
+                // declared: planned around then, as for any.
+                lagging.0.push(*replica);
+                lagging.1.push(key.as_str());
+            }
         }
     }
     if !lagging.0.is_empty() {

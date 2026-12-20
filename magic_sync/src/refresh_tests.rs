@@ -2171,6 +2171,54 @@ async fn a_replica_of_another_version_is_shown_lagging(pool: crate::DbPool) {
     );
 }
 
+/// The next version of the mapping, which cannot write a heavy tag.
+fn fussy_to_wire(t: WideTag) -> Result<TagRow, MapError> {
+    if t.weight >= 100 {
+        return Err(MapError::new("too heavy"));
+    }
+    wide_to_wire(t)
+}
+
+/// A row a refresh cannot write now, held by a replica of another version,
+/// is looked at again once the replica says the version declared — and set
+/// aside for it then, as for any replica of it — rather than left as it
+/// was sent.
+#[sqlx::test(migrations = false)]
+async fn a_row_that_cannot_be_written_is_looked_at_again_once_its_replica_catches_up(
+    pool: crate::DbPool,
+) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(fussy_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let set_aside = "SELECT count(*) FROM sync.quarantine WHERE relation = 'tags'";
+    assert_eq!(world.count(set_aside).await, 0, "no replica of version 2");
+    let partition = world.partitions[0];
+    let [upgraded, _] = world.of(partition).await[..] else {
+        panic!("two replicas")
+    };
+    world.says(upgraded, &[("tags", "2")]).await;
+    world.settle().await;
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM sync.quarantine WHERE relation = 'tags' \
+                   AND replica_id = '{upgraded}'"
+            ))
+            .await,
+        1,
+        "its heavy tag, set aside for it"
+    );
+}
+
 /// The server's side of the world, as a host builds it: a build of the
 /// host's `schema` version, with `codecs`.
 async fn server(
