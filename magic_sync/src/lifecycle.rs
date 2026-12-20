@@ -1,0 +1,549 @@
+//! The life of a replica on the server, besides the host's word on whether
+//! it is live ([`Replicas::live`](crate::plan::Replicas::live)): held at a
+//! mark before it is live, suspended, forgotten.
+//!
+//! | State | Sent to | Its uploads | What the engine keeps for it |
+//! |---|---|---|---|
+//! | `pending` (at mark X) | no | — | the notes of its partition after X |
+//! | `provisioning` | a snapshot | filed | what it holds, as the snapshot says |
+//! | `running` | yes | filed | what it holds |
+//! | `suspended` (at mark S) | no | filed | what it holds, and the notes of its partition after S |
+//! | `forgotten` | no | as any replica's that holds nothing | nothing |
+//!
+//! A note is never written for one replica: a change is noted once, for all
+//! of them. A state says only whether the notes are planned for a replica
+//! (`provisioning`, `running`) and whether they are kept for it, done or
+//! not, past `Settings::prune_after` (`pending`, `suspended`). Nothing here
+//! has a time limit or a cap: the engine never forgets a replica by itself,
+//! and [`Engine::retention`] shows what each one waiting retains, with an
+//! alarm past what the host chose (`Settings::retention_alarm`).
+//!
+//! | From | To | By |
+//! |---|---|---|
+//! | none, or `forgotten` | `provisioning` | the host making it live |
+//! | none, or `forgotten` | `pending` | [`Engine::hold`] |
+//! | `pending` | `provisioning` | the host making it live |
+//! | `provisioning` | `running` | the replica confirming its snapshot |
+//! | `provisioning`, `running` | `suspended` | [`Engine::suspend`] |
+//! | `suspended` | `provisioning` | [`Engine::resume`] |
+//! | `pending`, `provisioning`, `running`, `suspended` | `forgotten` | [`Engine::forget`], or the host letting it go |
+//! | `running` | `provisioning` | [`note_resync`](crate::plan::note_resync), or anything else that provisions it again |
+//!
+//! Each transition runs in the caller's transaction, as one statement or
+//! a few: a host changes the engine's tables only through these.
+//!
+//! What follows a mark is never told by the clock. A mark is a snapshot of
+//! the server's transactions ([`Engine::mark`]): a note changed after it when
+//! its transaction is one the snapshot does not see — one still running
+//! when the mark was taken changed after it, whenever it began.
+
+use crate::plan::{resync_sql, Engine};
+use crate::status::{Scope, CONTRACT};
+use crate::{Conn, Error};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// A point in the server's history, as [`Engine::mark`] took it: what a
+/// replica held at it has every change committed before it, and none after.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Mark(i64);
+
+impl Mark {
+    /// The mark numbered `id`, as [`Mark::id`] answered it.
+    #[must_use]
+    pub const fn from_id(id: i64) -> Self {
+        Mark(id)
+    }
+
+    /// Its number, for a host to keep and give back to [`Mark::from_id`].
+    #[must_use]
+    pub const fn id(self) -> i64 {
+        self.0
+    }
+}
+
+/// Where a replica is in its life on the server. Not how it is doing — that
+/// is its `ReplicaState`, shown beside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Lifecycle {
+    /// Held at a mark — it has its partition as of the mark — and not live
+    /// yet: sent nothing, and the notes of its partition after the mark are
+    /// kept for it.
+    Pending,
+    /// Sent a snapshot of what it should hold, which it has not confirmed
+    /// yet: a provisioning is noted for it, or its snapshot is on its way.
+    Provisioning,
+    /// Sent every change, as it is planned.
+    Running,
+    /// Sent nothing since a mark, while what it uploads is filed as ever;
+    /// what it holds, and the notes of its partition after the mark, are
+    /// kept for it.
+    Suspended,
+    /// Nothing is kept for it, and nothing sent it until the host makes it
+    /// live again — or, while the host still counts it live,
+    /// [`Engine::resume`] provisions it again.
+    Forgotten,
+}
+
+impl Lifecycle {
+    /// The word it is written as, in JSON.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Lifecycle::Pending => "pending",
+            Lifecycle::Provisioning => "provisioning",
+            Lifecycle::Running => "running",
+            Lifecycle::Suspended => "suspended",
+            Lifecycle::Forgotten => "forgotten",
+        }
+    }
+
+    /// The state `word` writes; `None` for a word of no state this build
+    /// knows.
+    #[must_use]
+    pub fn of(word: &str) -> Option<Self> {
+        [
+            Lifecycle::Pending,
+            Lifecycle::Provisioning,
+            Lifecycle::Running,
+            Lifecycle::Suspended,
+            Lifecycle::Forgotten,
+        ]
+        .into_iter()
+        .find(|l| l.as_str() == word)
+    }
+}
+
+/// Whether the note aliased `n` changed after the mark aliased `m`
+/// (`sync.marks`), as SQL: numbered past the last number the mark saw drawn,
+/// written by a transaction its snapshot does not see, or by the one that
+/// took it. A note numbered up to it was written in the cluster that took
+/// the mark, so its transaction id is that cluster's: a database moved to
+/// another cluster — `pg_dump` into `pg_restore`, its transaction ids
+/// starting elsewhere — numbers its notes on from where it was.
+pub(crate) fn after(n: &str, m: &str) -> String {
+    format!(
+        "({n}.id > {m}.noted OR NOT pg_visible_in_snapshot({n}.xact, {m}.snapshot) \
+          OR {n}.xact IS NOT DISTINCT FROM {m}.xact)"
+    )
+}
+
+/// Whether the replica aliased `r` (`sync.replicas`), held or suspended at
+/// the mark aliased `m`, retains the note aliased `n`, as SQL: one of its
+/// partition, or of none, written after the mark — what changed of what it
+/// may hold since, whichever audience plans it. A provisioning is no
+/// change.
+pub(crate) fn retains(n: &str, r: &str, m: &str) -> String {
+    format!(
+        "({n}.kind <> 'resync' AND ({n}.partition_id IS NULL OR {n}.partition_id = {r}.partition_id) \
+          AND {})",
+        after(n, m)
+    )
+}
+
+/// The replica aliased `r`'s [`Lifecycle`], as SQL: one sent to is
+/// provisioning while a provisioning is noted for it, due, or until it
+/// confirms the end of a snapshot of this epoch — as a filing that judges its
+/// uploads says — and running after.
+pub(crate) fn lifecycle_sql(r: &str) -> String {
+    format!(
+        "CASE WHEN {r}.lifecycle <> 'active' THEN {r}.lifecycle \
+              WHEN EXISTS (SELECT 1 FROM sync.notes p WHERE p.kind = 'resync' \
+                              AND p.replica_id = {r}.replica_id AND p.done_at IS NULL \
+                              AND p.noted_at <= now()) \
+                OR NOT EXISTS (SELECT 1 FROM sync.chains c CROSS JOIN sync.epoch e \
+                                WHERE c.replica_id = {r}.replica_id AND c.snapshot_end IS NOT NULL \
+                                  AND {r}.applied_epoch = e.epoch \
+                                  AND {r}.applied_sequence >= c.snapshot_end) \
+              THEN 'provisioning' ELSE 'running' END"
+    )
+}
+
+/// The statement that takes a mark, `RETURNING id`: the snapshot, then the
+/// last number drawn for a note — read after the snapshot was taken, so a
+/// note numbered past it was written by a transaction the snapshot did not
+/// see committed.
+const MARK: &str = "INSERT INTO sync.marks (snapshot, noted, xact) \
+     SELECT pg_current_snapshot(), (SELECT last_value FROM sync.notes_id_seq), \
+            pg_current_xact_id_if_assigned() \
+     RETURNING id";
+
+/// What [`Engine::retention`] answers: every replica of a scope held or
+/// suspended, and what the engine keeps for it.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[non_exhaustive]
+pub struct Retention {
+    /// The contract this answer serializes as: `CONTRACT`.
+    pub contract: u32,
+    /// The server's time when the answer was read.
+    pub now: DateTime<Utc>,
+    /// Bytes of notes past which a replica's retention is an alarm, as the
+    /// relay last started with (`Settings::retention_alarm`): `None`, never.
+    pub alarm_bytes: Option<i64>,
+    /// Each replica of the scope that is pending or suspended, those that
+    /// retain the most first.
+    pub replicas: Vec<Retained>,
+}
+
+/// One replica held or suspended, and what the engine keeps for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[non_exhaustive]
+pub struct Retained {
+    /// The replica.
+    pub replica: Uuid,
+    /// The audience it is of.
+    pub audience: String,
+    /// Its partition.
+    pub partition: Option<Uuid>,
+    /// `pending` or `suspended`.
+    pub lifecycle: Lifecycle,
+    /// Since when it is.
+    pub since: DateTime<Utc>,
+    /// The mark it is held or suspended at: `None` for one suspended before
+    /// it confirmed a snapshot, which retains nothing — it is provisioned
+    /// from scratch when it resumes.
+    pub mark: Option<i64>,
+    /// When that mark was taken.
+    pub marked_at: Option<DateTime<Utc>>,
+    /// Notes kept for it: of its partition, or of none, written after the
+    /// mark.
+    pub notes: i64,
+    /// What they take, as stored.
+    pub bytes: i64,
+    /// Of those, the notes written in the last day: how fast it grows.
+    pub notes_last_day: i64,
+    /// What those take.
+    pub bytes_last_day: i64,
+    /// It retains more than `alarm_bytes`: an alarm, for an operator to
+    /// resume it or forget it — the engine does neither.
+    pub alarm: bool,
+}
+
+/// The replicas a scope names, as SQL over `sync.replicas r` with `$1` (every
+/// one), `$2` (a partition), `$3` (ids) and `$4` (an audience's name)
+/// bound by [`Engine::scope`].
+const IN_SCOPE: &str = "($1 OR r.partition_id = $2 OR r.replica_id = ANY($3) OR r.audience = $4)";
+
+/// A scope's binds for [`IN_SCOPE`].
+type Scoped<'a> = (bool, Option<Uuid>, Vec<Uuid>, Option<&'a str>);
+
+impl Engine {
+    /// Takes a mark, in the caller's transaction, and answers it: a
+    /// replica held at it ([`Engine::hold`]) has every change committed
+    /// before it, and is owed every change after. A transaction still
+    /// running when it is taken changed after it; so does what the caller's
+    /// own transaction writes, before the mark or after it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Database`] when the database fails.
+    pub async fn mark(&self, conn: &mut Conn) -> Result<Mark, Error> {
+        let id: i64 = sqlx::query_scalar(MARK).fetch_one(&mut *conn).await?;
+        Ok(Mark(id))
+    }
+
+    /// Holds `replica`, of `partition`, at `mark`, in the caller's
+    /// transaction: it has the partition as of the mark, and is not live
+    /// yet — written by a bulk load, say. It is sent nothing, and the
+    /// notes of its partition written after the mark are kept for it, however
+    /// long it waits, until the host makes it live, which provisions it,
+    /// or [`Engine::forget`] lets it go. A replica held again takes the new
+    /// mark.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Misuse`] for a replica no audience's relation names, a
+    /// partition given to replicas that have none or none given to ones that
+    /// do, a mark not taken, or a replica the engine sees live (one the host
+    /// makes live before the relay looks is provisioned all the same);
+    /// [`Error::Database`] when the database fails.
+    pub async fn hold(
+        &self,
+        conn: &mut Conn,
+        replica: Uuid,
+        partition: Option<Uuid>,
+        mark: Mark,
+    ) -> Result<(), Error> {
+        let Some(a) = self.audience_of(conn, replica).await? else {
+            return Err(Error::Misuse(format!(
+                "{replica} is a replica of no audience: only one is held"
+            )));
+        };
+        let planner = &self.audiences[a];
+        if planner.replicas.partition.is_some() != partition.is_some() {
+            return Err(Error::Misuse(format!(
+                "{replica} is held {} a partition, and the replicas of `{}` have {}",
+                if partition.is_some() { "in" } else { "in no" },
+                planner.name,
+                if planner.replicas.partition.is_some() {
+                    "one"
+                } else {
+                    "none"
+                },
+            )));
+        }
+        let taken: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM sync.marks WHERE id = $1)")
+                .bind(mark.0)
+                .fetch_one(&mut *conn)
+                .await?;
+        if !taken {
+            return Err(Error::Misuse(format!(
+                "mark {} was not taken, or was let go of",
+                mark.0
+            )));
+        }
+        let held: Option<bool> = sqlx::query_scalar(
+            "INSERT INTO sync.replicas AS r \
+               (replica_id, live, partition_id, audience, lifecycle, mark, lifecycle_at) \
+             VALUES ($1, false, $2, $3, 'pending', $4, now()) \
+             ON CONFLICT (replica_id) DO UPDATE SET partition_id = EXCLUDED.partition_id, \
+               audience = EXCLUDED.audience, lifecycle = 'pending', mark = EXCLUDED.mark, \
+               lifecycle_at = now() \
+             WHERE NOT r.live AND r.lifecycle IN ('pending', 'forgotten') \
+             RETURNING true",
+        )
+        .bind(replica)
+        .bind(partition)
+        .bind(planner.name)
+        .bind(mark.0)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if held.is_none() {
+            return Err(Error::Misuse(format!(
+                "{replica} is live: only a replica not live yet, or forgotten, is held"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Suspends every replica of `scope` the engine sends to, in the
+    /// caller's transaction, at a mark taken now: nothing more is planned
+    /// for it — what was written for it before goes on its way — while what
+    /// it uploads is filed as ever, and what it holds, and the notes of its
+    /// partition after the mark, are kept for it, however long, until
+    /// [`Engine::resume`] or [`Engine::forget`]. One suspended before it
+    /// confirmed a snapshot keeps no notes: it is provisioned from scratch
+    /// when it resumes. Answers the replicas suspended.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Misuse`] for a [`Scope::Partition`] when no audience's
+    /// replicas have a partition, or a [`Scope::Audience`] the engine has
+    /// none of; [`Error::Database`] when the database fails.
+    pub async fn suspend(&self, conn: &mut Conn, scope: Scope<'_>) -> Result<Vec<Uuid>, Error> {
+        let (all, partition, ids, audience) = self.scope(scope)?;
+        let mark: i64 = sqlx::query_scalar(MARK).fetch_one(&mut *conn).await?;
+        let suspended: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "UPDATE sync.replicas r SET lifecycle = 'suspended', lifecycle_at = now(), \
+                    mark = CASE WHEN {} = 'running' THEN $5 END \
+              WHERE r.live AND r.lifecycle = 'active' AND {IN_SCOPE} \
+              RETURNING r.replica_id",
+            lifecycle_sql("r")
+        ))
+        .bind(all)
+        .bind(partition)
+        .bind(&ids)
+        .bind(audience)
+        .bind(mark)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(sorted(suspended))
+    }
+
+    /// Resumes every replica of `scope` that is suspended, or forgotten
+    /// while the host still counts it live, in the caller's transaction: it
+    /// is provisioned again from scratch, and sent to from then on. Answers
+    /// the replicas resumed. A replica the host no longer counts live is
+    /// not resumed: it comes back when the host makes it live.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::suspend`].
+    pub async fn resume(&self, conn: &mut Conn, scope: Scope<'_>) -> Result<Vec<Uuid>, Error> {
+        let (all, partition, ids, audience) = self.scope(scope)?;
+        // Where a provisioning by adoption — from the suspension's mark,
+        // what did not change since as identities alone — takes the place of
+        // the one from scratch, once the protocol carries it.
+        let resumed: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
+            "UPDATE sync.replicas r SET lifecycle = 'active', mark = NULL, lifecycle_at = now() \
+              WHERE r.live AND r.lifecycle IN ('suspended', 'forgotten') AND {IN_SCOPE} \
+              RETURNING r.replica_id, r.partition_id"
+        ))
+        .bind(all)
+        .bind(partition)
+        .bind(&ids)
+        .bind(audience)
+        .fetch_all(&mut *conn)
+        .await?;
+        let (replicas, partitions): (Vec<Uuid>, Vec<Option<Uuid>>) = resumed.into_iter().unzip();
+        sqlx::query(&resync_sql("SELECT * FROM unnest($1::uuid[], $2::uuid[])"))
+            .bind(&replicas)
+            .bind(&partitions)
+            .execute(&mut *conn)
+            .await?;
+        Ok(sorted(replicas))
+    }
+
+    /// Forgets every replica of `scope` that is pending, sent to or
+    /// suspended, in the caller's transaction: what the engine records it
+    /// holding, what waits in its outbox and every note kept for it are let
+    /// go of, and it is sent nothing — what it uploads is filed as any
+    /// replica's that holds nothing — until the host makes it live again,
+    /// or, while the host still counts it live, [`Engine::resume`]: either
+    /// provisions it from scratch. Answers the replicas forgotten.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::suspend`].
+    pub async fn forget(&self, conn: &mut Conn, scope: Scope<'_>) -> Result<Vec<Uuid>, Error> {
+        let (all, partition, ids, audience) = self.scope(scope)?;
+        let forgotten: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "WITH f AS (UPDATE sync.replicas r SET lifecycle = 'forgotten', mark = NULL, \
+                               lifecycle_at = now(), \
+                               partition_id = CASE WHEN r.live THEN r.partition_id END \
+                         WHERE r.lifecycle <> 'forgotten' AND {IN_SCOPE} \
+                         RETURNING r.replica_id), \
+                  held AS (DELETE FROM sync.held h USING f WHERE h.replica_id = f.replica_id), \
+                  untaken AS (DELETE FROM sync.gone t USING f WHERE t.replica_id = f.replica_id), \
+                  dropped AS (DELETE FROM sync.outbox o USING f WHERE o.replica_id = f.replica_id), \
+                  unchained AS (DELETE FROM sync.chains c USING f WHERE c.replica_id = f.replica_id) \
+             SELECT replica_id FROM f"
+        ))
+        .bind(all)
+        .bind(partition)
+        .bind(&ids)
+        .bind(audience)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(sorted(forgotten))
+    }
+
+    /// Every replica of `scope` held or suspended, and what the engine keeps
+    /// for it: its mark, since when, the notes retained and what they take,
+    /// and how much of that came in the last day — those that retain the
+    /// most first. One read: it counts the notes retained for each.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::progress`]; and [`Error::Misuse`] as
+    /// [`Engine::suspend`] does.
+    pub async fn retention(&self, conn: &mut Conn, scope: Scope<'_>) -> Result<Retention, Error> {
+        let (all, partition, ids, audience) = self.scope(scope)?;
+        let mut tx = crate::status::snapshot(conn).await?;
+        let (now, alarm): (DateTime<Utc>, Option<i64>) =
+            sqlx::query_as("SELECT now(), retention_alarm FROM sync.settings")
+                .fetch_one(&mut *tx)
+                .await?;
+        #[allow(clippy::type_complexity)]
+        let rows: Vec<(
+            Uuid,
+            String,
+            Option<Uuid>,
+            String,
+            DateTime<Utc>,
+            Option<i64>,
+            Option<DateTime<Utc>>,
+            i64,
+            i64,
+            i64,
+            i64,
+        )> = sqlx::query_as(&format!(
+            "SELECT r.replica_id, coalesce(r.audience, ''), r.partition_id, r.lifecycle, \
+                    r.lifecycle_at, m.id, m.taken_at, \
+                    coalesce(k.notes, 0), coalesce(k.bytes, 0), \
+                    coalesce(k.notes_last_day, 0), coalesce(k.bytes_last_day, 0) \
+               FROM sync.replicas r LEFT JOIN sync.marks m ON m.id = r.mark \
+               LEFT JOIN LATERAL ( \
+                   SELECT count(*) AS notes, sum(pg_column_size(n.*))::int8 AS bytes, \
+                          count(*) FILTER (WHERE n.noted_at > now() - interval '1 day') \
+                            AS notes_last_day, \
+                          sum(pg_column_size(n.*)) FILTER (WHERE n.noted_at > now() - interval '1 day')::int8 \
+                            AS bytes_last_day \
+                     FROM sync.notes n WHERE m.id IS NOT NULL AND {}) k ON true \
+              WHERE r.lifecycle IN ('pending', 'suspended') AND {IN_SCOPE} \
+              ORDER BY 9 DESC, r.replica_id",
+            retains("n", "r", "m")
+        ))
+        .bind(all)
+        .bind(partition)
+        .bind(&ids)
+        .bind(audience)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Retention {
+            contract: CONTRACT,
+            now,
+            alarm_bytes: alarm,
+            replicas: rows
+                .into_iter()
+                .filter_map(
+                    |(
+                        replica,
+                        audience,
+                        partition,
+                        lifecycle,
+                        since,
+                        mark,
+                        marked_at,
+                        notes,
+                        bytes,
+                        notes_last_day,
+                        bytes_last_day,
+                    )| {
+                        Some(Retained {
+                            replica,
+                            audience,
+                            partition,
+                            lifecycle: Lifecycle::of(&lifecycle)?,
+                            since,
+                            mark,
+                            marked_at,
+                            notes,
+                            bytes,
+                            notes_last_day,
+                            bytes_last_day,
+                            alarm: alarm.is_some_and(|a| bytes > a),
+                        })
+                    },
+                )
+                .collect(),
+        })
+    }
+
+    /// The binds of [`IN_SCOPE`] for `scope`.
+    fn scope<'a>(&self, scope: Scope<'a>) -> Result<Scoped<'a>, Error> {
+        Ok(match scope {
+            Scope::All => (true, None, Vec::new(), None),
+            Scope::Partition(partition) => {
+                if self
+                    .audiences
+                    .iter()
+                    .all(|a| a.replicas.partition.is_none())
+                {
+                    return Err(Error::Misuse("the replicas have no partition".to_owned()));
+                }
+                (false, Some(partition), Vec::new(), None)
+            }
+            Scope::Replicas(ids) => (false, None, ids.to_vec(), None),
+            Scope::Audience(name) => {
+                if self.audience(name).is_none() {
+                    return Err(Error::Misuse(format!("no audience is named `{name}`")));
+                }
+                (false, None, Vec::new(), Some(name))
+            }
+        })
+    }
+}
+
+fn sorted(mut replicas: Vec<Uuid>) -> Vec<Uuid> {
+    replicas.sort_unstable();
+    replicas
+}

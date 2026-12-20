@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import type { NoteKind, ReplicaState, RowState, WishState } from './contract/types.js'
+import type { Lifecycle, NoteKind, ReplicaState, RowState, WishState } from './contract/types.js'
 import overview from './contract/fixtures/overview.js'
 import listing from './contract/fixtures/listing.js'
 import progress from './contract/fixtures/progress.js'
+import retention from './contract/fixtures/retention.js'
 import rows from './contract/fixtures/rows.js'
 import states from './contract/fixtures/states.js'
 import wishes from './contract/fixtures/wishes.js'
@@ -29,12 +30,19 @@ const rowStates = {
   quarantined: 1,
 } satisfies Record<RowState, 1>
 const noteKinds = { row: 1, members: 1, assigned: 1, rerouted: 1, resync: 1 } satisfies Record<NoteKind, 1>
+const lifecycles = {
+  pending: 1,
+  provisioning: 1,
+  running: 1,
+  suspended: 1,
+  forgotten: 1,
+} satisfies Record<Lifecycle, 1>
 const wishStates = { pending: 1, waiting: 1, applied: 1, refused: 1, superseded: 1 } satisfies Record<
   WishState,
   1
 >
 
-const TIME_FIELDS = /(_at|^now|^oldest|^waiting_since|^at)$/
+const TIME_FIELDS = /(_at|^now|^oldest|_since|^since|^at)$/
 
 function times(value: unknown, key = ''): [string, unknown][] {
   if (Array.isArray(value)) return value.flatMap((v) => times(v, key))
@@ -61,8 +69,16 @@ describe('the contract fixtures', () => {
     expect(new Set(wishes.wishes.first.map((w) => w.state))).toEqual(new Set(Object.keys(wishStates)))
   })
 
+  it('hold a replica held and one suspended, each with what it retains, and lifecycles the engine writes', () => {
+    expect(new Set(retention.replicas.map((r) => r.lifecycle))).toEqual(new Set(['pending', 'suspended']))
+    for (const r of retention.replicas) expect(r.notes).toBeGreaterThan(0)
+    for (const r of overview.replicas.first) expect(Object.keys(lifecycles)).toContain(r.lifecycle)
+  })
+
   it('write every time as the engine does, and every one reads', () => {
-    const all = [overview, listing, progress, rows, states, wishes].flatMap((answer) => times(answer))
+    const all = [overview, listing, progress, rows, states, wishes, retention].flatMap((answer) =>
+      times(answer),
+    )
     expect(all.length).toBeGreaterThan(10)
     for (const [field, time] of all)
       expect([field, parseTimestamp(String(time))]).toEqual([field, expect.any(Number)])

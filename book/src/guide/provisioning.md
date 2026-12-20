@@ -36,3 +36,61 @@ function.
 > it leaves the last messages it was sent unconfirmed for long
 > (`Settings::unconfirmed_after`) while nothing newer goes to it — the
 > transport may have lost them.
+
+## Holding, suspending and forgetting a replica
+
+Besides your word on whether a replica is live, the engine keeps where each
+one is in its life ([`lifecycle`](../api.md)), and you change it in any
+transaction of yours, by these and nothing else:
+
+```rust,ignore
+{{#include ../../snippets/src/server.rs:lifecycle}}
+```
+
+| State | Sent to | Its uploads | Kept for it |
+|---|---|---|---|
+| `pending` | no | — | the changes of its partition after its mark |
+| `provisioning` | a snapshot, until it confirms it | filed | what it holds |
+| `running` | every change | filed | what it holds |
+| `suspended` | no | filed, as ever | what it holds, and the changes of its partition after its mark |
+| `forgotten` | no | as any replica's that holds nothing | nothing |
+
+- **`engine().suspend(&mut tx, scope)`** stops sending to every replica of
+  the scope at a mark taken then: nothing more is planned for it, while
+  what it uploads — sales, the state of its equipment — is filed as ever.
+  What it holds stays recorded, and every change of its partition after the
+  mark is kept for it, done or not, past `Settings::prune_after`.
+  **`resume`** provisions it again, and sends to it from then on.
+- **`engine().mark(&mut tx)`** takes a mark, and **`hold(&mut tx, replica,
+  partition, mark)`** says a replica not live yet already has its partition
+  as of it — written by a bulk load, say: it is sent nothing, and the
+  changes of its partition after the mark are kept for it until you make it
+  live, which provisions it.
+- **`forget`** lets go of a replica — pending, sent to or suspended: what
+  the engine records it holding, what waits in its outbox, every change kept
+  for it. It is sent nothing until you make it live again or, while you still
+  count it live, `resume` it; either provisions it from scratch.
+
+Each takes a `Scope`, as the status reads do — some replicas, a partition,
+an audience, or all of them — and answers the replicas it changed. A replica
+you stop counting live is forgotten, suspended or not; one you make live, or
+move to another partition, is provisioned, whatever it was.
+
+> **What happens:** a mark is a snapshot of the server's transactions, never
+> a time. A change counts as after the mark when the transaction that made
+> it is one the mark's snapshot does not see committed: one still running
+> when the mark was taken is after it, even if it began before and its
+> change was numbered before. The clock cannot say that — a change is
+> stamped when its transaction began, not when it committed — nor can the
+> numbers of the changes.
+>
+> Nothing here has a time limit or a cap, as a PostgreSQL replication slot
+> has none: the engine never forgets a replica by itself, and a replica
+> suspended for a month keeps a month of changes. What each one waiting
+> retains is a status read away ([Progress and health](progress.md#what-a-replica-waiting-keeps)),
+> and past `Settings::retention_alarm` bytes it is an alarm — for you to
+> resume it or forget it.
+>
+> For now a replica resumed, or held and made live, is provisioned from
+> scratch. A later release sends it, of what did not change since its mark,
+> only what names each row, and the rest whole: what the marks are kept for.

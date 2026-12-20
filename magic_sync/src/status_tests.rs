@@ -642,6 +642,7 @@ async fn a_status_judges_by_what_the_server_kept(pool: crate::DbPool) {
         behind_after: chrono::TimeDelta::hours(1),
         silent_after: 10,
         started_at: None,
+        retention_alarm: None,
     }
     .keep(&mut conn)
     .await

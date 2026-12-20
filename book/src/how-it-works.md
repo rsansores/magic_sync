@@ -65,6 +65,8 @@ to replay.
 | **held set** | `sync.held`: which rows each replica holds, according to the server |
 | **noted** | the newest note of a row when the version a replica holds was read: which of its changes that version holds |
 | **retired** | a row the replica let go of but kept, because a row of its own still points at it |
+| **mark** | a snapshot of the server's transactions: a change is after it when the mark did not see its transaction committed |
+| **lifecycle** | where a replica is in its life on the server: `pending`, `provisioning`, `running`, `suspended` or `forgotten` |
 | **relay** | the server process that turns notes into messages, one at a time per server |
 | **transport** | whatever carries messages between server and replicas |
 
@@ -356,6 +358,42 @@ counts as held once the replica has acknowledged that message. This is what keep
 (section 6) honest: they count what the replica confirmed, never what was
 merely sent.
 
+### 4.6 The life of a replica, and marks
+
+A note is never written for one replica: the trigger notes a change once,
+for all of them. What changes from one replica to another is whether the
+notes are planned for it, and whether they are kept for it
+([`lifecycle`](guide/provisioning.md#holding-suspending-and-forgetting-a-replica)):
+
+- `provisioning` and `running` — live as the host says, and sent to: the
+  planner plans for it. It provisions until it confirms the end of its
+  snapshot, as a filing that judges its uploads already tells.
+- `suspended` (`Engine::suspend`) — live, and planned for as no replica: the
+  planner sends it nothing, takes nothing back, and reads nothing it holds.
+  What it uploads is filed as ever; the way down alone stops.
+- `pending` (`Engine::hold`) — not live yet, held at a mark: it has its
+  partition as of the mark.
+- `forgotten` — nothing kept: what it holds, its outbox and its chain gone,
+  as a replica the host stops counting live always was.
+
+A pending or suspended replica keeps, past the prune, every note of its
+partition — or of none — written after its mark, done or not: the prune
+skips them, and nothing else lets go of them but the replica sent to again,
+or forgotten. There is no time limit and no cap; `Engine::retention` says
+what each keeps, and how fast it grows.
+
+A **mark** (`sync.marks`) is `pg_current_snapshot()` with the last number
+drawn for a note, `noted`. A note changed after it when it is numbered past
+`noted`, or its transaction (`sync.notes.xact`, `pg_current_xact_id()`) is
+one the snapshot does not see — `NOT pg_visible_in_snapshot(xact,
+snapshot)` — or it is the transaction that took the mark. Neither the clock
+nor the numbers alone would do: `noted_at` is when a transaction began, and
+a note numbered before the mark may commit after it. The snapshot is exact
+under concurrency; the number covers a database moved to another cluster,
+whose transaction ids start elsewhere: a note numbered up to `noted` was
+written in the cluster that took the mark, and one numbered past it is
+after it, whatever its transaction id.
+
 ---
 
 ## 5. The life of a change, replica to server
@@ -569,7 +607,9 @@ missing — looks at them all again. The overview shows how far the job is
 ### Progress: what each replica holds, honestly
 
 Every read below takes a scope — some replicas, a partition, or all of them —
-and counts only live replicas, so a host shows each audience its own.
+and counts only live replicas, so a host shows each audience its own. Each
+replica's `lifecycle` is shown beside its state; `Engine::retention` lists
+the replicas held or suspended, and what the engine keeps for each.
 
 [`plan::Engine::overview`] answers first whether everything is where it
 should be. Per replica, one state:

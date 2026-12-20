@@ -47,6 +47,9 @@ pub(crate) struct Judging {
     /// no server listened to it. Written by [`Judging::keep`], never read
     /// from what it is handed.
     pub(crate) started_at: Option<DateTime<Utc>>,
+    /// Bytes of notes a replica held or suspended may retain before a
+    /// status says so (`Settings::retention_alarm`): `None`, never.
+    pub(crate) retention_alarm: Option<i64>,
 }
 
 impl Judging {
@@ -63,6 +66,7 @@ impl Judging {
             behind_after: chrono::TimeDelta::microseconds(micros),
             silent_after,
             started_at,
+            retention_alarm: None,
         })
     }
 
@@ -72,10 +76,12 @@ impl Judging {
     pub(crate) async fn keep(self, conn: &mut Conn) -> Result<(), Error> {
         sqlx::query(
             "UPDATE sync.settings \
-                SET behind_after = $1, silent_after_keepalives = $2, started_at = now()",
+                SET behind_after = $1, silent_after_keepalives = $2, started_at = now(), \
+                    retention_alarm = $3",
         )
         .bind(self.behind_after)
         .bind(self.silent_after)
+        .bind(self.retention_alarm)
         .execute(&mut *conn)
         .await?;
         Ok(())
@@ -239,6 +245,7 @@ pub enum RowState {
     Quarantined,
 }
 
+pub use crate::lifecycle::{Lifecycle, Retained, Retention};
 pub use crate::wish::WishState;
 
 /// How many of a replica's wishes stand where: those it carried out are
@@ -390,6 +397,17 @@ pub struct ReplicaOverview {
     pub audience: String,
     /// Where it stands, in one word.
     pub state: ReplicaState,
+    /// Where it is in its life on the server: sent to (`provisioning`,
+    /// `running`), `suspended`, or `forgotten` while the host counts it
+    /// live. [`Engine::retention`] says what one suspended retains.
+    pub lifecycle: Lifecycle,
+    /// Since when it is in that state — for one sent to, since it was last
+    /// made so: provisioned when it became live, or resumed.
+    pub lifecycle_since: DateTime<Utc>,
+    /// When the mark it is suspended at was taken: what changed after it
+    /// is what it lacks. `None` for one not suspended, or suspended before
+    /// it confirmed a snapshot.
+    pub marked_at: Option<DateTime<Utc>>,
     /// Changes noted and not yet planned that may concern it.
     pub pending: i64,
     /// Messages written for it that the transport has not taken yet: what
@@ -1129,6 +1147,9 @@ fn fix_counts() -> String {
 #[derive(sqlx::FromRow)]
 struct Recorded {
     replica: Uuid,
+    lifecycle: Option<String>,
+    lifecycle_at: Option<DateTime<Utc>>,
+    marked_at: Option<DateTime<Utc>>,
     failures: Option<i32>,
     last_error: Option<String>,
     retry_at: Option<DateTime<Utc>>,
@@ -1215,7 +1236,7 @@ impl Fleet {
 
 /// The read's one snapshot: its own `REPEATABLE READ` transaction, or a
 /// savepoint in the caller's, which must give one snapshot too.
-async fn snapshot(conn: &mut Conn) -> Result<sqlx::Transaction<'_, crate::Db>, Error> {
+pub(crate) async fn snapshot(conn: &mut Conn) -> Result<sqlx::Transaction<'_, crate::Db>, Error> {
     type Manager = <crate::Db as Database>::TransactionManager;
     if Manager::get_transaction_depth(conn) == 0 {
         return Ok(conn
@@ -1676,7 +1697,7 @@ impl Engine {
             let mine: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
                 "SELECT s.id, s.partition FROM {} \
                   WHERE $1 OR s.partition = $2 OR s.id = ANY($3) ORDER BY s.id",
-                planner.replicas_sql()
+                planner.listed_sql()
             ))
             .bind(all || audience.is_some())
             .bind(partition)
@@ -1915,7 +1936,8 @@ impl Engine {
         now: DateTime<Utc>,
     ) -> Result<Fleet, Error> {
         let recorded: Vec<Recorded> = sqlx::query_as(&format!(
-            "SELECT s.id AS replica, r.failures, coalesce(r.last_error, c.dropped) AS last_error, \
+            "SELECT s.id AS replica, {} AS lifecycle, r.lifecycle_at, mk.taken_at AS marked_at, \
+                    r.failures, coalesce(r.last_error, c.dropped) AS last_error, \
                     r.retry_after AS retry_at, \
                     r.last_sent_at AS sent_at, r.applied_at, \
                     coalesce({}, false) AS unconfirmed, \
@@ -1933,6 +1955,7 @@ impl Engine {
                FROM unnest($1::uuid[]) AS s(id) \
                LEFT JOIN sync.replicas r ON r.replica_id = s.id \
                LEFT JOIN sync.chains c ON c.replica_id = s.id \
+               LEFT JOIN sync.marks mk ON mk.id = r.mark \
                {} \
                LEFT JOIN (SELECT replica_id, count(*) AS n FROM sync.outbox \
                            WHERE replica_id = ANY($1) GROUP BY 1) o ON o.replica_id = s.id \
@@ -1944,6 +1967,7 @@ impl Engine {
                             FROM (SELECT w.replica_id, {} AS state FROM sync.sync_wishes w \
                                    WHERE w.replica_id = ANY($1)) ws \
                            GROUP BY 1) w ON w.replica_id = s.id",
+            crate::lifecycle::lifecycle_sql("r"),
             crate::relay::UNCONFIRMED,
             judging.silent("r"),
             fix_counts(),
@@ -1986,6 +2010,13 @@ impl Engine {
                         .get(&r.replica)
                         .map_or_else(String::new, |&a| self.audiences[a].name.to_owned()),
                     state,
+                    lifecycle: r
+                        .lifecycle
+                        .as_deref()
+                        .and_then(Lifecycle::of)
+                        .unwrap_or(Lifecycle::Forgotten),
+                    lifecycle_since: r.lifecycle_at.unwrap_or(now),
+                    marked_at: r.marked_at,
                     pending: notes.pending,
                     owed: r.owed,
                     parked: notes.parked,
@@ -2147,7 +2178,7 @@ impl Planner {
     pub(crate) fn progress_sql(&self, i: usize) -> (String, bool) {
         // A table that only travels with others is owed what the engine
         // decided to send it: there is no rule to count it from.
-        let wanted = self.wanted_sql(i, "true");
+        let wanted = self.wanted_among(i, "true", &self.listed_sql());
         let ruled = wanted.is_some();
         let wanted = wanted.unwrap_or_else(|| {
             "SELECT NULL::uuid AS replica_id, NULL::text AS key WHERE false".to_owned()
@@ -2203,6 +2234,7 @@ pub(crate) mod tests {
         let cfg = ts_rs::Config::new().with_large_int("number");
         let decls = [
             (ReplicaState::docs(), ReplicaState::decl(&cfg)),
+            (Lifecycle::docs(), Lifecycle::decl(&cfg)),
             (RowState::docs(), RowState::decl(&cfg)),
             (NoteKind::docs(), NoteKind::decl(&cfg)),
             (UpProgress::docs(), UpProgress::decl(&cfg)),
@@ -2234,6 +2266,8 @@ pub(crate) mod tests {
             (WishCounts::docs(), WishCounts::decl(&cfg)),
             (WishEntry::docs(), WishEntry::decl(&cfg)),
             (WishListing::docs(), WishListing::decl(&cfg)),
+            (Retained::docs(), Retained::decl(&cfg)),
+            (Retention::docs(), Retention::decl(&cfg)),
         ];
         let mut text = format!(
             "// Generated from magic_sync::status by its test \

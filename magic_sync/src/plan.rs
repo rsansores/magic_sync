@@ -370,6 +370,7 @@ const MIGRATIONS: [&str; crate::SERVER_SCHEMA_VERSION as usize] = [
     include_str!("../sql/postgres/5.sql"),
     include_str!("../sql/postgres/6.sql"),
     include_str!("../sql/postgres/7.sql"),
+    include_str!("../sql/postgres/8.sql"),
 ];
 
 /// The engine's step to `version` of its schema on the server, as one SQL
@@ -1710,7 +1711,10 @@ impl Engine {
                   unchained AS (DELETE FROM sync.chains c USING gone g WHERE c.replica_id = g.replica_id), \
                   undeclared AS (DELETE FROM sync.audiences WHERE name <> ALL($1)), \
                   legacy AS (UPDATE sync.version SET declared = NULL WHERE declared IS NOT NULL) \
-             UPDATE sync.replicas r SET live = false, partition_id = NULL \
+             UPDATE sync.replicas r SET live = false, partition_id = NULL, \
+                    lifecycle = 'forgotten', mark = NULL, \
+                    lifecycle_at = CASE WHEN r.lifecycle = 'forgotten' THEN r.lifecycle_at \
+                                        ELSE now() END \
                FROM gone g WHERE r.replica_id = g.replica_id",
         )
         .bind(&names)
@@ -1789,7 +1793,8 @@ impl Engine {
     /// The live replicas of every audience as the engine last saw them, as
     /// a subquery `s(id, partition)`.
     pub(crate) fn replicas_sql(&self) -> String {
-        "(SELECT replica_id AS id, partition_id AS partition FROM sync.replicas WHERE live) AS s"
+        "(SELECT replica_id AS id, partition_id AS partition FROM sync.replicas \
+           WHERE live AND lifecycle = 'active') AS s"
             .to_owned()
     }
 
@@ -2334,7 +2339,21 @@ impl Planner {
     /// sends to and what the status counts. A replica the host stops
     /// counting as live after the relay looked is still sent what that look
     /// owed it, and is let go of by the next.
+    /// Not one held, suspended or forgotten ([`crate::lifecycle`]): those
+    /// are planned for as no replica of the audience.
     pub(crate) fn replicas_sql(&self) -> String {
+        format!(
+            "(SELECT replica_id AS id, partition_id AS partition FROM sync.replicas \
+               WHERE live AND lifecycle = 'active' AND audience = {}) AS s",
+            literal(self.name)
+        )
+    }
+
+    /// The audience's live replicas as the engine last saw them, as
+    /// [`Planner::replicas_sql`] answers them, and besides those it sends
+    /// nothing — suspended, or forgotten while the host counts them live:
+    /// what a status lists.
+    pub(crate) fn listed_sql(&self) -> String {
         format!(
             "(SELECT replica_id AS id, partition_id AS partition FROM sync.replicas \
                WHERE live AND audience = {}) AS s",
@@ -2386,9 +2405,17 @@ impl Planner {
     /// recorded live in an audience no longer declared is taken as one that
     /// arrived. When what places the audience's rows changed since the
     /// engine last ran, every one of its live replicas is provisioned again.
-    /// The relay runs it before every pass.
+    /// One that arrived is sent to whatever its lifecycle was — held at a
+    /// mark, suspended, forgotten ([`crate::lifecycle`]); one gone is
+    /// forgotten. A replica suspended, or forgotten while the host still
+    /// counts it live, neither arrives nor goes: it stays as it is. The
+    /// relay runs it before every pass.
     pub(crate) async fn observe(&self, conn: &mut Conn, declared: &[&str]) -> Result<(), Error> {
         let name = literal(self.name);
+        // A replica held at a mark that arrives in its partition is where a
+        // provisioning by adoption from the mark takes the place of the one
+        // from scratch, once the protocol carries it; until then, its mark
+        // is let go of with the rest.
         let claimed: i64 = sqlx::query_scalar(&format!(
             "WITH now AS (SELECT s.id, s.partition FROM {} \
                            WHERE NOT EXISTS (SELECT 1 FROM sync.replicas o \
@@ -2414,8 +2441,14 @@ impl Planner {
              came AS (INSERT INTO sync.replicas AS r (replica_id, live, partition_id, audience) \
                       SELECT id, true, partition, {name} FROM arrived \
                       ON CONFLICT (replica_id) DO UPDATE SET live = true, \
-                        partition_id = EXCLUDED.partition_id, audience = EXCLUDED.audience), \
-             released AS (UPDATE sync.replicas r SET live = false, partition_id = NULL \
+                        partition_id = EXCLUDED.partition_id, audience = EXCLUDED.audience, \
+                        lifecycle = 'active', mark = NULL, \
+                        lifecycle_at = CASE WHEN r.lifecycle = 'active' THEN r.lifecycle_at \
+                                            ELSE now() END), \
+             released AS (UPDATE sync.replicas r SET live = false, partition_id = NULL, \
+                            lifecycle = 'forgotten', mark = NULL, \
+                            lifecycle_at = CASE WHEN r.lifecycle = 'forgotten' THEN r.lifecycle_at \
+                                                ELSE now() END \
                            FROM gone g WHERE r.replica_id = g.replica_id) \
              SELECT count(*) FROM claimed",
             Self::replicas_of(self.replicas),
@@ -2506,9 +2539,15 @@ impl Planner {
     /// `t` and the replicas aliased `s`; `None` for a table that travels only
     /// when pointed at, or with its parent.
     pub(crate) fn wanted_sql(&self, i: usize, filter: &str) -> Option<String> {
+        self.wanted_among(i, filter, &self.replicas_sql())
+    }
+
+    /// [`Planner::wanted_sql`] over `replicas`, a subquery `s(id,
+    /// partition)`: a status asks what the replicas it lists should hold,
+    /// those sent nothing included.
+    pub(crate) fn wanted_among(&self, i: usize, filter: &str, replicas: &str) -> Option<String> {
         let plan = &self.plans[i];
         let key = key_sql("t", &plan.key.iter().map(|c| c.name).collect::<Vec<_>>());
-        let replicas = self.replicas_sql();
         let same_partition = self.same_partition();
         let view = &plan.active;
         Some(match plan.route {
@@ -2557,14 +2596,15 @@ impl Planner {
                      WHERE {filter}",
                     plan.routing
                         .as_ref()?
-                        .join(&names, &replicas, plan.has_partition),
+                        .join(&names, replicas, plan.has_partition),
                 )
             }
         })
     }
 
     /// Who should hold which of `keys` (`None`: every key) and, where
-    /// `replicas` is given, only among those.
+    /// `replicas` is given, only among those: of the replicas a status
+    /// lists ([`Planner::listed_sql`]).
     pub(crate) async fn wanted(
         &self,
         conn: &mut Conn,
@@ -2582,7 +2622,7 @@ impl Planner {
         if replicas.is_some() {
             filter.push(format!("s.id = ANY(${})", 1 + usize::from(keys.is_some())));
         }
-        let Some(sql) = self.wanted_sql(i, &filter.join(" AND ")) else {
+        let Some(sql) = self.wanted_among(i, &filter.join(" AND "), &self.listed_sql()) else {
             return Ok(BTreeSet::new());
         };
         let mut query = sqlx::query_as::<_, (Uuid, String)>(&sql);
@@ -4372,8 +4412,10 @@ pub(crate) async fn mark_done(conn: &mut Conn, ids: &[i64]) -> Result<(), Error>
 
 /// Deletes the notes done longer ago than `age`, the oldest first, at most
 /// `limit` of them, but those of a row a replica holds a version of from
-/// before them; answers how many: a backlog of them is pruned a statement
-/// — and a transaction — at a time, never in one.
+/// before them, and those a replica held or suspended retains
+/// ([`crate::lifecycle`]); answers how many: a backlog of them is pruned a
+/// statement — and a transaction — at a time, never in one. The marks no
+/// replica is at, taken longer ago than `age`, go with the first.
 pub(crate) async fn prune(
     conn: &mut Conn,
     age: std::time::Duration,
@@ -4382,7 +4424,7 @@ pub(crate) async fn prune(
     // A note of a row a replica holds a version from before it says what
     // that version pointed at: it stays while the replica holds it — or may
     // keep it, refusing the row's take-back.
-    let done = sqlx::query(
+    let done = sqlx::query(&format!(
         "DELETE FROM sync.notes WHERE id IN (SELECT n.id FROM sync.notes n \
            WHERE n.done_at < now() - make_interval(secs => $1) \
              AND NOT EXISTS (SELECT 1 FROM sync.held h WHERE n.kind = 'row' \
@@ -4391,10 +4433,20 @@ pub(crate) async fn prune(
              AND NOT EXISTS (SELECT 1 FROM sync.gone g WHERE n.kind = 'row' \
                                 AND g.relation = n.relation AND g.row_key = n.row_key \
                                 AND g.noted < n.id) \
+             AND NOT EXISTS (SELECT 1 FROM sync.replicas r JOIN sync.marks m ON m.id = r.mark \
+                              WHERE r.mark IS NOT NULL AND {}) \
            ORDER BY n.done_at LIMIT $2)",
-    )
+        crate::lifecycle::retains("n", "r", "m")
+    ))
     .bind(age.as_secs_f64())
     .bind(limit)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM sync.marks m WHERE m.taken_at < now() - make_interval(secs => $1) \
+            AND NOT EXISTS (SELECT 1 FROM sync.replicas r WHERE r.mark = m.id)",
+    )
+    .bind(age.as_secs_f64())
     .execute(&mut *conn)
     .await?;
     Ok(done.rows_affected())

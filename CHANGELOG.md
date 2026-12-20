@@ -2,8 +2,8 @@
 
 ## 0.8.0 — 2026-12-20
 
-Schemas: server 7, replica 6 (unchanged). Protocol 1 (unchanged). Dashboard
-contract 2 (unchanged: fields added).
+Schemas: server 8, replica 6 (unchanged). Protocol 1 (unchanged). Dashboard
+contract 2 (unchanged: fields, a type and an answer added).
 
 - **Digests are compared apart from the filing that brings them.** The
   server compared what a replica says it holds with what it records inside
@@ -65,6 +65,46 @@ contract 2 (unchanged: fields added).
   `run::server::Server::compare_now`,
   `status::ReplicaOverview::{compare_failure, compare_failed_at,
   digests_dropped, digests_dropped_at}` (server).
+
+- **Marks, and the life of a replica.** A mark (`Engine::mark`) is a
+  snapshot of the server's transactions, kept in `sync.marks` with the last
+  number drawn for a note: a change is after it when its transaction
+  (`sync.notes.xact`, new) is one the snapshot does not see committed, or it
+  is numbered past the mark — never by the clock, which stamps a change when
+  its transaction began, nor by the numbers alone, which a transaction still
+  running at the mark draws before it. Each replica has a lifecycle beside
+  the host's word on whether it is live (`sync.replicas.lifecycle`, `mark`,
+  `lifecycle_at`): `pending` — held at a mark before it is live
+  (`Engine::hold`), sent nothing; `provisioning` until it confirms its
+  snapshot, then `running`; `suspended` (`Engine::suspend`) — sent nothing
+  since a mark, what it uploads filed as ever, what it holds kept;
+  `forgotten` (`Engine::forget`, or the host letting it go, as before) —
+  nothing kept. `Engine::resume` provisions a suspended replica again, from
+  scratch for now, as making a held one live does; `suspend`, `resume` and
+  `forget` take a `Scope`, as the status reads do, in the caller's
+  transaction. A pending or suspended replica keeps every note of its
+  partition — or of none — written after its mark past the prune, done or
+  not, however long it waits: nothing has a time limit or a cap, and the
+  engine never forgets a replica by itself. `Engine::retention` lists each
+  replica held or suspended with its mark, since when, the notes kept for it
+  and their bytes, and how much of it came in the last day; past
+  `Settings::retention_alarm` bytes (none by default) its `alarm` is set and
+  the watch logs it. A replica's overview says its `lifecycle`,
+  `lifecycle_since` and `marked_at`; a status lists a suspended replica, and
+  counts what it should hold, as it does every live one.
+  **Behaviour:** a replica a host moves to another partition, or makes live,
+  is provisioned whatever its lifecycle — a suspended one so moved too.
+  Server schema step 8: `sync.notes.xact` (the notes before it take the
+  first transaction id: before any mark, with no rewrite of the table),
+  `sync.marks`, `sync.replicas.{lifecycle, mark, lifecycle_at}` (a replica
+  not live is `forgotten`), `sync.settings.retention_alarm`; a host with
+  migrations runs `plan::migration(8)` before the triggers' script, and one
+  that grants the engine's role table by table grants it `sync.marks` and
+  its sequence, as the rest. API: `lifecycle::{Lifecycle, Mark, Retention,
+  Retained}`, `plan::Engine::{mark, hold, suspend, resume, forget,
+  retention}`, `run::server::Settings::retention_alarm`,
+  `status::ReplicaOverview::{lifecycle, lifecycle_since, marked_at}`
+  (server).
 
 ## 0.7.0 — 2026-12-19
 
