@@ -5419,7 +5419,10 @@ impl Planner {
     /// Records, for each of `replicas` provisioned by adoption from its
     /// suspension's mark, what the engine records it holding that it holds
     /// as the engine sent it — confirmed in this epoch, not refused, not set
-    /// aside, and of no change since — with its fingerprint: read before a
+    /// aside, of no change since, and not lagged: one read under another
+    /// mapping than the one declared, or with what it was sent before it
+    /// said one and misread since, is still to go again — with its
+    /// fingerprint: read before a
     /// snapshot lets go of what it held, for [`Planner::unchanged`].
     pub(crate) async fn adopt_held(&self, conn: &mut Conn, replicas: &[Uuid]) -> Result<(), Error> {
         sqlx::Executor::execute(
@@ -5439,6 +5442,9 @@ impl Planner {
                JOIN sync.replicas r USING (replica_id) CROSS JOIN sync.epoch e \
               WHERE h.replica_id = ANY($1) \
                 AND NOT coalesce(h.refused >= h.sequence, false) \
+                AND NOT coalesce(h.lagged, (SELECT a.misread FROM sync.accepted a \
+                                             WHERE a.replica_id = h.replica_id \
+                                               AND a.relation = h.relation), false) \
                 AND r.applied_epoch = e.epoch AND h.sequence <= r.applied_sequence \
                 AND NOT EXISTS (SELECT 1 FROM sync.quarantine q WHERE q.replica_id = h.replica_id \
                                    AND q.relation = h.relation AND q.row_key = h.row_key) \
@@ -5460,7 +5466,11 @@ impl Planner {
     /// load it may lack ([`crate::lifecycle::unseen`]) wrote of the table in
     /// the row's partition, unnoted; and, of one suspended there, a row the
     /// engine records it holding ([`Planner::adopt_held`]), of which no
-    /// refresh for it of the rows of a load's partition is retained. Each
+    /// refresh for it of the rows of a load's partition is retained. A
+    /// table written otherwise since — a refresh retained — goes whole to
+    /// one held at the mark, and so does a row the engine has no
+    /// fingerprint of to one suspended: nothing else tells what it holds is
+    /// what the table encodes now. Each
     /// with the fingerprint the engine records of what it holds: `None`
     /// when it records none.
     pub(crate) async fn unchanged(
@@ -5482,37 +5492,36 @@ impl Planner {
         // whose rule changed, one that came into its reach since without a
         // change of its own is one it may never have had. Once the table's
         // reach changed after the mark — noted, or written by a bulk load
-        // it may lack — it goes whole to that replica. So does a grouped
-        // table a load it may lack wrote to, of any replica: a load's group
-        // inserts are recorded as the grouped table's.
+        // it may lack — it goes whole to that replica: a load's group
+        // inserts are recorded as the group table's.
         let mut reach = Vec::new();
         let mut seen = BTreeSet::new();
         self.reach(i, &mut seen, &mut reach);
-        let through: Vec<&str> = seen
-            .iter()
-            .filter(|j| **j != i)
-            .map(|j| self.plans[*j].table)
-            .collect();
-        let grouped = matches!(plan.route, Route::Grouped { .. });
+        let mut through: Vec<&str> = Vec::new();
+        for j in &seen {
+            let other = &self.plans[*j];
+            if *j != i {
+                through.push(other.table);
+            }
+            if let (Route::Grouped { .. }, Some(group)) = (&other.route, &other.group) {
+                through.push(&group.members.name);
+                through.push(&group.assigned.name);
+            }
+        }
         let mut replicas = replicas.to_vec();
         let mut keys = keys.to_vec();
         let moved: BTreeSet<Uuid> = sqlx::query_scalar::<_, Uuid>(&format!(
             "SELECT r.replica_id FROM sync.replicas r JOIN sync.marks m ON m.id = r.mark \
               WHERE r.replica_id = ANY($1) \
-                AND ((r.adopting = 'mark' \
-                      AND (EXISTS (SELECT 1 FROM sync.notes n WHERE ({}) AND {retains}) \
-                           OR EXISTS (SELECT 1 FROM sync.bulk_loads b \
-                                        JOIN sync.bulk_tables bt ON bt.load_id = b.id \
-                                       WHERE bt.relation = ANY($2) AND {unseen}))) \
-                     OR ($3 AND EXISTS (SELECT 1 FROM sync.bulk_loads b \
-                                          JOIN sync.bulk_tables bt ON bt.load_id = b.id \
-                                         WHERE bt.relation = $4 AND {unseen})))",
+                AND r.adopting = 'mark' \
+                AND (EXISTS (SELECT 1 FROM sync.notes n WHERE ({}) AND {retains}) \
+                     OR EXISTS (SELECT 1 FROM sync.bulk_loads b \
+                                  JOIN sync.bulk_tables bt ON bt.load_id = b.id \
+                                 WHERE bt.relation = ANY($2) AND {unseen}))",
             reach.join(" OR ")
         ))
         .bind(&replicas)
         .bind(&through)
-        .bind(grouped)
-        .bind(plan.table)
         .fetch_all(&mut *conn)
         .await?
         .into_iter()
@@ -5565,7 +5574,12 @@ impl Planner {
                                  WHERE bt.relation = $3 AND {unseen} AND {loaded}) \
                 AND NOT EXISTS (SELECT 1 FROM sync.notes n WHERE n.kind = 'refresh' \
                                    AND n.replica_id = r.replica_id AND n.relation = $3 \
-                                   AND n.rows_of IS NOT NULL AND {retains} AND {refreshed}){parents}"
+                                   AND n.rows_of IS NOT NULL AND {retains} AND {refreshed}) \
+                AND NOT ((r.adopting = 'mark' OR a.sent_hash IS NULL) \
+                         AND EXISTS (SELECT 1 FROM sync.notes n WHERE n.kind = 'refresh' \
+                                        AND n.relation = $3 AND n.rows_of IS NULL \
+                                        AND (n.replica_id IS NULL OR n.replica_id = r.replica_id) \
+                                        AND {retains})){parents}"
         ))
         .bind(&replicas)
         .bind(&keys)

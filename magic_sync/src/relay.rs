@@ -1210,6 +1210,14 @@ impl Writer {
                                 .unwrap_or_default();
                             let hash = self.kept[&(replica, table.table.clone(), key.clone())];
                             written.push((replica, table.table.clone(), key.clone()));
+                            // Lagged as a row sent whole would be: the
+                            // replica holds the bytes it is recorded with.
+                            lagged.push(
+                                self.lagging
+                                    .get(&(replica, table.table.clone()))
+                                    .copied()
+                                    .unwrap_or(Some(false)),
+                            );
                             held.0.push(replica);
                             held.1.push(table.table.clone());
                             held.2.push(key);

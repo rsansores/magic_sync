@@ -214,7 +214,14 @@ pub(crate) async fn file<P: Sync + 'static>(
         }
     };
     said_apart(conn, codecs, sender, &standing, confirmed, upload).await?;
-    heard(conn, sender, upload, &tables_of(&filed)).await?;
+    heard(
+        conn,
+        sender,
+        upload,
+        forward(&standing, confirmed),
+        &tables_of(&filed),
+    )
+    .await?;
     Ok(filed)
 }
 
@@ -242,7 +249,15 @@ pub(crate) async fn file_failed<P: Sync + 'static>(
     keep_whole(conn, codecs, sender, upload, reason, inbox).await?;
     let confirmed = confirmation(sender, &standing, upload);
     said_apart(conn, codecs, sender, &standing, confirmed, upload).await?;
-    heard(conn, sender, upload, &[]).await
+    heard(conn, sender, upload, forward(&standing, confirmed), &[]).await
+}
+
+/// Whether an upload says it applied a message past the last it said:
+/// one the transport held back, or a lane's that repeats what it applied,
+/// may be of a build since rolled back.
+fn forward(standing: &Standing, confirmed: Confirmed) -> bool {
+    matches!(confirmed, Confirmed::Applied(sequence, _)
+        if standing.applied.is_none_or(|(applied, _)| sequence > applied))
 }
 
 /// The longest a replica may say it stays quiet: past a day, it says
@@ -255,8 +270,15 @@ const KEEPALIVE: u64 = 24 * 60 * 60 * 1000;
 /// says, an earlier one than recorded whatever the upload, and a later one
 /// only on its first lane, in order, where it says what it applied — an
 /// upload of another lane, or held back by the transport, may be of a build
-/// since rolled back. Rows of `tables` were filed from it.
-async fn heard(conn: &mut Conn, sender: Uuid, upload: &Up, tables: &[&str]) -> Result<(), Error> {
+/// since rolled back: `forward`, it says it applied a message past the last
+/// it said ([`forward`]). Rows of `tables` were filed from it.
+async fn heard(
+    conn: &mut Conn,
+    sender: Uuid,
+    upload: &Up,
+    forward: bool,
+    tables: &[&str],
+) -> Result<(), Error> {
     let keepalive = Some(upload.keepalive_ms)
         .filter(|ms| (1..=KEEPALIVE).contains(ms))
         .and_then(|ms| i64::try_from(ms).ok());
@@ -272,7 +294,7 @@ async fn heard(conn: &mut Conn, sender: Uuid, upload: &Up, tables: &[&str]) -> R
     .bind(keepalive)
     .bind(tables)
     .bind(i32::try_from(upload.protocol).unwrap_or(i32::MAX))
-    .bind(upload.sequence > 0 && !upload.epoch.is_empty())
+    .bind(forward)
     .execute(&mut *conn)
     .await?;
     Ok(())

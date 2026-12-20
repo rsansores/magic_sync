@@ -143,7 +143,10 @@ Per row: a table can keep most rows and send some whole.
 > the view routing it, the rows pointing at it or that it follows — and the
 > whole table goes so; when, of a replica suspended there,
 > a change of it was not sent before the suspension, or the engine does not
-> record it holding the row as it encodes it now; and when a [bulk
+> record it holding the row as it encodes it now, or not as a mapping it
+> reads now; when the table was written otherwise since (a refresh noted
+> after the mark), to a replica held there, or to one suspended of a row it
+> has no fingerprint of; and when a [bulk
 > load](bulk.md) the replica is not held by, finished or settled after the
 > mark, wrote its table — every row of the load's partition goes whole, and
 > of a replica held at the mark every row of a table whose reach that table

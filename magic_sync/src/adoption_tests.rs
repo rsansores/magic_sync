@@ -372,6 +372,11 @@ async fn a_replica_of_an_earlier_protocol_resumes_from_scratch(pool: crate::DbPo
     let mut earlier = crate::testkit::confirmation(&world.pool, a, world.last_sent(a).await).await;
     earlier.protocol = 1;
     crate::testkit::file(&world.pool, &world.codecs, &earlier, a, &()).await;
+    // The same said again in a later protocol — held back by the
+    // transport, of the build it rolled back from — raises nothing.
+    let mut held_back = earlier.clone();
+    held_back.protocol = envelope::PROTOCOL;
+    crate::testkit::file(&world.pool, &world.codecs, &held_back, a, &()).await;
     let elsewhere = envelope::Up {
         protocol: envelope::PROTOCOL,
         ..envelope::Up::default()
@@ -738,6 +743,88 @@ async fn a_replica_held_before_a_load_it_lacks_is_sent_what_the_load_wrote_whole
     assert_eq!(
         (took.whole.len(), took.kept.clone()),
         (0, BTreeSet::from([one.to_string(), loaded.to_string()])),
+        "{took:?}"
+    );
+}
+
+/// Rows sent to a replica that reads their table under another mapping
+/// than the one declared are lagged — to go again once it reads the one
+/// declared. Adopted, such a row goes whole, not kept; and every row the
+/// adoption records, kept or whole, is recorded lagged as one sent whole
+/// to that replica is.
+#[sqlx::test(migrations = false)]
+async fn an_adoption_keeps_no_row_lagged_and_records_each_as_lagged_as_sent(pool: crate::DbPool) {
+    let world = adopting_world(pool).await;
+    let [a, _] = world.replicas;
+    let wire = Wire::new(0);
+    let lagged = world.item("lagged").await;
+    let renamed = world.item("renamed").await;
+    let kept = world.item("kept").await;
+    let mut model = world.provisioned_with(&wire, a).await;
+    sqlx::query(
+        "INSERT INTO sync.accepted (replica_id, relation, version) VALUES ($1, 'items', 'old')",
+    )
+    .bind(a)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE sync.held SET lagged = (row_key = $2) WHERE replica_id = $1")
+        .bind(a)
+        .bind(lagged.to_string())
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.suspend(Scope::Replicas(&[a])).await;
+    world.rename(renamed, "renamed after").await;
+    world.pass(&wire).await;
+    world.drain_others(&wire, a).await;
+    world.resume(Scope::Replicas(&[a])).await;
+    world.pass(&wire).await;
+    let took = world.took(&wire, a, &mut model);
+    assert_eq!(
+        took.whole,
+        BTreeSet::from(["lagged".to_owned(), "renamed after".to_owned()])
+    );
+    assert_eq!(took.kept, BTreeSet::from([kept.to_string()]));
+    let marks: Vec<Option<bool>> =
+        sqlx::query_scalar("SELECT lagged FROM sync.held WHERE replica_id = $1")
+            .bind(a)
+            .fetch_all(&world.pool)
+            .await
+            .unwrap();
+    assert_eq!(marks, [Some(true); 3], "as any row sent it");
+}
+
+/// A table written otherwise after the mark a replica is held at — a
+/// refresh noted — goes whole to it: what it has was encoded before.
+#[sqlx::test(migrations = false)]
+async fn a_table_refreshed_after_the_mark_goes_whole(pool: crate::DbPool) {
+    let world = adopting_world(pool).await;
+    let wire = Wire::new(0);
+    let c = world.newcomer().await;
+    let one = world.item("one").await;
+    let mark = world.mark().await;
+    world.hold(c, mark).await;
+    let [a, _] = world.replicas;
+    sqlx::query(
+        "INSERT INTO sync.notes (kind, relation, audience) \
+         SELECT 'refresh', 'items', audience FROM sync.replicas WHERE replica_id = $1",
+    )
+    .bind(a)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    let mut model = Model::default();
+    model.rows.insert(
+        ("items".to_owned(), one.to_string()),
+        b"as of the mark".to_vec(),
+    );
+    world.live(c, true).await;
+    world.pass(&wire).await;
+    let took = world.took(&wire, c, &mut model);
+    assert_eq!(
+        (took.whole.clone(), took.kept.len()),
+        (BTreeSet::from(["one".to_owned()]), 0),
         "{took:?}"
     );
 }

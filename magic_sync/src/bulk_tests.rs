@@ -1968,7 +1968,7 @@ async fn seeded_adopting(pool: crate::DbPool) -> World {
         Codec::json::<Duty>(None).identity(|_: &Duty| crate::wire::Identity::Key),
         Codec::json::<Step>(None).identity(|_: &Step| crate::wire::Identity::Key),
         Codec::json::<Memo>(None),
-        Codec::json::<Crew>(None),
+        Codec::json::<Crew>(None).identity(|_: &Crew| crate::wire::Identity::Key),
     ];
     provisioned(pool, codecs, replicas, partition).await
 }
@@ -2109,4 +2109,67 @@ async fn a_replica_suspended_elsewhere_before_a_load_is_sent_what_the_load_rewro
     let [duties, regions, _] = world.owed(r3).await;
     assert_eq!(json_rows(&models[&r3], "duties"), duties, "d0 as loaded");
     assert_eq!(json_rows(&models[&r3], "regions"), regions, "g0 as loaded");
+}
+
+/// A replica of another partition held at a mark before a load that puts
+/// a row it never had — of another partition, written by nobody — in a
+/// group given to it: the load notes no member, so its grouped table goes
+/// whole to it once it is live, and no row is kept that it lacks.
+#[sqlx::test(migrations = false)]
+async fn a_load_that_groups_a_row_for_a_replica_held_elsewhere_sends_the_table_whole(
+    pool: crate::DbPool,
+) {
+    let world = seeded_adopting(pool).await;
+    let p = world.partition;
+    let q = Uuid::now_v7();
+    let r3 = world.replica_in(q, false).await;
+    let wire = Wire::new(0);
+    let (given, crew) = (Uuid::now_v7(), Uuid::now_v7());
+    world
+        .exec_all(&format!(
+            "INSERT INTO fixture.lists VALUES ('{given}', '{q}'); \
+             INSERT INTO fixture.crews VALUES ('{crew}', '{q}', 'of Q'); \
+             INSERT INTO fixture.replica_lists VALUES ('{given}', '{r3}', '{q}');"
+        ))
+        .await;
+    let mut models = BTreeMap::new();
+    settle_rounds(&world, &wire, &mut models).await;
+    let mut conn = world.pool.acquire().await.unwrap();
+    let mark = world.mark().await;
+    world
+        .engine
+        .hold(&mut conn, r3, Some(q), mark)
+        .await
+        .expect("held");
+
+    let load = world.begin_load(p, &[]).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    load.enlist(&mut tx).await.unwrap();
+    sqlx::query("INSERT INTO fixture.crew_members VALUES ($1, $2, $3)")
+        .bind(given)
+        .bind(crew)
+        .bind(p)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    world.finish_load(load).await;
+    settle_rounds(&world, &wire, &mut models).await;
+
+    world.live(r3, true).await;
+    models.insert(r3, Model::default());
+    let adopted = settle_rounds(&world, &wire, &mut models).await;
+    assert_eq!(
+        (
+            counted(&adopted[&r3].upserts).get("crews").copied(),
+            counted(&adopted[&r3].kept).get("crews").copied()
+        ),
+        (Some(1), None),
+        "{adopted:?}"
+    );
+    assert!(
+        models[&r3].rejections.is_empty(),
+        "{:?}",
+        models[&r3].rejections
+    );
 }
