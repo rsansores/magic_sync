@@ -71,7 +71,7 @@ transaction of yours, by these and nothing else:
   is now.
 - **`forget`** lets go of a replica — pending, sent to or suspended: what
   the engine records it holding, what waits in its outbox, every change kept
-  for it. It is sent nothing until you make it live again or, while you still
+  for it, how sending to it went. It is sent nothing until you make it live again or, while you still
   count it live, `resume` it; either provisions it from scratch.
 
 Each takes a `Scope`, as the status reads do — some replicas, a partition,

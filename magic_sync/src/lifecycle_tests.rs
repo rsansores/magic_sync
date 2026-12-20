@@ -1252,3 +1252,39 @@ async fn a_replica_held_and_made_live_in_another_partition_is_provisioned(pool: 
         "the snapshot of the partition it is live in"
     );
 }
+
+/// A replica forgotten while sends to it failed — the host still counting
+/// it live — is not reported failing ever after: nothing is sent it, and
+/// how sending to it went is forgotten with the rest.
+#[sqlx::test(migrations = false)]
+async fn a_replica_forgotten_while_failing_is_not_failing(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    world.settle_all(&Fake::default()).await;
+    sqlx::query(
+        "UPDATE sync.replicas SET failures = 3, last_error = 'unreachable', \
+                retry_after = now() + interval '1 hour' WHERE replica_id = $1",
+    )
+    .bind(a)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    world.forget(Scope::Replicas(&[a])).await;
+    let overview = world.overview(Scope::All).await;
+    let listed = overview
+        .replicas
+        .first
+        .iter()
+        .find(|r| r.replica == a)
+        .expect("listed");
+    assert_eq!(listed.state, ReplicaState::CatchingUp);
+    assert_eq!(overview.states.unreachable, 0);
+    assert_eq!(
+        world
+            .count(
+                "SELECT count(*) FROM sync.replicas WHERE failures > 0 OR retry_after IS NOT NULL"
+            )
+            .await,
+        0
+    );
+}

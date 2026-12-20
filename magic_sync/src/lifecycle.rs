@@ -528,12 +528,14 @@ impl Engine {
         let mut tx = changing(conn).await?;
         let conn: &mut Conn = &mut tx;
         // The replicas' rows first, each waiting for a filing of it under
-        // way; then what is kept of them, each in a statement — a snapshot —
-        // of its own, after: what that filing recorded goes too.
+        // way — with how sending to them went: nothing is sent them now —
+        // then what is kept of them, each in a statement — a snapshot — of
+        // its own, after: what that filing recorded goes too.
         let forgotten: Vec<Uuid> = sqlx::query_scalar(&format!(
             "UPDATE sync.replicas r SET lifecycle = 'forgotten', mark = NULL, \
                     lifecycle_at = clock_timestamp(), \
-                    partition_id = CASE WHEN r.live THEN r.partition_id END \
+                    partition_id = CASE WHEN r.live THEN r.partition_id END, \
+                    failures = 0, retry_after = NULL, last_error = NULL, refusals = 0 \
               WHERE r.lifecycle <> 'forgotten' AND {IN_SCOPE} \
               RETURNING r.replica_id"
         ))
