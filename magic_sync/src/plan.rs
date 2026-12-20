@@ -1969,7 +1969,8 @@ impl Engine {
                                    a.first_declared \
                               FROM sync.accepted a JOIN sync.replicas r \
                                 ON r.replica_id = a.replica_id AND r.live AND r.audience = $1 \
-                             WHERE a.pending FOR UPDATE OF a), \
+                             WHERE a.pending \
+                             ORDER BY a.replica_id, a.relation FOR UPDATE OF a), \
                       looked AS (UPDATE sync.accepted a \
                                     SET pending = false, first_version = NULL, \
                                         first_declared = NULL \
@@ -1998,11 +1999,14 @@ impl Engine {
                     caught.1.push(table.as_str());
                 }
             }
+            // Kept beside what it said, not written over what it holds: an
+            // upload of it being filed writes what it holds first, then what
+            // it says — and waits for these rows, locked in its order.
             if !misread.0.is_empty() {
                 sqlx::query(
-                    "UPDATE sync.held h SET lagged = true \
+                    "UPDATE sync.accepted a SET misread = true \
                        FROM unnest($1::uuid[], $2::text[]) AS u(r, t) \
-                      WHERE h.replica_id = u.r AND h.relation = u.t AND h.lagged IS NULL",
+                      WHERE a.replica_id = u.r AND a.relation = u.t",
                 )
                 .bind(&misread.0)
                 .bind(&misread.1)
@@ -2014,10 +2018,14 @@ impl Engine {
             }
             // One under way for it begins again.
             sqlx::query(
-                "WITH c AS (SELECT * FROM unnest($1::uuid[], $2::text[]) AS c(r, t) \
+                "WITH c AS (SELECT c.* FROM unnest($1::uuid[], $2::text[]) AS c(r, t) \
+                               JOIN sync.accepted a ON a.replica_id = c.r AND a.relation = c.t \
                              WHERE EXISTS (SELECT 1 FROM sync.held h \
                                             WHERE h.replica_id = c.r AND h.relation = c.t \
-                                              AND h.lagged)), \
+                                              AND h.lagged) \
+                                OR a.misread AND EXISTS (SELECT 1 FROM sync.held h \
+                                            WHERE h.replica_id = c.r AND h.relation = c.t \
+                                              AND h.lagged IS NULL)), \
                       ended AS (UPDATE sync.notes n SET done_at = now() FROM c \
                                  WHERE n.kind = 'refresh' AND n.replica_id = c.r \
                                    AND n.relation = c.t AND n.done_at IS NULL) \

@@ -6148,8 +6148,8 @@ mod status_of;
 
 /// What the replica applied, what it refused and the version of each
 /// table's mapping go on its main lane together only while they fit the
-/// transport: the versions, said again with the next message, wait rather
-/// than make one larger than it takes.
+/// transport: the versions, said with the next message — the last applied
+/// with them, again — wait rather than make one larger than it takes.
 #[sqlx::test(migrations = false)]
 async fn the_versions_go_only_where_they_fit(pool: SqlitePool) {
     let bytes = ENVELOPE_ROOM + 1;
@@ -6194,6 +6194,16 @@ async fn the_versions_go_only_where_they_fit(pool: SqlitePool) {
             if up.sequence > 0 {
                 if up.versions.is_empty() {
                     said.0 += 1;
+                    // Left to the next, which says the last applied again
+                    // with them.
+                    let next = loop {
+                        let next = w.up(0, false).await.expect("the versions, still to say");
+                        if next.sequence > 0 {
+                            break next;
+                        }
+                    };
+                    assert_eq!(next.sequence, up.sequence);
+                    assert!(!next.versions.is_empty(), "said with the next");
                 } else {
                     said.1 += 1;
                 }

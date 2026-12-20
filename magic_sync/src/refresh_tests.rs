@@ -2073,8 +2073,9 @@ async fn a_new_replica_of_the_version_declared_is_not_sent_its_snapshot_again(po
     assert_eq!(refreshes, 0, "no refresh of it noted");
     let lagged: i64 = world
         .count(&format!(
-            "SELECT count(*) FROM sync.held WHERE relation = 'tags' AND lagged \
-               AND replica_id = '{earlier}'"
+            "SELECT count(*) FROM sync.held h JOIN sync.accepted a USING (replica_id, relation) \
+              WHERE relation = 'tags' AND coalesce(h.lagged, a.misread) \
+                AND replica_id = '{earlier}'"
         ))
         .await;
     assert_eq!(lagged, 4, "the earlier read its snapshot otherwise");
@@ -2217,6 +2218,183 @@ async fn a_row_that_cannot_be_written_is_looked_at_again_once_its_replica_catche
         1,
         "its heavy tag, set aside for it"
     );
+}
+
+/// Tags with a column more.
+#[derive(sqlx::FromRow, Clone, Debug, crate::Row)]
+#[row(
+    table = "tags",
+    schema = "fixture",
+    mirror = "catalog",
+    sync = "broadcast"
+)]
+struct ExtraTag {
+    id: Uuid,
+    partition_id: Uuid,
+    name: String,
+    weight: i32,
+    extra: Option<String>,
+}
+
+/// A mapping that cannot write a tag of a thousand or more.
+fn picky_to_wire(t: Tag) -> Result<TagRow, MapError> {
+    if t.weight >= 1000 {
+        return Err(MapError::new("too heavy"));
+    }
+    tag_to_wire(t)
+}
+
+fn picky_extra_to_wire(t: ExtraTag) -> Result<TagRow, MapError> {
+    picky_to_wire(Tag {
+        id: t.id,
+        partition_id: t.partition_id,
+        name: t.name,
+        weight: t.weight,
+    })
+}
+
+fn extra_from_wire(m: TagRow) -> Result<ExtraTag, MapError> {
+    let t = tag_from_wire(m)?;
+    Ok(ExtraTag {
+        id: t.id,
+        partition_id: t.partition_id,
+        name: t.name,
+        weight: t.weight,
+        extra: None,
+    })
+}
+
+/// The same for a rebase: a row it cannot write now, held by a replica of
+/// another version, is looked at again once the replica catches up.
+#[sqlx::test(migrations = false)]
+async fn a_row_a_rebase_cannot_write_is_looked_at_again_once_its_replica_catches_up(
+    pool: crate::DbPool,
+) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ADD COLUMN extra TEXT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<ExtraTag, TagRow>(picky_extra_to_wire, extra_from_wire, None)
+                    .version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let partition = world.partitions[0];
+    // A tag made one it cannot write, behind the engine's back; then the
+    // column dropped.
+    world
+        .deploy(
+            &format!(
+                "ALTER TABLE fixture.tags DISABLE TRIGGER USER; \
+                 UPDATE fixture.tags SET weight = 5000 \
+                  WHERE partition_id = '{partition}' AND name = 'tag 1'; \
+                 ALTER TABLE fixture.tags ENABLE TRIGGER USER; \
+                 ALTER TABLE fixture.tags DROP COLUMN extra;"
+            ),
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<Tag, TagRow>(picky_to_wire, tag_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let rebases: i64 = world
+        .count("SELECT count(*) FROM sync.notes WHERE kind = 'rebase'")
+        .await;
+    assert_eq!(rebases, 1, "a rebase");
+    let [upgraded, _] = world.of(partition).await[..] else {
+        panic!("two replicas")
+    };
+    world.says(upgraded, &[("tags", "2")]).await;
+    world.settle().await;
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM sync.quarantine WHERE relation = 'tags' \
+                   AND replica_id = '{upgraded}'"
+            ))
+            .await,
+        1,
+        "tag 1, set aside for it"
+    );
+}
+
+/// The relay looking at what replicas said, while an upload of one of them
+/// is filed — which writes what it holds, then what it says of its
+/// versions — waits for it or is waited for, but does not deadlock with it:
+/// the relay touches none of what a replica holds as it looks.
+#[sqlx::test(migrations = false)]
+async fn looking_at_versions_said_does_not_deadlock_with_a_filing(pool: crate::DbPool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let replica = *world.replicas.keys().next().expect("a replica");
+    // It first says a version it was sent neither at nor declared now.
+    world.says(replica, &[("tags", "1")]).await;
+    // A filing of it: what it holds first.
+    let mut filing = world.pool.begin().await.expect("a transaction");
+    sqlx::query("UPDATE sync.held SET sent_at = sent_at WHERE replica_id = $1")
+        .bind(replica)
+        .execute(&mut *filing)
+        .await
+        .expect("what it holds");
+    let looked = AtomicBool::new(false);
+    let relay = async {
+        let mut tx = world.pool.begin().await.expect("a transaction");
+        let done = world.engine.observe(&mut tx).await;
+        if done.is_ok() {
+            tx.commit().await.expect("commit");
+        }
+        looked.store(true, Ordering::SeqCst);
+        done
+    };
+    let filed = async {
+        // Once the relay looked, or waits for a lock.
+        for _ in 0..500 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                  WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&world.pool)
+            .await
+            .expect("activity");
+            if waiting > 0 || looked.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Then what it says of its versions.
+        let said = sqlx::query(
+            "INSERT INTO sync.accepted (replica_id, relation, version) VALUES ($1, 'tags', '2') \
+             ON CONFLICT (replica_id, relation) DO UPDATE SET version = EXCLUDED.version, \
+               pending = true WHERE sync.accepted.version <> EXCLUDED.version",
+        )
+        .bind(replica)
+        .execute(&mut *filing)
+        .await;
+        if said.is_ok() {
+            filing.commit().await.expect("commit");
+        }
+        said.map(|_| ())
+    };
+    let (looked, filed) = tokio::join!(relay, filed);
+    assert!(looked.is_ok(), "the relay looked: {looked:?}");
+    assert!(filed.is_ok(), "the upload was filed: {filed:?}");
 }
 
 /// The server's side of the world, as a host builds it: a build of the

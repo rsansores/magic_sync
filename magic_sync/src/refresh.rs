@@ -191,10 +191,10 @@ pub(crate) async fn step<P: Sync + 'static>(
     // otherwise: what would arrive different is not sent it but marked
     // lagged, and sent once it says it is of the version declared.
     let held: Vec<(Uuid, String, i64, Option<bool>, bool)> = sqlx::query_as(&format!(
-        "SELECT h.replica_id, h.row_key, h.sent_hash, h.lagged, \
-                coalesce((SELECT a.version FROM sync.accepted a \
-                           WHERE a.replica_id = h.replica_id AND a.relation = h.relation), '') = $6 \
+        "SELECT h.replica_id, h.row_key, h.sent_hash, coalesce(h.lagged, a.misread), \
+                coalesce(a.version, '') = $6 \
            FROM sync.held h {replicas} \
+           LEFT JOIN sync.accepted a ON a.replica_id = h.replica_id AND a.relation = h.relation \
           WHERE h.relation = $1 AND h.row_key = ANY($5) AND h.sent_hash IS NOT NULL \
             AND NOT {refused} AND NOT ({stale} AND {PLANNED}) \
             AND NOT {provisioning}",
@@ -262,7 +262,7 @@ pub(crate) async fn step<P: Sync + 'static>(
                 stepped
                     .blocked
                     .insert((*replica, i, key.clone()), why.clone());
-            } else if !lagged && !note.rebase {
+            } else if !lagged {
                 // Looked at again once the replica is of the version
                 // declared: planned around then, as for any.
                 lagging.0.push(*replica);

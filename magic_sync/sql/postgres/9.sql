@@ -66,6 +66,7 @@ CREATE TABLE sync.accepted (
     pending       BOOLEAN     NOT NULL DEFAULT false,
     first_version TEXT,
     first_declared TEXT,
+    misread       BOOLEAN     NOT NULL DEFAULT false,
     PRIMARY KEY (replica_id, relation)
 );
 
@@ -80,7 +81,13 @@ COMMENT ON COLUMN sync.accepted.first_version IS
 COMMENT ON COLUMN sync.accepted.first_declared IS
     'The version its audience declared as the relay last ran (sync.audiences.tables) when the '
     'replica first said one, until the relay looks: what it was sent before, it was sent at it. '
-    'Read at another version than that one and than the one the relay declares, it is lagged.';
+    'Read at another version than that one and than the one the relay declares, it is lagged '
+    '(misread).';
+
+COMMENT ON COLUMN sync.accepted.misread IS
+    'What the replica was sent before it said any version of the table (sync.held.lagged NULL) '
+    'it read at neither the version it was sent at nor the one the relay declared as it looked: '
+    'lagged, as if marked.';
 
 COMMENT ON TABLE sync.accepted IS
     'The version of each table''s mapping each replica said it maps rows by, last it said: '
@@ -93,8 +100,8 @@ COMMENT ON COLUMN sync.held.lagged IS
     'True: sent while the replica mapped the table at another version than the one declared, '
     'or sent otherwise than written now while it did — it may hold it otherwise, whatever its '
     'fingerprint; sent again once the replica says it is of the version declared. NULL: sent '
-    'before the replica said any version of the table: judged by the first it says '
-    '(sync.accepted.first_version).';
+    'before the replica said any version of the table: lagged when what the replica first said '
+    'shows it read it otherwise (sync.accepted.misread).';
 
 -- A replica's rows to send again once it is of the version declared.
 CREATE INDEX held_lagged ON sync.held (replica_id, relation) WHERE lagged;

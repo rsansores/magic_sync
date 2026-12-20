@@ -2134,10 +2134,22 @@ impl Engine {
         .bind(&ids)
         .fetch_all(&mut *conn)
         .await?;
-        let lagged: HashMap<(Uuid, String), i64> = lagged
-            .into_iter()
-            .map(|(replica, table, n)| ((replica, table), n))
-            .collect();
+        // And what it was sent before it said a version it showed it read
+        // otherwise.
+        let misread: Vec<(Uuid, String, i64)> = sqlx::query_as(
+            "SELECT a.replica_id, a.relation, \
+                    (SELECT count(*) FROM sync.held h WHERE h.replica_id = a.replica_id \
+                        AND h.relation = a.relation AND h.lagged IS NULL) \
+               FROM sync.accepted a WHERE a.replica_id = ANY($1) AND a.misread",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut counted: HashMap<(Uuid, String), i64> = HashMap::new();
+        for (replica, table, n) in lagged.into_iter().chain(misread) {
+            *counted.entry((replica, table)).or_default() += n;
+        }
+        let lagged = counted;
         let mut out: HashMap<Uuid, Vec<TableLagging>> = HashMap::new();
         for &(replica, _) in &scoped.replicas {
             let Some(&a) = scoped.of.get(&replica) else {

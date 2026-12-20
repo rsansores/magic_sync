@@ -2733,6 +2733,10 @@ pub(crate) struct Outgoing {
     rejected: Vec<(String, String, i64, bool)>,
     /// The backlog it says, as the replica stores what it told.
     told: Option<Vec<Told>>,
+    /// It carries the last applied without the versions, which did not fit
+    /// beside the rest: the last applied is not taken as told, and goes
+    /// again — with them — in the next.
+    versions_untold: bool,
 }
 
 #[cfg(feature = "sqlite")]
@@ -2830,6 +2834,7 @@ pub(crate) async fn outbox<P: Sync + 'static>(
         })
         .collect();
     let mut say_versions = false;
+    let mut versions_untold = false;
     // What the room kept for the last applied, and for the versions, came
     // to as this message says them: a row too large is judged without it,
     // as a message carrying nothing else would carry it.
@@ -2967,6 +2972,20 @@ pub(crate) async fn outbox<P: Sync + 'static>(
                         say_versions = true;
                         reserved += said;
                         said_room += isize::try_from(said).unwrap_or(isize::MAX);
+                    } else {
+                        // Unless a message of the last applied alone has no
+                        // room for them either: then it never will.
+                        let alone = Up {
+                            protocol: up.protocol,
+                            keepalive_ms: up.keepalive_ms,
+                            epoch: up.epoch.clone(),
+                            sequence: up.sequence,
+                            nonce: up.nonce,
+                            mac: up.mac.clone(),
+                            versions: versions.clone(),
+                            ..Up::default()
+                        };
+                        versions_untold = alone.encoded_len() <= limit;
                     }
                 }
             }
@@ -3047,6 +3066,7 @@ pub(crate) async fn outbox<P: Sync + 'static>(
             notes: gathered.carried,
             rejected,
             told,
+            versions_untold,
         }),
     )
 }
@@ -3373,7 +3393,11 @@ pub(crate) async fn delivered(
         .execute(&mut *conn)
         .await?;
     }
-    // A message that says nothing of it names no epoch, and changes nothing.
+    // A message that says nothing of it names no epoch, and changes nothing;
+    // one that could not say the versions with it leaves it to the next.
+    if outgoing.versions_untold {
+        return Ok(());
+    }
     sqlx::query(
         "UPDATE sync_applied SET acknowledged = max(acknowledged, $2) WHERE id = 1 AND epoch = $1",
     )
