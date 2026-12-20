@@ -88,8 +88,8 @@ impl Load {
 
     /// Says `replica`, of the load's partition, has what the load writes,
     /// besides what the engine sends it, in the caller's transaction, while
-    /// the load is open. One not live yet — or forgotten — is held at the
-    /// load's mark ([`Engine::hold`]): sent nothing, the notes of its
+    /// the load is open. One not live — not yet, or no longer — is held at
+    /// the load's mark ([`Engine::hold`]): sent nothing, the notes of its
     /// partition after the mark kept for it, until the host makes it live,
     /// which provisions it — one held already, at a mark taken before the
     /// load's, keeps its mark. One sent to, or suspended, stays as it is: when
@@ -250,9 +250,13 @@ pub async fn begin(conn: &mut Conn, partition: Uuid, why: &str) -> Result<Load, 
 /// [`Error::Misuse`] for a load never begun; [`Error::Database`] when the
 /// database fails.
 pub async fn finish(conn: &mut Conn, load: Load) -> Result<(), Error> {
+    // One transaction, nested in the caller's if any: the lock is held from
+    // before the load is finished until that commits, so no transaction is
+    // enlisted in between.
+    let mut tx = sqlx::Connection::begin(&mut *conn).await?;
     sqlx::query(LOCK_ALONE)
         .bind(load.0)
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
     let known: bool = sqlx::query_scalar(
         "WITH finished AS (UPDATE sync.bulk_loads SET finished_at = clock_timestamp() \
@@ -260,11 +264,12 @@ pub async fn finish(conn: &mut Conn, load: Load) -> Result<(), Error> {
          SELECT EXISTS (SELECT 1 FROM sync.bulk_loads WHERE id = $1)",
     )
     .bind(load.0)
-    .fetch_one(&mut *conn)
+    .fetch_one(&mut *tx)
     .await?;
     if !known {
         return Err(Error::Misuse(format!("load {} was never begun", load.0)));
     }
+    tx.commit().await?;
     Ok(())
 }
 

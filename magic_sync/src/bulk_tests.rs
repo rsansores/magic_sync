@@ -1025,3 +1025,59 @@ async fn a_load_settled_by_another_build_reaches_holders_elsewhere(pool: crate::
     assert!(rounds[&r3].snapshot);
     assert_eq!(items_of(&models[&r3]), names_of(&["renamed by the load"]));
 }
+
+/// Finished outside a transaction, a load is finished in one of its own:
+/// the lock that holds off every enlisting is held while it is finished.
+#[sqlx::test(migrations = false)]
+async fn a_load_finished_outside_a_transaction_is_finished_under_its_lock(pool: crate::DbPool) {
+    let world = world(pool).await;
+    // Refuses a finish not under the load's lock, taken alone.
+    sqlx::raw_sql(
+        "CREATE FUNCTION fixture.locked() RETURNS TRIGGER LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           IF NOT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' \
+                            AND pid = pg_backend_pid() AND mode = 'ExclusiveLock' AND granted \
+                            AND classid = 1396853835 AND objid = NEW.id AND objsubid = 2) THEN \
+             RAISE EXCEPTION 'finished without its lock'; \
+           END IF; \
+           RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER locked BEFORE UPDATE ON sync.bulk_loads \
+           FOR EACH ROW WHEN (NEW.finished_at IS NOT NULL AND OLD.finished_at IS NULL) \
+           EXECUTE FUNCTION fixture.locked();",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    let load = world.begin_load(world.partition, &[]).await;
+    let mut conn = world.pool.acquire().await.unwrap();
+    bulk::finish(&mut conn, load).await.expect("finished");
+    assert_eq!(
+        world
+            .count("SELECT count(*) FROM sync.bulk_loads WHERE finished_at IS NOT NULL")
+            .await,
+        1
+    );
+}
+
+/// A load settled is kept past the prune while a replica of its partition
+/// waits at a mark taken before it: what it wrote has no notes, and that
+/// replica, provisioned from its mark, would need to know.
+#[sqlx::test(migrations = false)]
+async fn a_load_is_kept_while_a_replica_waits_at_a_mark_before_it(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let wire = Wire::new(0);
+    world.suspend(Scope::Replicas(&[a])).await;
+    let load = world.begin_load(world.partition, &[]).await;
+    world
+        .write_items(Some(load), world.partition, &["loaded"])
+        .await;
+    world.finish_load(load).await;
+    world.round(&wire, &mut BTreeMap::new()).await;
+    world.prune_all().await;
+    assert_eq!(world.count("SELECT count(*) FROM sync.bulk_loads").await, 1);
+    world.resume(Scope::Replicas(&[a])).await;
+    world.prune_all().await;
+    assert_eq!(world.count("SELECT count(*) FROM sync.bulk_loads").await, 0);
+}

@@ -196,7 +196,8 @@ added).
   held or suspended stays so, and is provisioned when it is sent to.
   `bulk::loads` lists the loads not settled, with who holds each
   (dashboard contract: `Loads`, `BulkLoad`). A load settled longer ago than
-  `prune_after` is pruned, and its mark with it.
+  `prune_after` is pruned, and its mark with it, once no replica of its
+  partition waits at a mark before it.
   **Behaviour:** before it plans a batch, the relay marks done, unplanned,
   the changes of rows of a partition no replica is sent to in — none
   provisioning or running, in any audience — that no replica holds, has to

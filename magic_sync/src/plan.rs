@@ -5447,11 +5447,17 @@ pub(crate) async fn prune(
         .await?;
         pruned = u64::try_from(done).unwrap_or_default();
     }
-    // A bulk load settled that long ago is history: its mark goes with it.
-    sqlx::query("DELETE FROM sync.bulk_loads WHERE settled_at < now() - make_interval(secs => $1)")
-        .bind(age.as_secs_f64())
-        .execute(&mut *conn)
-        .await?;
+    // A bulk load settled that long ago is history, and its mark goes with
+    // it — once no replica waits at a mark before it: what it wrote has no
+    // notes, and a provisioning from that mark must know it was written.
+    sqlx::query(
+        "DELETE FROM sync.bulk_loads b WHERE b.settled_at < now() - make_interval(secs => $1) \
+           AND NOT EXISTS (SELECT 1 FROM sync.replicas r \
+                            WHERE r.mark <= b.mark AND r.partition_id = b.partition_id)",
+    )
+    .bind(age.as_secs_f64())
+    .execute(&mut *conn)
+    .await?;
     // A mark a hold is taking is locked, and skipped; one a hold took after
     // this statement's snapshot is still referred to, and the statement
     // fails on its foreign key: the marks are let go of the next time, and
