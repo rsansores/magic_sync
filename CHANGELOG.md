@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 — 2026-12-20
 
 Schemas: server 11, replica 6 (unchanged). Protocol 2 (a replica of protocol
 1 reads every message but a provisioning by adoption, which it is never
