@@ -246,6 +246,42 @@ pub(crate) struct Plan {
     size: String,
     /// How its codec writes a row.
     pub(crate) encoding: &'static str,
+    /// The version of how its codec maps a row: empty, none declared.
+    pub(crate) version: &'static str,
+}
+
+/// What an audience declares of one of its tables, part by part — what
+/// [`Planner::declared`] writes of it on its line — as the relay keeps it
+/// (`sync.audiences.tables`) to tell what a deploy changed of it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Shape {
+    /// Its place among the audience's tables, parents first.
+    pub(crate) place: usize,
+    /// The table, as SQL names it.
+    pub(crate) relation: String,
+    /// Its key's columns, each with its type.
+    pub(crate) key: Vec<String>,
+    /// What decides which replica holds which row: the relation the rows
+    /// replicas should hold are read from, the route, what its rows point
+    /// at, its groups and the view that routes it.
+    pub(crate) rule: String,
+    /// The columns a row carries.
+    pub(crate) columns: Vec<String>,
+    /// What a row's columns are read from when not the table, and the
+    /// parents whose columns it copies.
+    pub(crate) reads: String,
+    /// How its codec writes a row: `json`, or the message's type.
+    pub(crate) codec: String,
+    /// The version of how its codec maps a row: empty, none declared.
+    pub(crate) version: String,
+}
+
+/// What an audience declares, part by part: its replicas' line, and each of
+/// its tables by name.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Shapes {
+    pub(crate) replicas: String,
+    pub(crate) tables: BTreeMap<String, Shape>,
 }
 
 /// A plan: what a batch of changes asks of every replica. The rows it sends
@@ -371,6 +407,7 @@ const MIGRATIONS: [&str; crate::SERVER_SCHEMA_VERSION as usize] = [
     include_str!("../sql/postgres/6.sql"),
     include_str!("../sql/postgres/7.sql"),
     include_str!("../sql/postgres/8.sql"),
+    include_str!("../sql/postgres/9.sql"),
 ];
 
 /// The engine's step to `version` of its schema on the server, as one SQL
@@ -2015,6 +2052,7 @@ impl Planner {
                 columns: t.columns.iter().map(|c| c.name).collect(),
                 size: String::new(),
                 encoding: t.encoding,
+                version: t.version,
             });
         }
 
@@ -2242,16 +2280,44 @@ impl Planner {
 
     /// What decides which rows each replica holds and what a row carries,
     /// as one text: the replicas, and per table, parents first, its key,
-    /// the rule that routes it, what it points at, its groups, its columns
-    /// and how its codec writes a row. Two builds that write the same text place every row alike.
+    /// the rule that routes it, what it points at, its groups, its columns,
+    /// how its codec writes a row and, when the host declares one, the
+    /// version of its mapping. Two builds that write the same text place
+    /// every row alike and send it alike. A declaration of no version is
+    /// written as every build before versions wrote it.
     pub(crate) fn declared(&self) -> String {
+        let (replicas, tables) = self.declaration();
+        let mut out = format!("{replicas}\n");
+        for (_, _, line) in tables {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The same as [`Planner::declared`], part by part: what the relay
+    /// keeps of it (`sync.audiences.tables`) to tell what a deploy changed.
+    pub(crate) fn shapes(&self) -> Shapes {
+        let (replicas, tables) = self.declaration();
+        Shapes {
+            replicas,
+            tables: tables
+                .into_iter()
+                .map(|(name, shape, _)| (name.to_owned(), shape))
+                .collect(),
+        }
+    }
+
+    /// The replicas' line, and each table's parts and line, parents first.
+    fn declaration(&self) -> (String, Vec<(&'static str, Shape, String)>) {
         use std::fmt::Write as _;
         let r = &self.replicas;
-        let mut out = format!(
-            "replicas {} ({}) live {} partition {:?}\n",
+        let replicas = format!(
+            "replicas {} ({}) live {} partition {:?}",
             r.relation, r.table, r.live, r.partition
         );
-        for &i in &self.order {
+        let mut tables = Vec::new();
+        for (place, &i) in self.order.iter().enumerate() {
             let p = &self.plans[i];
             let key: Vec<String> = p
                 .key
@@ -2265,23 +2331,29 @@ impl Planner {
                 .collect();
             // Read from the table, it says nothing: what an engine of an
             // earlier build declared is declared alike.
-            let mut read = if p.read == p.relation.sql() {
+            let mut reads = if p.read == p.relation.sql() {
                 String::new()
             } else {
                 format!(" from {}", p.read)
             };
             for d in &p.depends {
-                let _ = write!(read, " depends {} {:?}", d.parent.sql(), d.columns);
+                let _ = write!(reads, " depends {} {:?}", d.parent.sql(), d.columns);
             }
             // What the view reads and how it reads it: a view written
             // otherwise routes rows otherwise.
-            if let Some(routing) = &p.routing {
-                read.push_str(&routing.declared());
-            }
-            let _ = writeln!(
-                out,
+            let routing = p
+                .routing
+                .as_ref()
+                .map(Routing::declared)
+                .unwrap_or_default();
+            let version = if p.version.is_empty() {
+                String::new()
+            } else {
+                format!(" version {:?}", p.version)
+            };
+            let line = format!(
                 "{} {} active {} key {key:?} {:?} references {references:?} group {:?} columns {:?} \
-                 as {}{read}",
+                 as {}{reads}{routing}{version}",
                 p.table,
                 p.relation.sql(),
                 p.active,
@@ -2290,8 +2362,22 @@ impl Planner {
                 p.columns,
                 p.encoding,
             );
+            let shape = Shape {
+                place,
+                relation: p.relation.sql(),
+                key,
+                rule: format!(
+                    "active {} {:?} references {references:?} group {:?}{routing}",
+                    p.active, p.route, p.group
+                ),
+                columns: p.columns.iter().map(|c| (*c).to_owned()).collect(),
+                reads,
+                codec: p.encoding.to_owned(),
+                version: p.version.to_owned(),
+            };
+            tables.push((p.table, shape, line));
         }
-        out
+        (replicas, tables)
     }
 
     /// Whether a row of the audience copies columns of `table`'s rows.
@@ -2493,19 +2579,33 @@ impl Planner {
     /// with.
     async fn redeclared(&self, conn: &mut Conn, legacy: bool) -> Result<(), Error> {
         let declared = self.declared();
+        let shapes = serde_json::to_value(self.shapes())
+            .map_err(|e| Error::Misuse(format!("the declaration as JSON: {e}")))?;
         let now: String = sqlx::query_scalar("SELECT encode(sync.digest($1), 'hex')")
             .bind(&declared)
             .fetch_one(&mut *conn)
             .await?;
-        let own: Option<String> =
-            sqlx::query_scalar("SELECT declared FROM sync.audiences WHERE name = $1")
+        let own: Option<(String, Option<serde_json::Value>)> =
+            sqlx::query_as("SELECT declared, tables FROM sync.audiences WHERE name = $1")
                 .bind(self.name)
                 .fetch_optional(&mut *conn)
                 .await?;
-        if own.as_deref() == Some(now.as_str()) {
-            return Ok(());
+        if let Some((own, tables)) = &own {
+            if *own == now {
+                // The same declaration: kept part by part as this build
+                // keeps it, should an earlier build have kept only its
+                // digest. Nothing is sent.
+                if tables.as_ref() != Some(&shapes) {
+                    sqlx::query("UPDATE sync.audiences SET tables = $2 WHERE name = $1")
+                        .bind(self.name)
+                        .bind(&shapes)
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                return Ok(());
+            }
         }
-        let before = match own {
+        let before = match own.map(|(own, _)| own) {
             Some(own) => Some(own),
             None => sqlx::query_scalar::<_, Option<String>>("SELECT declared FROM sync.version")
                 .fetch_one(&mut *conn)
@@ -2513,11 +2613,13 @@ impl Planner {
                 .filter(|ran| legacy || *ran == now),
         };
         sqlx::query(
-            "INSERT INTO sync.audiences (name, declared) VALUES ($1, $2) \
-             ON CONFLICT (name) DO UPDATE SET declared = EXCLUDED.declared",
+            "INSERT INTO sync.audiences (name, declared, tables) VALUES ($1, $2, $3) \
+             ON CONFLICT (name) DO UPDATE SET declared = EXCLUDED.declared, \
+               tables = EXCLUDED.tables",
         )
         .bind(self.name)
         .bind(&now)
+        .bind(&shapes)
         .execute(&mut *conn)
         .await?;
         if before.is_none_or(|before| before == now) {

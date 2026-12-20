@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-Schemas: server 8, replica 6 (unchanged). Protocol 1 (unchanged). Dashboard
+Schemas: server 9, replica 6 (unchanged). Protocol 1 (unchanged). Dashboard
 contract 2 (unchanged: fields, a type and an answer added).
 
 - **Marks, and the life of a replica.** A mark (`Engine::mark`) is a
@@ -70,6 +70,27 @@ contract 2 (unchanged: fields, a type and an answer added).
   retention}`, `run::server::Settings::retention_alarm`,
   `status::ReplicaOverview::{lifecycle, lifecycle_since, marked_at}`
   (server).
+
+- **What an audience declares is kept part by part, and a table's codec
+  declares its version.** The relay kept a digest of each audience's
+  declaration and could tell only that something changed. It keeps the
+  declaration table by table beside the digest (`sync.audiences.tables`):
+  a database whose engine kept only the digest is taken as it is — the
+  same declaration provisions nothing and sends nothing, and is kept part
+  by part from then on. `Codec::version` labels how a codec maps a row, a
+  version the host raises whenever the bytes a row turns into change
+  though its message and columns do not; it is part of the declaration.
+  None declared is written as every earlier build wrote the declaration.
+  A table that travels as JSON is written without its null columns, its
+  members in the order of their names: a replica of every release reads a
+  column that is not there as null, and the bytes are the canonical form
+  the fingerprints of what was sent are of, so a column added, empty on
+  every row, changes no row's bytes (PROTOCOL.md, section 3). No message of
+  `proto/sync.proto` has a `map` field, a test says, and the book asks a
+  host's messages for the same. Server schema step 9:
+  `sync.audiences.tables`; a host with migrations runs
+  `plan::migration(9)` before the triggers' script. API:
+  `wire::Codec::version`.
 
 ## 0.8.0 — 2026-12-20
 

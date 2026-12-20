@@ -563,10 +563,11 @@ column added, empty on every row — changes no fingerprint:
   their names, byte by byte; each member written `"name":value` — the name as
   JSON writes a string, the value exactly as the wire wrote it (so a nested
   object keeps its order, and a `null` inside a value stays) — separated by
-  `,`, between `{` and `}`, with no whitespace. The wire itself still carries
-  the nulls: `{"id":"7","memo":null,"title":"a"}` travels as it is, and is
-  fingerprinted as `{"id":"7","title":"a"}`, as the same row of a build
-  without `memo` is.
+  `,`, between `{` and `}`, with no whitespace. Since 0.9.0 that is what the
+  wire carries, too: `{"id":"7","title":"a"}`, the null `memo` left out, as
+  the same row of a build without `memo` is. Before, the wire carried the
+  nulls — `{"id":"7","memo":null,"title":"a"}` — and the fingerprint of what
+  such a build sent is the same.
 - **Any other table** — a protobuf message of the host's (`Codec::new`) — the
   bytes on the wire: protobuf already leaves out a field at its default and
   writes the rest in the order of their tags.

@@ -240,6 +240,39 @@ impl<P: Sync + 'static> Codec<P> {
         }
     }
 
+    /// The same table, its rows mapped as `version` of the host's mapping:
+    /// a label the host raises whenever a build maps a row otherwise — the
+    /// bytes a row turns into change — though the message or the columns
+    /// stay the same. The server declares it with the table, beside its
+    /// columns and its rule
+    /// ([the codecs](https://rsansores.github.io/magic_sync/guide/codecs.html#the-version-of-a-mapping-codecversion)).
+    /// None declared is the empty version, which every build before
+    /// versions declared. The same list of codecs on both sides declares
+    /// the same version.
+    ///
+    /// A host keeps the bytes of a fixed set of rows per table in a file
+    /// beside its tests, and a test that fails when they change: what tells
+    /// it to raise the version.
+    ///
+    /// ```
+    /// use magic_sync::wire::Codec;
+    /// use uuid::Uuid;
+    ///
+    /// #[derive(sqlx::FromRow, Clone, serde::Serialize, serde::Deserialize, magic_sync::Row)]
+    /// #[row(table = "products", schema = "shop", mirror = "catalog")]
+    /// pub struct Product {
+    ///     pub id: Uuid,
+    ///     pub name: String,
+    /// }
+    ///
+    /// let codec: Codec<()> = Codec::json::<Product>(None).version("2");
+    /// ```
+    #[must_use]
+    pub fn version(mut self, version: &'static str) -> Self {
+        self.table.version = version;
+        self
+    }
+
     /// The same table, and `filed` run with the rows each upload writes, in
     /// the transaction that files them, once the engine wrote them:
     ///
@@ -819,8 +852,11 @@ fn malformed(table: &str, e: impl std::fmt::Display) -> Error {
     }
 }
 
-/// A row as [`Codec::json`] writes it: its columns by name, a 64-bit integer
-/// as text.
+/// A row as [`Codec::json`] writes it: its columns by name, in the order of
+/// their names, a 64-bit integer as text, and a column whose value is null
+/// left out — its canonical form ([`crate::baseline`]), so that a column
+/// added, empty everywhere, changes no row's bytes. [`json_decode`] reads a
+/// column that is not there as null.
 pub(crate) fn json_encode<R: serde::Serialize>(
     table: &str,
     columns: &[row::Column],
@@ -842,14 +878,18 @@ pub(crate) fn json_encode<R: serde::Serialize>(
         })?;
         let value = match (column.int64, value) {
             (true, Value::Number(n)) => Value::String(n.to_string()),
+            (_, Value::Null) => continue,
             (_, value) => value,
         };
         out.insert(column.name.to_owned(), value);
     }
+    // A map of serde_json's keeps its keys in order: the object is written
+    // by name, whatever the order of the columns.
     serde_json::to_vec(&Value::Object(out)).map_err(|e| misuse(e.to_string()))
 }
 
-/// A row [`json_encode`] wrote, read back.
+/// A row [`json_encode`] wrote, read back: a column that is not there is
+/// null, as one whose value is `null`.
 pub(crate) fn json_decode<R: serde::de::DeserializeOwned>(
     table: &str,
     columns: &[row::Column],
@@ -1340,6 +1380,78 @@ mod tests {
 
     fn encoded<R: Row + serde::Serialize>(row: &R) -> Result<Vec<u8>, Error> {
         json_encode(R::TABLE, &Table::of::<R>().columns, row)
+    }
+
+    /// A row with a column that may be null, declared out of the order of
+    /// its names.
+    #[derive(
+        sqlx::FromRow, Clone, Debug, PartialEq, crate::Row, serde::Serialize, serde::Deserialize,
+    )]
+    #[row(table = "notes", mirror = "catalog")]
+    struct Noted {
+        id: Uuid,
+        title: String,
+        body: Option<String>,
+        count: i64,
+    }
+
+    /// A null column is left out of the row's bytes and read back as null:
+    /// the bytes are the row's canonical form, the same whether the column
+    /// is there or not — a column added, empty everywhere, changes nothing
+    /// that travels.
+    #[test]
+    fn a_null_column_does_not_travel_and_reads_back_as_null() {
+        let row = Noted {
+            id: Uuid::nil(),
+            title: "t".into(),
+            body: None,
+            count: 1 << 60,
+        };
+        let bytes = encoded(&row).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes.clone()).unwrap(),
+            format!(
+                r#"{{"count":"{}","id":"{}","title":"t"}}"#,
+                1_i64 << 60,
+                Uuid::nil()
+            ),
+            "by name, the null left out, a 64-bit integer as text"
+        );
+        let columns = Table::of::<Noted>().columns;
+        assert_eq!(
+            json_decode::<Noted>("notes", &columns, &bytes).unwrap(),
+            row
+        );
+        let spelled = format!(
+            r#"{{"id":"{}","title":"t","body":null,"count":"{}"}}"#,
+            Uuid::nil(),
+            1_i64 << 60
+        );
+        assert_eq!(
+            json_decode::<Noted>("notes", &columns, spelled.as_bytes()).unwrap(),
+            row,
+            "a null spelled out reads as one left out"
+        );
+        #[cfg(feature = "postgres")]
+        {
+            assert_eq!(
+                crate::baseline::sent_hash(true, &bytes),
+                crate::baseline::sent_hash(false, &bytes),
+                "the bytes are the canonical form"
+            );
+            assert_eq!(
+                crate::baseline::sent_hash(true, spelled.as_bytes()),
+                crate::baseline::sent_hash(true, &bytes),
+                "and fingerprint as the row with the null did"
+            );
+        }
+        let full = Noted {
+            body: Some("b".into()),
+            ..row
+        };
+        assert!(String::from_utf8(encoded(&full).unwrap())
+            .unwrap()
+            .contains(r#""body":"b""#));
     }
 
     #[test]

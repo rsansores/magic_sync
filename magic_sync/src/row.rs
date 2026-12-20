@@ -1606,6 +1606,11 @@ pub(crate) struct Table {
     /// until a codec says.
     #[cfg(feature = "postgres")]
     pub(crate) encoding: &'static str,
+    /// The version of how its codec maps a row ([`Codec::version`]): empty
+    /// until the host says.
+    ///
+    /// [`Codec::version`]: crate::wire::Codec::version
+    pub(crate) version: &'static str,
 }
 
 impl Table {
@@ -1631,6 +1636,7 @@ impl Table {
             origin: R::ORIGIN,
             #[cfg(feature = "postgres")]
             encoding: "",
+            version: "",
         }
     }
 

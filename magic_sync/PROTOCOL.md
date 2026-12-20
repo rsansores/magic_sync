@@ -116,7 +116,11 @@ A table that travels as **JSON** is a JSON object with one member per column,
 named as the column, each value as the column's type writes it in JSON —
 except a 64-bit integer, which is its decimal text (`"9007199254740993"`): a
 JSON number would be rounded by a reader that holds numbers as doubles. A
-decimal is its text, a UUID its canonical form, an instant RFC 3339.
+decimal is its text, a UUID its canonical form, an instant RFC 3339. A
+column whose value is null **may** be left out, and the server leaves every
+one out: a reader **must** take a column that is not there as null. (Its
+members are in the order of their names, with no whitespace: the same row is
+always the same bytes. A reader need not rely on that.)
 
 ---
 
