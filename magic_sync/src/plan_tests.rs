@@ -681,6 +681,19 @@ struct World {
     writer: Option<(sqlx::Transaction<'static, crate::Db>, usize)>,
 }
 
+/// Every table of the engine and of the walk, and its TOAST table, left
+/// whole by a vacuum: autovacuum truncating one takes the lock every
+/// statement on it waits for.
+const UNTRUNCATED: &str = "\
+DO $$
+DECLARE t regclass;
+BEGIN
+  FOR t IN SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname IN ('sync', 'fixture') AND c.relkind = 'r' LOOP
+    EXECUTE format('ALTER TABLE %s SET (vacuum_truncate = false, toast.vacuum_truncate = false)', t);
+  END LOOP;
+END $$";
+
 /// Two partitions: three replicas for the first — the last not live — and
 /// two for the second.
 async fn world(pool: crate::DbPool) -> World {
@@ -722,6 +735,15 @@ async fn world(pool: crate::DbPool) -> World {
         .expect("engine");
     engine.observe(&mut tx).await.expect("observed");
     tx.commit().await.expect("installed");
+    // A vacuum that empties the end of a table cuts it off under an access
+    // exclusive lock, held while the WAL is flushed: on a slow disk past
+    // the lock timeout above, and whatever the walk runs next on that
+    // table fails though nothing it tests waited. The walk's tables are
+    // never cut off; a dump of the database keeps them so.
+    sqlx::raw_sql(UNTRUNCATED)
+        .execute(&mut *conn)
+        .await
+        .expect("tables a vacuum does not truncate");
     World {
         pool,
         conn,
