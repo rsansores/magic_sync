@@ -156,6 +156,19 @@ begins as a hold does, locking `sync.pruned` shared); the engine's role all
 four on the three, as on the rest. The relay now marks done, unplanned, the
 changes nobody is owed ([Bulk loads](bulk.md#changes-nobody-is-owed)).
 
+### Server schema 11: provisioning by adoption
+
+Step 11 adds who planned each note (`sync.notes.done_by`, the number its
+pass drew; the notes planned before it have none, as planned before any
+mark), and per replica how it is to be provisioned next
+(`sync.replicas.adopting`) and the protocol its last upload spoke
+(`sync.replicas.protocol`: every replica known before the step is taken
+to speak protocol 1 until it says it applied a message past the last it
+said), and how each bulk load ended
+(`sync.bulk_loads.finished_xact`, `settled_by`: a load finished or settled
+before the step counts as one a replica at any mark may lack). Nothing
+changes for a replica until it is resumed, or held and made live.
+
 ## Your declarations
 
 What decides which rows each replica holds, and what a row carries, is
@@ -189,8 +202,19 @@ in a migration of yours.
 ## The protocol
 
 Every message carries the protocol it speaks, [`PROTOCOL`]: a new kind of
-message, or a field whose meaning changes, raises it; a new field does not
-([the protocol, section 4.0](../protocol.md#40-the-protocol-version)).
+message, a field whose meaning changes, or a new field a side of an earlier
+version would act wrongly on by ignoring it, raises it; any other new field
+does not ([the protocol, section 4.0](../protocol.md#40-the-protocol-version)).
+0.9.0 speaks protocol 2, for kept rows; the versions a replica says of its
+tables (`Up.versions`) and a JSON column left out when null are read rightly
+by a side that predates them, and raise nothing.
+
+The server stamps each message with the earliest protocol that reads it,
+so a replica of an earlier build waits only for what it cannot read: of
+protocol 2, only a provisioning by adoption, which the server sends to no
+replica whose last upload spoke protocol 1. A replica says the protocol it speaks in
+every upload, which a server of an earlier one waits on: from protocol 1 to
+2, upgrade the server first.
 
 A side that receives a message of a later protocol than its own does not act
 on it: a replica leaves it unacknowledged, and everything behind it waits

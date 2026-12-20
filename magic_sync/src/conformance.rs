@@ -328,6 +328,19 @@ pub async fn settled(pool: sqlx::SqlitePool) -> sqlx::SqlitePool {
 /// the sqlite side, filed by the postgres side's server.
 pub const GOLDEN_UP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/to_server.txt");
 
+/// Where the golden messages of a provisioning by adoption are kept: a
+/// replica provisioned, then suspended, a row renamed, and resumed — the
+/// rows that did not change kept as their keys.
+pub const GOLDEN_KEPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/kept.txt");
+
+/// The items of the golden adoption, by key: `a`, `b` (renamed `b2` while
+/// the replica is suspended) and `c`.
+pub const KEPT_ITEMS: [&str; 3] = [
+    "0192f6a0-0000-7000-8000-000000000a11",
+    "0192f6a0-0000-7000-8000-000000000a12",
+    "0192f6a0-0000-7000-8000-000000000a13",
+];
+
 /// Where the messages no server sends are kept, each one a replica must
 /// take as malformed: acknowledged, nothing applied.
 pub const MALFORMED: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/golden/malformed.txt");
@@ -1352,6 +1365,159 @@ mod server {
         out
     }
 
+    /// The golden adoption: a replica provisioned with three items, which
+    /// says it applied them; suspended, one item renamed meanwhile, and
+    /// resumed. Every message of each step, as `step outcome hex` lines,
+    /// then what each kind of replica then holds.
+    async fn kept_sent(pool: crate::DbPool) -> String {
+        use crate::wire::Identity;
+        let mut conn = pool.acquire().await.unwrap();
+        crate::plan::tests::install(&mut conn).await;
+        sqlx::raw_sql(SCHEMA).execute(&mut *conn).await.unwrap();
+        sqlx::query("UPDATE sync.epoch SET epoch = $1::uuid, secret = '\\x5eed'")
+            .bind(EPOCH)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        crate::envelope::PINNED_NONCES.set(Some(nonce_of(1)));
+        sqlx::query("INSERT INTO fixture.t_replicas VALUES ($1::uuid, true)")
+            .bind(REPLICA)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        drop(conn);
+        let replicas = Replicas::new("fixture.t_replicas", "t_replicas").live("live");
+        let by_key: fn(&Item) -> Identity = |_| Identity::Key;
+        let kept = Kept::default();
+        let server = Server::install(
+            pool.clone(),
+            vec![crate::plan::Audience::new(
+                "test",
+                replicas,
+                vec![Codec::new::<Item, ItemRow>(to_wire, from_wire, None).identity(by_key)],
+            )],
+            kept.clone(),
+            Anyone::new(pool.clone()),
+            Settings {
+                limits: Limits {
+                    rows: 2,
+                    bytes: 1 << 20,
+                },
+                ..Settings::default()
+            },
+        )
+        .await
+        .unwrap();
+        let replica: Uuid = REPLICA.parse().unwrap();
+        let mut out = String::new();
+        let mut snapshots: Vec<String> = Vec::new();
+        for step in ["provision", "adopt"] {
+            if step == "provision" {
+                sqlx::raw_sql(&format!(
+                    "INSERT INTO fixture.items (id, partition_id, name) VALUES \
+                       ('{}', '00000000-0000-0000-0000-000000000000', 'a'), \
+                       ('{}', '00000000-0000-0000-0000-000000000000', 'b'), \
+                       ('{}', '00000000-0000-0000-0000-000000000000', 'c')",
+                    KEPT_ITEMS[0], KEPT_ITEMS[1], KEPT_ITEMS[2]
+                ))
+                .execute(&pool)
+                .await
+                .unwrap();
+            } else {
+                let mut conn = pool.acquire().await.unwrap();
+                let engine = server.engine();
+                engine
+                    .suspend(&mut conn, crate::status::Scope::Replicas(&[replica]))
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE fixture.items SET name = 'b2' WHERE name = 'b'")
+                    .execute(&mut *conn)
+                    .await
+                    .unwrap();
+                engine
+                    .resume(&mut conn, crate::status::Scope::Replicas(&[replica]))
+                    .await
+                    .unwrap();
+            }
+            server.pass_now().await.unwrap();
+            for bytes in std::mem::take(&mut *kept.sent.lock().unwrap()) {
+                let mut message = ToReplica::decode(bytes.as_slice()).unwrap();
+                let (snapshot, outcome) = match &mut message.body {
+                    Some(Body::Down(m)) => (&mut m.snapshot_id, "applied"),
+                    Some(Body::EndSnapshot(m)) => (&mut m.snapshot_id, "ended"),
+                    _ => panic!("{step}: a snapshot's messages only"),
+                };
+                let at = snapshots
+                    .iter()
+                    .position(|s| s == snapshot)
+                    .unwrap_or_else(|| {
+                        snapshots.push(snapshot.clone());
+                        snapshots.len() - 1
+                    });
+                *snapshot = format!("0192f6a0-0000-7000-8000-{:012x}", 0x6000 + at);
+                out.push_str(&format!(
+                    "{step} {outcome} {}\n",
+                    hex(&message.encode_to_vec())
+                ));
+            }
+            if step == "provision" {
+                let last: i64 = sqlx::query_scalar(
+                    "SELECT last_sequence FROM sync.chains WHERE replica_id = $1",
+                )
+                .bind(replica)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let applied =
+                    crate::testkit::confirmation(&pool, replica, u64::try_from(last).unwrap())
+                        .await;
+                server
+                    .receive(replica, &applied.encode_to_vec())
+                    .await
+                    .unwrap();
+            }
+        }
+        let [a, b, c] = KEPT_ITEMS;
+        for (case, holds) in [
+            (
+                "holds",
+                r#"{"items":["a","b2","c"],"rejected":[]}"#.to_owned(),
+            ),
+            (
+                "lacks",
+                format!(r#"{{"items":["a","b2"],"rejected":["items {c}"]}}"#),
+            ),
+            (
+                "adopting",
+                format!(r#"{{"items":["{a} kept","{b} b2","{c} kept"],"rejected":[]}}"#),
+            ),
+        ] {
+            out.push_str(&format!("holds {case} {holds}\n"));
+        }
+        out
+    }
+
+    /// The golden adoption is what this build's server sends: regenerated
+    /// here, it is the one checked in, which the sqlite side's suite and the
+    /// protocol's model apply. `MAGIC_SYNC_BLESS=1` writes it anew.
+    #[sqlx::test(migrations = false)]
+    async fn the_golden_adoption_is_what_the_server_sends(pool: crate::DbPool) {
+        let header = "# A provisioning by adoption, as the server sends one replica: `step outcome\n\
+                      # hex` per message. At `provision`, three items, a, b and c, sent whole,\n\
+                      # and the replica says it applied them; at `adopt`, it is suspended, b is\n\
+                      # renamed b2, and it is resumed: b2 is sent whole, a and c kept, as their\n\
+                      # keys, in a message of protocol 2. Then `holds case json`, what a replica\n\
+                      # holds after both steps — its items' names and its rejections as `table\n\
+                      # key`: `holds`, one that applied the provisioning; `lacks`, one that lost c\n\
+                      # between the steps, which it rejects, not held; `adopting`, one that applies\n\
+                      # through another system's services and adopts what that system has\n\
+                      # (Appendix B), given only the `adopt` step — each row as its key and\n\
+                      # `kept`, adopted by its identity, or its name.\n\
+                      # Generated by conformance::server; applied by the replica conformance suite\n\
+                      # and the protocol's model.\n";
+        matches_golden(GOLDEN_KEPT, &format!("{header}{}", kept_sent(pool).await));
+    }
+
     /// `message` with a field this build does not know added to it, and to
     /// its body.
     fn with_unknown_fields(message: &ToReplica) -> Vec<u8> {
@@ -1782,6 +1948,7 @@ mod server {
                 deletes: Vec::new(),
                 restated: false,
                 recorded: Vec::new(),
+                kept: Vec::new(),
             }],
             ..up(0x0192_f6a0_0000_7002)
         };
@@ -1847,6 +2014,7 @@ mod server {
                 deletes: Vec::new(),
                 restated: false,
                 recorded: Vec::new(),
+                kept: Vec::new(),
             }],
             ..up(number)
         };
@@ -1870,6 +2038,7 @@ mod server {
                 deletes: Vec::new(),
                 restated,
                 recorded: Vec::new(),
+                kept: Vec::new(),
             }],
             ..up(number)
         };

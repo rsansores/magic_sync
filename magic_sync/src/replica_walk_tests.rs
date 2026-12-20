@@ -1775,7 +1775,7 @@ async fn walk(pool: SqlitePool, seed: u64) -> (i64, i64) {
             29 => {
                 if let Some(bytes) = server.queue.front() {
                     let mut later = ToReplica::decode(bytes.as_slice()).unwrap();
-                    later.protocol += 1;
+                    later.protocol = crate::envelope::PROTOCOL + 1;
                     let later = later.encode_to_vec();
                     pins(&node.pool, &host.edits, &mut model).await;
                     assert_eq!(model.receive(&later, &RULES), model::Received::Waits);

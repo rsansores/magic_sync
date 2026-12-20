@@ -1521,6 +1521,7 @@ async fn apply<P: Sync + 'static>(
             break;
         }
     }
+    kept(conn, codecs, &message.tables, naming, by).await?;
     for (table, keys) in &foreign {
         let why = if codec_of(codecs, table).is_some() {
             "a table the server does not send"
@@ -1565,6 +1566,73 @@ async fn apply<P: Sync + 'static>(
         return Err(Stop::Culprits(culprits));
     }
     Ok(taken)
+}
+
+/// Why a row a snapshot by adoption keeps is rejected by a replica that does
+/// not hold it as the server sent it.
+#[cfg(feature = "sqlite")]
+pub(crate) const NOT_HELD: &str = "not held";
+
+/// The rows `tables` keep as the replica has them — a snapshot by
+/// adoption's (4.2): each it holds live, and has no rejection of, stays as
+/// it is, and is named; any other it does not hold as the server sent it,
+/// and is rejected ([`NOT_HELD`]) for the server to send whole — but a row
+/// of its own it [`deleted`], held back, as it would be sent whole. A
+/// rejected one is named all the same, so what the replica has of it is not
+/// swept.
+#[cfg(feature = "sqlite")]
+async fn kept<P: Sync + 'static>(
+    conn: &mut Conn,
+    codecs: &[Codec<P>],
+    tables: &[Table],
+    naming: bool,
+    by: &By,
+) -> Result<(), Stop> {
+    for table in tables.iter().filter(|t| !t.kept.is_empty()) {
+        let Some(codec) = codec_of(codecs, &table.table).filter(|c| c.sent_down()) else {
+            continue;
+        };
+        let wire: Vec<envelope::Key> = table
+            .kept
+            .iter()
+            .map(|k| k.key.clone().unwrap_or_default())
+            .collect();
+        let keys = keys_of(codec, &wire);
+        let live: HashSet<Key> = codec.live(conn, &keys).await?.into_iter().collect();
+        let rejected: HashSet<String> = sqlx::query_scalar(
+            "SELECT row_key FROM sync_rejections WHERE table_name = $1 \
+               AND row_key IN (SELECT value FROM json_each($2))",
+        )
+        .bind(&table.table)
+        .bind(json(&keys.iter().map(key_text).collect::<Vec<_>>()))
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+        let (held, lacking): (Vec<Key>, Vec<Key>) = keys
+            .into_iter()
+            .partition(|key| live.contains(key) && !rejected.contains(&key_text(key)));
+        if naming {
+            named(
+                conn,
+                &table.table,
+                &held.iter().map(key_text).collect::<Vec<_>>(),
+            )
+            .await?;
+        }
+        // One of its own it deleted, the delete not filed yet, it holds
+        // back, as it would the row sent whole: nothing is at fault.
+        let beside: Vec<Option<Key>> = lacking.iter().cloned().map(Some).collect();
+        let deleted = deleted(conn, codec, &beside).await?;
+        let held_back: Vec<String> = deleted.iter().map(key_text).collect();
+        if !held_back.is_empty() {
+            reject(conn, codec.table.name, &held_back, HELD_BACK, true, by).await?;
+        }
+        for key in lacking.iter().filter(|key| !deleted.contains(*key)) {
+            refuse(conn, codec, Some(key), NOT_HELD, naming, by).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Why a row of its own the replica deleted is not taken while the server
@@ -1711,7 +1779,12 @@ fn foreign_rows<'a, P: Sync + 'static>(
 /// table's — what no server sends is logged, not kept.
 #[cfg(feature = "sqlite")]
 fn foreign_keys(table: &Table) -> Vec<String> {
-    let keys: Vec<String> = table.keys.iter().map(|k| k.parts.join("|")).collect();
+    let keys: Vec<String> = table
+        .keys
+        .iter()
+        .chain(table.kept.iter().filter_map(|k| k.key.as_ref()))
+        .map(|k| k.parts.join("|"))
+        .collect();
     if table.table.len() > TEXT_CAP || keys.iter().any(|k| k.len() > TEXT_CAP) {
         tracing::error!(
             "sync: rows of a table named or keyed longer than {TEXT_CAP} bytes — not kept"

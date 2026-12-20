@@ -215,6 +215,7 @@ fn upserts(table: &str, rows: Vec<(WireKey, Vec<u8>)>) -> Table {
         keys,
         restated: false,
         recorded: Vec::new(),
+        kept: Vec::new(),
     }
 }
 
@@ -622,6 +623,63 @@ async fn a_device_holds_what_the_golden_messages_of_two_audiences_say(pool: Sqli
 #[sqlx::test(migrations = false)]
 async fn the_erp_holds_what_the_golden_messages_of_two_audiences_say(pool: SqlitePool) {
     follow_audience(pool, "erp").await;
+}
+
+/// The golden adoption, as a replica that applied the provisioning takes it
+/// — having lost item c between the steps, when `lose` — holds what the file
+/// says: every row kept stays as it is, and is not swept; one it does not
+/// hold it rejects, not held, and holds nothing of. Every message delivered
+/// twice changes nothing the second time.
+async fn follow_kept(pool: SqlitePool, lose: bool) {
+    use crate::conformance::{golden, holds, GOLDEN_KEPT};
+    let w = golden_replica(pool).await;
+    let text = std::fs::read_to_string(GOLDEN_KEPT).expect("the golden adoption");
+    let messages = golden(&text);
+    for step in ["provision", "adopt"] {
+        if step == "adopt" && lose {
+            // Lost as a restore from an older copy loses it: behind the
+            // engine's back.
+            for sql in [
+                "DROP TRIGGER sync_refuse_items_delete",
+                "DELETE FROM items WHERE name = 'c'",
+            ] {
+                w.exec(sql).await.unwrap();
+            }
+        }
+        for (_, expected, bytes) in messages.iter().filter(|(s, _, _)| s == step) {
+            let got = w.receive(bytes).await;
+            assert_eq!(outcome(&got), expected, "{step}: {got:?}");
+            assert!(
+                matches!(w.receive(bytes).await, Received::AlreadyApplied),
+                "{step}, delivered again"
+            );
+        }
+    }
+    let held = serde_json::json!({
+        "items": w.texts("SELECT name FROM items WHERE retired_at IS NULL ORDER BY name").await,
+        "rejected": w.rejected().await,
+    });
+    let case = if lose { "lacks" } else { "holds" };
+    let expected = holds(&text)
+        .into_iter()
+        .find(|(c, _)| c == case)
+        .expect("what it holds")
+        .1;
+    assert_eq!(held, expected, "{case}");
+}
+
+/// A replica that holds every row a snapshot by adoption keeps keeps them,
+/// and takes the one sent whole.
+#[sqlx::test(migrations = false)]
+async fn a_replica_keeps_the_rows_an_adoption_keeps(pool: SqlitePool) {
+    follow_kept(pool, false).await;
+}
+
+/// A replica that lacks a row a snapshot by adoption keeps rejects it, not
+/// held, for the server to send whole.
+#[sqlx::test(migrations = false)]
+async fn a_replica_rejects_a_kept_row_it_does_not_hold(pool: SqlitePool) {
+    follow_kept(pool, true).await;
 }
 
 /// What a replica made of a message, as the corpora name it.
@@ -1083,13 +1141,16 @@ async fn an_epoch_or_snapshot_no_server_would_name_is_malformed_and_short(pool: 
 #[sqlx::test(migrations = false)]
 async fn a_body_this_build_does_not_know_waits_only_in_a_later_protocol(pool: SqlitePool) {
     let w = world(pool).await;
-    // protocol = 1, then field 9 (a body a later build might send).
-    let unknown = |protocol: u8| vec![0x08, protocol, 0x4a, 0x02, 0x08, 0x01];
-    let ours = w.receive(&unknown(1)).await;
-    assert!(matches!(ours, Received::Malformed(_)), "{ours:?}");
-    let later = w.replica.receive(&unknown(2)).await;
+    // A protocol, then field 9 (a body a later build might send).
+    let unknown = |protocol: u32| vec![0x08, protocol as u8, 0x4a, 0x02, 0x08, 0x01];
+    for ours in 1..=envelope::PROTOCOL {
+        let ours = w.receive(&unknown(ours)).await;
+        assert!(matches!(ours, Received::Malformed(_)), "{ours:?}");
+    }
+    let later = w.replica.receive(&unknown(envelope::PROTOCOL + 1)).await;
     assert!(
-        matches!(later, Err(ref e @ Error::Protocol { theirs: 2, .. }) if e.is_transient()),
+        matches!(later, Err(ref e @ Error::Protocol { theirs, .. })
+                 if theirs == envelope::PROTOCOL + 1 && e.is_transient()),
         "{later:?}"
     );
     assert!(matches!(
@@ -3203,6 +3264,47 @@ fn cart_of(replica_id: Uuid, id: Uuid, at: i64) -> (WireKey, Vec<u8>) {
         at,
     };
     (key(&[&replica_id.to_string(), &id.to_string()]), json(&row))
+}
+
+/// A row of its own the replica deleted, its delete not filed yet, that a
+/// snapshot by adoption keeps is held back, as the row sent whole would be:
+/// no fault, no alarm — not rejected as one it does not hold.
+#[sqlx::test(migrations = false)]
+async fn a_kept_row_the_replica_deleted_is_held_back(pool: SqlitePool) {
+    let w = world_of(
+        pool,
+        &format!("{TABLES}{CARTS}"),
+        Settings::default(),
+        with_carts(),
+    )
+    .await;
+    let id = Uuid::now_v7();
+    w.receive(&down(
+        1,
+        "",
+        vec![upserts("carts", vec![cart_of(w.me, id, 1)])],
+    ))
+    .await;
+    assert!(w.up(0, false).await.is_some(), "what was applied");
+    w.exec(&format!("DELETE FROM carts WHERE id = x'{}'", id.simple()))
+        .await
+        .unwrap();
+    let kept = Table {
+        table: "carts".to_owned(),
+        kept: vec![envelope::Kept {
+            key: Some(key(&[&w.me.to_string(), &id.to_string()])),
+            identity: Vec::new(),
+        }],
+        ..Table::default()
+    };
+    w.receive(&begin(2, "adopted", vec![kept])).await;
+    w.receive(&end(3, "adopted", &["carts"])).await;
+    let up = w.up(0, false).await.expect("the delete");
+    assert!(
+        matches!(up.rejected.as_slice(), [r] if r.held_back),
+        "{:?}",
+        up.rejected
+    );
 }
 
 /// A row the replica deleted of its own, in a two-way table, is not taken

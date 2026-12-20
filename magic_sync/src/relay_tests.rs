@@ -124,9 +124,14 @@ impl Transport for Fake {
 /// What a message carries, as a replica reads it.
 fn body(bytes: &[u8]) -> Body {
     let message = envelope::ToReplica::decode(bytes).expect("a message");
-    assert_eq!(message.protocol, envelope::PROTOCOL);
+    let body = message.body.clone().expect("a body");
+    assert_eq!(
+        message.protocol,
+        body.protocol(),
+        "the earliest that reads it"
+    );
     assert_eq!(message.encode_to_vec(), bytes, "as the message encodes");
-    message.body.expect("a body")
+    body
 }
 
 impl Fake {
@@ -2997,6 +3002,7 @@ fn edit(partition: Uuid, id: Uuid, title: &str, seen: i32) -> envelope::Up {
             deletes: Vec::new(),
             restated: false,
             recorded: Vec::new(),
+            kept: Vec::new(),
         }],
         protocol: envelope::PROTOCOL,
         ..envelope::Up::default()

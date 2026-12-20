@@ -381,10 +381,17 @@ notes are planned for it, and whether they are kept for it
 A pending or suspended replica keeps, past the prune, every note of its
 partition — or of none — written after its mark, done or not (but a
 provisioning, or a retry of what was set aside), and a suspended one every
-such note not planned by then, as no pass plans for it since: a pass and a
-change of lifecycle take turns, so a note planned before the suspension was
-planned for it too. The prune skips them, and nothing else lets go of them
-but the replica sent to again, or forgotten. There is no time limit and no cap; `Engine::retention` says
+such note not planned by then, as no pass plans for it since; and every
+provisioning noted for the replica itself. Whether a note was planned
+before the suspension is told by the passes, not the clock: every statement
+that marks notes done — what a pass planned, a refresh or a rebase that
+ended, the changes nobody is owed, what nothing plans any more — draws a
+number from the notes' sequence and marks them with it
+(`sync.notes.done_by`), and a pass and a change of lifecycle take turns, so
+a pass that planned a note before the suspension — for that replica too —
+drew no more than the mark's `noted`, and one after drew past it. The prune
+skips them, and nothing else lets go of them but the replica sent to again,
+or forgotten. There is no time limit and no cap; `Engine::retention` says
 what each keeps, and how fast it grows.
 
 A **mark** (`sync.marks`) is `pg_current_snapshot()` with the last number
@@ -413,6 +420,43 @@ waits for a prune under way and judges what it did, and a prune finding a
 hold under way prunes nothing this time. Besides, a hold refuses a mark
 taken longer ago than `prune_after`, and one taken in a cluster the database
 has left.
+
+**Provisioning by adoption.** A replica made live while held at a mark, or
+resumed from a suspension, has what it should hold as of the mark already,
+and is provisioned **by adoption** from it rather than from scratch
+(`sync.replicas.adopting`, once, by the next pass that provisions it). The
+snapshot reads what the replica should hold as any does, in the pass's
+snapshot, and sends each row one of two ways:
+
+- **kept** — as its key and its identity, in the message's `kept` rows,
+  without loading or encoding more than it fingerprints — when no note of
+  the row, nor of a parent whose columns it copies, is one the replica
+  keeps (changed after the mark, or not planned for it by then); of a
+  replica held at the mark, when what brings the table's rows to replicas
+  other than the rows themselves — its groups, the view routing it, the
+  rows that point at it or that it follows — did not change since either;
+  and, of a replica suspended there, when the engine records it holding the row,
+  confirmed in this epoch, not refused or set aside, at its newest note, and
+  as it encodes it now (its `sent_hash`). The identity is the codec's
+  (`Codec::identity`): the key alone, or what a replica that keeps rows
+  under names of its own knows it by;
+- **whole**, otherwise — a table whose codec has no identity, a row whose
+  identity is `Whole`, a row changed, one the replica is not recorded
+  holding.
+
+The end of the snapshot sweeps what it did not name, and a kept row is
+named. `sync.held` records every row, kept or whole, with its newest note
+and the fingerprint of the row as the server encodes it now: what the
+replica holds, since it did not change. A replica that does not hold a kept
+row rejects it, not held, and the retry of what it refused sends it whole.
+The adoption is let go of with the snapshot written, the mark with it:
+what changed after it went whole. Adopting is a message of protocol 2: a
+replica whose last upload spoke an earlier one is provisioned from scratch,
+and so is one a provisioning was noted for while it waited, or since the
+adoption was decided — its digests, a gap, a declaration changed, an
+operator — whatever asked: a provisioning noted for a replica to be
+adopted is noted beside the adoption's, and two pending make it from
+scratch.
 
 ### 4.7 Bulk loads, and changes nobody is owed
 
@@ -477,11 +521,22 @@ partitions are read only as what the replicas reached hold; none travels
 that did not change. A table broadcast or routed reaches no replica of
 another partition but one that holds its row, and one held only as what
 points at it, none but one that holds it or is sent what points at it. A
-replica the load is held by is provisioned too, until a provisioning by
-adoption from the load's mark exists; a replica held (`held_by`, before it
-is live) or suspended is left as it is, and provisioned when it is sent to.
-Such an adoption must never adopt, from a mark before a load, a replica the
-load is not held by: what the load wrote has no notes.
+replica the load is held by, running, is provisioned too, from scratch; a
+replica held (`held_by`, before it is live) or suspended is left as it is,
+and provisioned by adoption when it is sent to. A load is finished by a
+transaction of its own (`sync.bulk_loads.finished_xact`) and settled by a
+pass that draws a number from the notes' sequence (`settled_by`), as a pass
+does for the notes it plans: a replica adopted from a mark, that the load
+is not held by, and whose mark does not both see the finish committed and
+number the settle no later than its `noted`, may lack what the load wrote —
+a pass and a suspension take turns, and a load settled before a suspension
+provisioned the replica again or noted what it was owed, which it retains.
+Of such a load, every row of the load's partition of a table it wrote goes
+whole, and so does, for a replica held at its mark, every row of a table
+whose reach runs through one it wrote, or of a grouped table whose groups
+it wrote; a refresh of the rows of a load's partition retained for a
+suspended replica sends those rows whole too. The prune keeps a load while
+a replica waits at a mark it may be lacked at.
 
 In the same transaction, before its batch, the relay marks done the oldest
 changes pending — as many as a batch — of rows of a partition with no

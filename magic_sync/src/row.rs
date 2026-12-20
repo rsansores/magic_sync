@@ -1194,12 +1194,27 @@ async fn one_by_one<'k>(
 /// The keys of `keys` the table holds, retired or not.
 #[cfg(feature = "sqlite")]
 pub(crate) async fn key_select<R: Row>(exec: &mut Conn, keys: &[Key]) -> Result<Vec<Key>, Error> {
+    keys_among::<R>(exec, keys, false).await
+}
+
+/// The keys of `keys` the table holds live: not retired.
+#[cfg(feature = "sqlite")]
+pub(crate) async fn live_select<R: Row>(exec: &mut Conn, keys: &[Key]) -> Result<Vec<Key>, Error> {
+    keys_among::<R>(exec, keys, true).await
+}
+
+/// The keys of `keys` the table holds — `live` ones only, or retired too.
+#[cfg(feature = "sqlite")]
+async fn keys_among<R: Row>(exec: &mut Conn, keys: &[Key], live: bool) -> Result<Vec<Key>, Error> {
     let kinds = key_kinds::<R>();
     let mut out = Vec::new();
     for chunk in keys.chunks(keys_per_statement::<R>()) {
         let mut qb =
             sqlx::QueryBuilder::new(format!("SELECT {} FROM {}", listed(R::KEY), R::QUALIFIED));
         key_filter::<R>(&mut qb, chunk);
+        if let Some(retired) = R::RETIRED.filter(|_| live) {
+            qb.push(format!(" AND {} IS NULL", ident(retired)));
+        }
         for row in qb.build().fetch_all(&mut *exec).await? {
             out.push(key_of_row(&row, &kinds, 0)?);
         }

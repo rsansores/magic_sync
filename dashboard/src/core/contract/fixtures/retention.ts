@@ -9,8 +9,8 @@ export default {
     {
       "alarm": true,
       "audience": "test",
-      "bytes": 136,
-      "bytes_last_day": 136,
+      "bytes": 144,
+      "bytes_last_day": 144,
       "lifecycle": "suspended",
       "mark": 2,
       "marked_at": "2026-01-01T00:00:00.123456Z",
@@ -23,8 +23,8 @@ export default {
     {
       "alarm": true,
       "audience": "test",
-      "bytes": 136,
-      "bytes_last_day": 136,
+      "bytes": 144,
+      "bytes_last_day": 144,
       "lifecycle": "pending",
       "mark": 1,
       "marked_at": "2026-01-01T00:00:00.123456Z",

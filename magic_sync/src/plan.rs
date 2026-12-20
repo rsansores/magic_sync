@@ -379,6 +379,10 @@ pub(crate) struct Delta {
     /// Rows that cannot go to a replica, and why: never sent it, and taken
     /// back where it holds them, with whatever points at them.
     pub(crate) blocked: BTreeMap<(Uuid, usize, String), String>,
+    /// Of the replicas provisioned, those provisioned by adoption: from the
+    /// mark they have their partition as of, `true` when what the engine
+    /// records them holding is what they hold — they were suspended there.
+    pub(crate) adopting: BTreeMap<Uuid, bool>,
 }
 
 /// What a batch asks about: the tables with rows changed, members moved and
@@ -450,6 +454,10 @@ pub(crate) struct Encoded {
     pub(crate) failed: BTreeMap<String, String>,
     /// Of those that cannot go, the ones not in the snapshot.
     pub(crate) absent: BTreeSet<String>,
+    /// Of the rows, those a replica may keep by an identity, with it
+    /// ([`crate::wire::Identity`]): empty for the key alone. A row not here
+    /// goes whole.
+    pub(crate) identities: BTreeMap<String, Vec<u8>>,
 }
 
 /// A row the engine could not send a replica, and why.
@@ -498,6 +506,7 @@ const MIGRATIONS: [&str; crate::SERVER_SCHEMA_VERSION as usize] = [
     include_str!("../sql/postgres/8.sql"),
     include_str!("../sql/postgres/9.sql"),
     include_str!("../sql/postgres/10.sql"),
+    include_str!("../sql/postgres/11.sql"),
 ];
 
 /// The engine's step to `version` of its schema on the server, as one SQL
@@ -1943,7 +1952,7 @@ impl Engine {
                   undeclared AS (DELETE FROM sync.audiences WHERE name <> ALL($1)), \
                   legacy AS (UPDATE sync.version SET declared = NULL WHERE declared IS NOT NULL) \
              UPDATE sync.replicas r SET live = false, partition_id = NULL, \
-                    lifecycle = 'forgotten', mark = NULL, \
+                    lifecycle = 'forgotten', mark = NULL, adopting = NULL, \
                     lifecycle_at = CASE WHEN r.lifecycle = 'forgotten' THEN r.lifecycle_at \
                                         ELSE now() END, {} \
                FROM gone g WHERE r.replica_id = g.replica_id",
@@ -1955,9 +1964,9 @@ impl Engine {
         // A change of a table no audience notes any more — no longer
         // declared, or of an audience gone — is done: nothing plans it.
         sqlx::query(&format!(
-            "UPDATE sync.notes SET done_at = {} \
+            "UPDATE sync.notes SET {} \
                   WHERE done_at IS NULL AND kind IN ('row', 'retry') AND relation <> ALL($1)",
-            crate::lifecycle::DONE_AT
+            crate::lifecycle::DONE
         ))
         .bind(self.noted_tables())
         .execute(&mut *conn)
@@ -1965,9 +1974,9 @@ impl Engine {
         // And so is a change of a table no view routing a table reads any
         // more.
         sqlx::query(&format!(
-            "UPDATE sync.notes SET done_at = {} \
+            "UPDATE sync.notes SET {} \
                   WHERE done_at IS NULL AND kind = 'rerouted' AND relation <> ALL($1)",
-            crate::lifecycle::DONE_AT
+            crate::lifecycle::DONE
         ))
         .bind(self.routed_tables())
         .execute(&mut *conn)
@@ -1979,12 +1988,13 @@ impl Engine {
             .iter()
             .flat_map(|a| a.plans.iter().map(move |p| (a.name, p.table)))
             .unzip();
-        sqlx::query(
-            "UPDATE sync.notes n SET done_at = now() \
+        sqlx::query(&format!(
+            "UPDATE sync.notes n SET {} \
               WHERE n.done_at IS NULL AND n.kind IN ('refresh', 'rebase', 'reruled') \
                 AND NOT EXISTS (SELECT 1 FROM unnest($1::text[], $2::text[]) AS d(a, t) \
                                  WHERE d.a = n.audience AND d.t = n.relation)",
-        )
+            crate::lifecycle::DONE
+        ))
         .bind(&audiences)
         .bind(&tables)
         .execute(&mut *conn)
@@ -2074,12 +2084,13 @@ impl Engine {
                                 OR a.misread AND EXISTS (SELECT 1 FROM sync.held h \
                                             WHERE h.replica_id = c.r AND h.relation = c.t \
                                               AND h.lagged IS NULL AND NOT {REFUSED})), \
-                      ended AS (UPDATE sync.notes n SET done_at = now() FROM c \
+                      ended AS (UPDATE sync.notes n SET {done} FROM c \
                                  WHERE n.kind = 'refresh' AND n.replica_id = c.r \
                                    AND n.relation = c.t AND n.rows_of IS NULL \
                                    AND n.done_at IS NULL) \
                  INSERT INTO sync.notes (kind, relation, audience, replica_id) \
-                 SELECT 'refresh', c.t, $3, c.r FROM c"
+                 SELECT 'refresh', c.t, $3, c.r FROM c",
+                done = crate::lifecycle::DONE
             ))
             .bind(&caught.0)
             .bind(&caught.1)
@@ -3016,10 +3027,16 @@ impl Planner {
                 ident(column)
             )
         });
-        // A replica held at a mark that arrives in its partition is where a
-        // provisioning by adoption from the mark takes the place of the one
-        // from scratch, once the protocol carries it; until then, its mark
-        // is let go of with the rest.
+        // A replica held at a mark that arrives in the partition, and the
+        // audience, it was held in is provisioned by adoption from the mark
+        // — unless it last spoke a protocol that cannot read one, or a
+        // provisioning was noted for it since — and keeps the mark until
+        // then. Any other lets go of it.
+        let adopts = format!(
+            "r.lifecycle = 'pending' AND r.partition_id IS NOT DISTINCT FROM EXCLUDED.partition_id \
+             AND r.audience IS NOT DISTINCT FROM EXCLUDED.audience AND {}",
+            crate::lifecycle::adoptable("r")
+        );
         let claimed: i64 = sqlx::query_scalar(&format!(
             "WITH now AS (SELECT s.id, s.partition FROM {} \
                            WHERE NOT EXISTS (SELECT 1 FROM sync.replicas o \
@@ -3048,14 +3065,17 @@ impl Planner {
                       SELECT id, true, partition, {name}, 'active' FROM arrived \
                       ON CONFLICT (replica_id) DO UPDATE SET live = true, \
                         partition_id = EXCLUDED.partition_id, audience = EXCLUDED.audience, \
-                        lifecycle = 'active', mark = NULL, lifecycle_at = now()), \
+                        lifecycle = 'active', lifecycle_at = now(), \
+                        mark = CASE WHEN {adopts} THEN r.mark END, \
+                        adopting = CASE WHEN {adopts} THEN 'mark' END), \
              released AS (UPDATE sync.replicas r SET live = false, partition_id = NULL, \
-                            lifecycle = 'forgotten', mark = NULL, \
+                            lifecycle = 'forgotten', mark = NULL, adopting = NULL, \
                             lifecycle_at = CASE WHEN r.lifecycle = 'forgotten' THEN r.lifecycle_at \
                                                 ELSE now() END, {} \
                            FROM gone g WHERE r.replica_id = g.replica_id), \
              vanished AS (UPDATE sync.replicas r SET partition_id = NULL, \
-                            lifecycle = 'forgotten', mark = NULL, lifecycle_at = now() \
+                            lifecycle = 'forgotten', mark = NULL, adopting = NULL, \
+                            lifecycle_at = now() \
                            WHERE r.lifecycle = 'pending' AND r.audience = {name} \
                              AND r.replica_id NOT IN (SELECT id FROM arrived) \
                              AND NOT EXISTS (SELECT 1 FROM {} x WHERE x.id = r.replica_id{placed})) \
@@ -3157,12 +3177,13 @@ impl Planner {
                 // with what an earlier build wrote. A refresh under way stays
                 // one — the rows it has not gone past are still to be sent —
                 // whatever this deploy changed.
-                let under_way: Vec<String> = sqlx::query_scalar(
-                    "UPDATE sync.notes SET done_at = now() \
+                let under_way: Vec<String> = sqlx::query_scalar(&format!(
+                    "UPDATE sync.notes SET {} \
                       WHERE kind IN ('refresh', 'rebase') AND relation = $1 AND audience = $2 \
                         AND replica_id IS NULL AND done_at IS NULL \
                      RETURNING kind",
-                )
+                    crate::lifecycle::DONE
+                ))
                 .bind(table)
                 .bind(self.name)
                 .fetch_all(&mut *conn)
@@ -3642,6 +3663,16 @@ impl Planner {
             self.replicas_sql()
         ))
         .bind(&provisioned)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+        delta.adopting = sqlx::query_as::<_, (Uuid, bool)>(&format!(
+            "SELECT r.replica_id, r.adopting = 'held' FROM sync.replicas r \
+              WHERE r.replica_id = ANY($1) AND {}",
+            adopted("r")
+        ))
+        .bind(delta.snapshots.iter().copied().collect::<Vec<_>>())
         .fetch_all(&mut *conn)
         .await?
         .into_iter()
@@ -5271,9 +5302,21 @@ impl Planner {
             .iter()
             .map(|k| parse_key(&plan.key, k))
             .collect::<Result<_, _>>()?;
-        let loaded = codec.load(conn, &parsed).await?;
+        let mut loaded = codec.load(conn, &parsed).await?;
         let mut out = Encoded::default();
         for (key, bytes) in loaded.rows {
+            match loaded.identities.remove(&key) {
+                Some(crate::wire::Identity::Key) => {
+                    out.identities.insert(key_text(&key), Vec::new());
+                }
+                // One no message could carry goes whole, as a row does
+                // that fits one.
+                Some(crate::wire::Identity::Columns(identity)) if identity.len() <= largest_row => {
+                    out.identities.insert(key_text(&key), identity);
+                }
+                Some(crate::wire::Identity::Columns(_)) => {}
+                Some(crate::wire::Identity::Whole) | None => {}
+            }
             let key = key_text(&key);
             if bytes.len() > largest_row {
                 let why = format!(
@@ -5371,6 +5414,244 @@ impl Planner {
     pub(crate) async fn unrefreshed(&self, conn: &mut Conn) -> Result<(), Error> {
         sqlx::Executor::execute(&mut *conn, "DELETE FROM sync_refreshed").await?;
         Ok(())
+    }
+
+    /// Records, for each of `replicas` provisioned by adoption from its
+    /// suspension's mark, what the engine records it holding that it holds
+    /// as the engine sent it — confirmed in this epoch, not refused, not set
+    /// aside, of no change since, and not lagged: one read under another
+    /// mapping than the one declared, or with what it was sent before it
+    /// said one and misread since, is still to go again — with its
+    /// fingerprint: read before a
+    /// snapshot lets go of what it held, for [`Planner::unchanged`].
+    pub(crate) async fn adopt_held(&self, conn: &mut Conn, replicas: &[Uuid]) -> Result<(), Error> {
+        sqlx::Executor::execute(
+            &mut *conn,
+            "CREATE TEMP TABLE IF NOT EXISTS sync_adopt_held ( \
+               replica_id UUID, relation TEXT, row_key TEXT, sent_hash BIGINT, \
+               PRIMARY KEY (replica_id, relation, row_key)) ON COMMIT DELETE ROWS; \
+             DELETE FROM sync_adopt_held",
+        )
+        .await?;
+        if replicas.is_empty() {
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO sync_adopt_held \
+             SELECT h.replica_id, h.relation, h.row_key, h.sent_hash FROM sync.held h \
+               JOIN sync.replicas r USING (replica_id) CROSS JOIN sync.epoch e \
+              WHERE h.replica_id = ANY($1) \
+                AND NOT coalesce(h.refused >= h.sequence, false) \
+                AND NOT coalesce(h.lagged, (SELECT a.misread FROM sync.accepted a \
+                                             WHERE a.replica_id = h.replica_id \
+                                               AND a.relation = h.relation), false) \
+                AND r.applied_epoch = e.epoch AND h.sequence <= r.applied_sequence \
+                AND NOT EXISTS (SELECT 1 FROM sync.quarantine q WHERE q.replica_id = h.replica_id \
+                                   AND q.relation = h.relation AND q.row_key = h.row_key) \
+                AND NOT EXISTS (SELECT 1 FROM sync.notes n WHERE n.kind = 'row' \
+                                   AND n.relation = h.relation AND n.row_key = h.row_key \
+                                   AND n.id > h.noted)",
+        )
+        .bind(replicas)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// Of `keys` of table `i`, each for the replica beside it in
+    /// `replicas` — one provisioned by adoption — the rows it may keep as it
+    /// has them: no note of the row, nor of a parent whose columns it
+    /// copies, that the replica retains ([`crate::lifecycle::retains`]) —
+    /// changed after its mark, or not planned for it by then — nor a bulk
+    /// load it may lack ([`crate::lifecycle::unseen`]) wrote of the table in
+    /// the row's partition, unnoted; and, of one suspended there, a row the
+    /// engine records it holding ([`Planner::adopt_held`]), of which no
+    /// refresh for it of the rows of a load's partition is retained. A
+    /// table written otherwise since — a refresh retained — goes whole to
+    /// one held at the mark, and so does a row the engine has no
+    /// fingerprint of to one suspended: nothing else tells what it holds is
+    /// what the table encodes now. Each
+    /// with the fingerprint the engine records of what it holds: `None`
+    /// when it records none.
+    pub(crate) async fn unchanged(
+        &self,
+        conn: &mut Conn,
+        i: usize,
+        replicas: &[Uuid],
+        keys: &[String],
+    ) -> Result<HashMap<(Uuid, String), Option<i64>>, Error> {
+        if keys.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let plan = &self.plans[i];
+        let retains = crate::lifecycle::retains("n", "r", "m");
+        let unseen = crate::lifecycle::unseen("b", "r", "m");
+        // A replica held at a mark has the rows of the table it should have
+        // held then: of a table that reaches replicas through other rows —
+        // groups, a view, the rows that point at it or that it follows — or
+        // whose rule changed, one that came into its reach since without a
+        // change of its own is one it may never have had. Once the table's
+        // reach changed after the mark — noted, or written by a bulk load
+        // it may lack — it goes whole to that replica: a load's group
+        // inserts are recorded as the group table's.
+        let mut reach = Vec::new();
+        let mut seen = BTreeSet::new();
+        self.reach(i, &mut seen, &mut reach);
+        let mut through: Vec<&str> = Vec::new();
+        for j in &seen {
+            let other = &self.plans[*j];
+            if *j != i {
+                through.push(other.table);
+            }
+            if let (Route::Grouped { .. }, Some(group)) = (&other.route, &other.group) {
+                through.push(&group.members.name);
+                through.push(&group.assigned.name);
+            }
+        }
+        let mut replicas = replicas.to_vec();
+        let mut keys = keys.to_vec();
+        let moved: BTreeSet<Uuid> = sqlx::query_scalar::<_, Uuid>(&format!(
+            "SELECT r.replica_id FROM sync.replicas r JOIN sync.marks m ON m.id = r.mark \
+              WHERE r.replica_id = ANY($1) \
+                AND r.adopting = 'mark' \
+                AND (EXISTS (SELECT 1 FROM sync.notes n WHERE ({}) AND {retains}) \
+                     OR EXISTS (SELECT 1 FROM sync.bulk_loads b \
+                                  JOIN sync.bulk_tables bt ON bt.load_id = b.id \
+                                 WHERE bt.relation = ANY($2) AND {unseen}))",
+            reach.join(" OR ")
+        ))
+        .bind(&replicas)
+        .bind(&through)
+        .fetch_all(&mut *conn)
+        .await?
+        .into_iter()
+        .collect();
+        if !moved.is_empty() {
+            (replicas, keys) = replicas
+                .into_iter()
+                .zip(keys)
+                .filter(|(replica, _)| !moved.contains(replica))
+                .unzip();
+        }
+        let mut parents = String::new();
+        for dependency in &plan.depends {
+            let key = dependency
+                .columns
+                .iter()
+                .map(|c| format!("(to_jsonb(t.{}) #>> '{{}}')", ident(c)))
+                .collect::<Vec<_>>()
+                .join(" || '|' || ");
+            parents.push_str(&format!(
+                " AND NOT EXISTS (SELECT 1 FROM {} t JOIN sync.notes n ON n.kind = 'row' \
+                                   AND n.relation = {} AND n.row_key = {key} \
+                                  WHERE {} AND {retains})",
+                plan.relation.sql(),
+                literal(&dependency.parent.name),
+                self.row_is(i, "k.row_key"),
+            ));
+        }
+        // What a load wrote unnoted is of its partition: a table that has
+        // lost the column since is taken whole, as a refresh of the rows of
+        // a load's partition takes it.
+        let loaded = self
+            .in_partition(i, "k.row_key", "b.partition_id")
+            .unwrap_or_else(|| "true".to_owned());
+        let refreshed = self
+            .in_partition(i, "k.row_key", "n.rows_of")
+            .unwrap_or_else(|| "true".to_owned());
+        let rows: Vec<(Uuid, String, Option<i64>)> = sqlx::query_as(&format!(
+            "SELECT k.replica_id, k.row_key, a.sent_hash \
+               FROM unnest($1::uuid[], $2::text[]) AS k(replica_id, row_key) \
+               JOIN sync.replicas r ON r.replica_id = k.replica_id \
+               JOIN sync.marks m ON m.id = r.mark \
+               LEFT JOIN sync_adopt_held a ON a.replica_id = k.replica_id \
+                     AND a.relation = $3 AND a.row_key = k.row_key \
+              WHERE r.adopting IS NOT NULL AND (r.adopting = 'mark' OR a.row_key IS NOT NULL) \
+                AND NOT EXISTS (SELECT 1 FROM sync.notes n WHERE n.kind = 'row' \
+                                   AND n.relation = $3 AND n.row_key = k.row_key AND {retains}) \
+                AND NOT EXISTS (SELECT 1 FROM sync.bulk_loads b \
+                                  JOIN sync.bulk_tables bt ON bt.load_id = b.id \
+                                 WHERE bt.relation = $3 AND {unseen} AND {loaded}) \
+                AND NOT EXISTS (SELECT 1 FROM sync.notes n WHERE n.kind = 'refresh' \
+                                   AND n.replica_id = r.replica_id AND n.relation = $3 \
+                                   AND n.rows_of IS NOT NULL AND {retains} AND {refreshed}) \
+                AND NOT ((r.adopting = 'mark' OR a.sent_hash IS NULL) \
+                         AND EXISTS (SELECT 1 FROM sync.notes n WHERE n.kind = 'refresh' \
+                                        AND n.relation = $3 AND n.rows_of IS NULL \
+                                        AND (n.replica_id IS NULL OR n.replica_id = r.replica_id) \
+                                        AND {retains})){parents}"
+        ))
+        .bind(&replicas)
+        .bind(&keys)
+        .bind(plan.table)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(replica, key, hash)| ((replica, key), hash))
+            .collect())
+    }
+
+    /// The notes, aliased `n`, of a change of which rows of table `i` reach
+    /// replicas, other than a change of those rows themselves, as SQL, into
+    /// `out`: its rule changed (`reruled`), what groups them, what the view
+    /// routing them reads, the rows that point at them and those they
+    /// follow — and, of those, what changes their own reach. `seen` gets
+    /// every table visited, `i` included.
+    fn reach(&self, i: usize, seen: &mut BTreeSet<usize>, out: &mut Vec<String>) {
+        if !seen.insert(i) {
+            return;
+        }
+        let plan = &self.plans[i];
+        out.push(format!(
+            "(n.kind = 'reruled' AND n.relation = {})",
+            literal(plan.table)
+        ));
+        let rows_of = |j: usize| {
+            format!(
+                "(n.kind = 'row' AND n.relation = {})",
+                literal(self.plans[j].table)
+            )
+        };
+        match plan.route {
+            Route::Grouped { .. } => {
+                if let Some(group) = &plan.group {
+                    out.push(format!(
+                        "(n.kind IN ('members', 'assigned') AND n.relation IN ({}, {}))",
+                        literal(&group.members.name),
+                        literal(&group.assigned.name)
+                    ));
+                }
+            }
+            Route::Routed { .. } => {
+                if let Some(routing) = &plan.routing {
+                    for on in routing.reads.keys() {
+                        out.push(format!(
+                            "(n.kind = 'rerouted' AND n.relation = {})",
+                            literal(&on.sql())
+                        ));
+                    }
+                }
+            }
+            Route::Referenced => {
+                let pointing: Vec<usize> = self
+                    .references()
+                    .filter(|(_, r)| r.parent == i)
+                    .map(|(c, _)| c)
+                    .collect();
+                for c in pointing {
+                    out.push(rows_of(c));
+                    self.reach(c, seen, out);
+                }
+            }
+            Route::Follows(_) => {
+                if let Some((_, _, parent)) = self.followers().find(|(f, _, _)| *f == i) {
+                    out.push(rows_of(parent));
+                    self.reach(parent, seen, out);
+                }
+            }
+            Route::Broadcast | Route::Assigned(_) => {}
+        }
     }
 
     /// The rows the delta could not send, each per replica it was to go to.
@@ -5489,14 +5770,33 @@ pub(crate) async fn pending(conn: &mut Conn, limit: i64) -> Result<Vec<Note>, Er
 /// due: a replica is provisioned once, however many reasons ask for it (one
 /// noted for later is carried out with it), and its
 /// snapshot, planned with the changes of its pass, carries them rather than
-/// a second message. Every provisioning is noted through it.
+/// a second message. Every provisioning is noted through it. But one of a
+/// replica to be provisioned by adoption is noted beside the adoption's: a
+/// provisioning asked for since the adoption was decided — a declaration
+/// changed, digests that disagree, an operator — is from scratch
+/// ([`adopted`]).
 pub(crate) fn resync_sql(source: &str) -> String {
     format!(
         "INSERT INTO sync.notes (kind, replica_id, partition_id) \
          SELECT DISTINCT ON (r.id) 'resync', r.id, r.partition FROM ({source}) AS r(id, partition) \
           WHERE NOT EXISTS (SELECT 1 FROM sync.notes p WHERE p.kind = 'resync' \
                                AND p.replica_id = r.id AND p.done_at IS NULL \
-                               AND p.noted_at <= now())"
+                               AND p.noted_at <= now()) \
+             OR EXISTS (SELECT 1 FROM sync.replicas a WHERE a.replica_id = r.id \
+                           AND a.adopting IS NOT NULL)"
+    )
+}
+
+/// Whether the replica aliased `r`, to be provisioned by adoption, still
+/// is, as SQL: it speaks a protocol that reads kept rows, and its
+/// provisioning is the adoption's alone — one more noted for it since
+/// ([`resync_sql`]) asks for one from scratch.
+pub(crate) fn adopted(r: &str) -> String {
+    format!(
+        "({r}.adopting IS NOT NULL AND coalesce({r}.protocol, {kept}) >= {kept} \
+          AND (SELECT count(*) FROM sync.notes p WHERE p.kind = 'resync' \
+                  AND p.replica_id = {r}.replica_id AND p.done_at IS NULL) <= 1)",
+        kept = crate::envelope::KEPT
     )
 }
 
@@ -5520,11 +5820,18 @@ pub async fn note_resync(
     Ok(())
 }
 
-/// Marks notes the engine has sent and recorded.
+/// Marks notes the engine has sent and recorded, by a number the pass draws
+/// from the notes' sequence: past what any mark taken before it saw drawn,
+/// and below what any taken after it sees — a pass and a change of
+/// lifecycle take turns ([`crate::lifecycle`]) — so whether a note was
+/// planned before a mark is told by the numbers, never by the clock.
 pub(crate) async fn mark_done(conn: &mut Conn, ids: &[i64]) -> Result<(), Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
     sqlx::query(&format!(
-        "UPDATE sync.notes SET done_at = {} WHERE id = ANY($1)",
-        crate::lifecycle::DONE_AT
+        "UPDATE sync.notes SET {} WHERE id = ANY($1)",
+        crate::lifecycle::DONE
     ))
     .bind(ids)
     .execute(&mut *conn)
@@ -5607,13 +5914,15 @@ pub(crate) async fn prune(
         pruned = u64::try_from(done).unwrap_or_default();
     }
     // A bulk load settled that long ago is history, and its mark goes with
-    // it — once no replica waits at a mark before it: what it wrote has no
-    // notes, and a provisioning from that mark must know it was written.
-    sqlx::query(
+    // it — once no replica waits at a mark it may lack it at, of any
+    // partition: what it wrote has no notes, and a provisioning by adoption
+    // from that mark must know it was written.
+    sqlx::query(&format!(
         "DELETE FROM sync.bulk_loads b WHERE b.settled_at < now() - make_interval(secs => $1) \
-           AND NOT EXISTS (SELECT 1 FROM sync.replicas r \
-                            WHERE r.mark <= b.mark AND r.partition_id = b.partition_id)",
-    )
+           AND NOT EXISTS (SELECT 1 FROM sync.replicas r JOIN sync.marks m ON m.id = r.mark \
+                            WHERE {})",
+        crate::lifecycle::unseen("b", "r", "m")
+    ))
     .bind(age.as_secs_f64())
     .execute(&mut *conn)
     .await?;

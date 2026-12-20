@@ -2,9 +2,10 @@
 
 ## Unreleased
 
-Schemas: server 10, replica 6 (unchanged). Protocol 1 (unchanged: a field
-added). Dashboard contract 2 (unchanged: fields, types and answers
-added).
+Schemas: server 11, replica 6 (unchanged). Protocol 2 (a replica of protocol
+1 reads every message but a provisioning by adoption, which it is never
+sent; `Up.versions` is added without raising it). Dashboard contract 2
+(unchanged: fields, types and answers added).
 
 - **Marks, and the life of a replica.** A mark (`Engine::mark`) is a
   snapshot of the server's transactions, kept in `sync.marks` with the last
@@ -20,8 +21,8 @@ added).
   since a mark, what it uploads filed as ever, what it holds kept;
   `forgotten` (`Engine::forget`, or the host letting it go, as before) —
   nothing kept. `Engine::resume` provisions a suspended replica again — or
-  one forgotten while the host still counts it live — from scratch for now,
-  as making a held one live does; `suspend`, `resume` and
+  one forgotten while the host still counts it live — by adoption, as
+  making a held one live does (below); `suspend`, `resume` and
   `forget` take a `Scope`, as the status reads do, in the caller's
   transaction — `READ COMMITTED`: a change of lifecycle waits for a pass
   under way to commit, and the next pass for it (an advisory lock), so no
@@ -37,9 +38,7 @@ added).
   prunes nothing then. A prune runs in a `READ COMMITTED` transaction.
   `resume`, as `forget` and the host letting a replica go, clears how
   sending to the replica went — failures, the last error, the retry time,
-  refusals and the heals' backoff. A note planned after a suspension is
-  never stamped done before it, the clock set back or not: what a suspended
-  replica retains of what was planned after it is judged by that stamp. A pending or suspended replica keeps every note of its
+  refusals and the heals' backoff. A pending or suspended replica keeps every note of its
   partition — or of none — written after its mark past the prune, done or
   not (but provisionings, and retries of what was set aside), a suspended
   one those not planned when it was suspended too, however long it
@@ -193,9 +192,8 @@ added).
   limit. While a load is open, the changes of its partition after its mark
   are kept past the prune. The relay's first pass that sees it finished
   provisions again every replica of the partition provisioning or running —
-  those that hold the load too, from scratch until a provisioning by
-  adoption exists; one held or suspended stays so, and is provisioned when
-  it is sent to. A replica of another partition provisioning or running is
+  those that hold the load too, from scratch; one held or suspended stays
+  so, and is provisioned when it is sent to. A replica of another partition provisioning or running is
   sent only the difference, of the tables the load wrote: one that holds
   rows of the partition gets those that differ from what it was sent
   (a `refresh` for it alone, of the rows of the partition:
@@ -228,6 +226,57 @@ added).
   grants every role that writes a mirrored table `SELECT` on
   `sync.bulk_loads` and `INSERT` on `sync.bulk_tables`. API:
   `bulk::{begin, finish, loads, Load, Loads, BulkLoad}` (server).
+
+- **Provisioning by adoption** (protocol 2). A replica that has its
+  partition as of a mark — held at it and made live in that partition and
+  audience, or resumed from a suspension at it — is provisioned by adoption
+  from the mark, once: the snapshot sends whole what changed after the mark
+  (a note committed after it, or in a transaction in flight when it was
+  taken, of the row or of a parent whose columns it copies; of a replica
+  held there, every row of a table whose reach — its rule, its groups, the
+  view routing it, the rows pointing at it or that it follows — changed
+  since; of a bulk load the replica is not held by and whose mark does not
+  see it both finished and settled, every row of its partition of a table
+  it wrote, unnoted — and, held there, every row of a table whose reach
+  runs through one; of a replica
+  suspended there, a note not planned for it by then, or a row the engine
+  does not record it holding, confirmed, unrefused and as it encodes it
+  now), and names every other row in the new `Table.kept`, as its key and
+  its identity. `Codec::identity` says per row what a replica knows it by:
+  `Identity::Key`, `Identity::Columns(bytes)` — what a replica that keeps
+  rows under names of its own, an ERP applying through its services,
+  knows it by — or `Identity::Whole`; a table whose codec has none goes
+  whole, as before. The snapshot's end sweeps as ever, a kept row named;
+  `sync.held` records every row, a kept one with the fingerprint of the row
+  as the server encodes it now (what the replica holds, as it did not
+  change: the assumption the initial fingerprints make). The engine's
+  replica keeps a kept row it holds live and has not rejected, and rejects
+  any other `not held`, which the retry of what it refused sends whole; a
+  replica that applies through another system's services (Appendix B)
+  adopts it by its identity instead, and applies what comes whole, also
+  while it adopts. A message that carries kept rows is of protocol 2, and
+  every other still of 1: a replica of protocol 1 is never sent one — one
+  whose last upload spoke protocol 1 is provisioned from scratch — and so is
+  a replica a provisioning was noted for while it waited (which was lost
+  before), or after the adoption was decided (noted beside it). A replica of
+  this build says protocol 2 in its uploads, which a server of protocol 1
+  waits on: **upgrade the server first**. Whether a note was planned for a
+  suspended replica before its mark is now told by the passes
+  (`sync.notes.done_by`, a number every statement that marks notes done
+  draws from the notes' sequence — a pass, a refresh or rebase ended, the
+  changes nobody is owed, what nothing plans any more — so note ids skip
+  one each), never by the clock; a pending or suspended replica also
+  retains the provisionings noted for it.
+  **Behaviour:** a replica resumed, or held and made live, whose codecs
+  declare no identity is provisioned whole, as before; with identities, it
+  is sent only what changed, and the rest as keys. A replica that lost a
+  kept row is set aside for it, not held, until the retry.
+  Server schema step 11: `sync.notes.done_by`, `sync.replicas.{adopting,
+  protocol}` (every replica known before it speaks protocol 1 until it
+  says it applied a message past the last it said), `sync.bulk_loads.{finished_xact, settled_by}` (a load
+  is kept past the prune while a replica waits at a mark it may be lacked
+  at, of any partition); a host with migrations runs `plan::migration(11)`. API:
+  `wire::{Codec::identity, Identity}`; `envelope::PROTOCOL` is 2.
 
 ## 0.8.0 — 2026-12-20
 
