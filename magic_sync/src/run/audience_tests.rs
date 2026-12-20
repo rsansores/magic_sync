@@ -926,8 +926,10 @@ async fn replicas_of_an_audience_no_longer_declared_are_taken_over_or_let_go(poo
 
 /// On the first run after an engine of one audience, what that engine ran
 /// with is compared by the audience that takes its replicas over, wherever
-/// it is declared: unchanged, nothing is provisioned again; changed, its
-/// replicas are.
+/// it is declared: unchanged, nothing is provisioned again; changed — a
+/// digest only, which cannot tell what — the server refuses to start unless
+/// the host allows the audience's replicas provisioned again, and then they
+/// are.
 #[sqlx::test(migrations = false)]
 async fn what_an_engine_of_one_audience_ran_with_is_its_replicas_audiences(pool: PgPool) {
     let world = World::serving(
@@ -969,10 +971,37 @@ async fn what_an_engine_of_one_audience_ran_with_is_its_replicas_audiences(pool:
         .await
         .unwrap();
         let wire = Wire::default();
+        let changed = provisioned > 0;
+        if changed {
+            // A digest only, and another: what changed cannot be told, and
+            // the server refuses to start unless the host allows the
+            // audience provisioned again.
+            let refused = Server::install(
+                world.pool.clone(),
+                vec![erp(), Audience::new("devices", DEVICES, device_codecs())],
+                wire.clone(),
+                Anyone::new(world.pool.clone()),
+                Settings::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                refused.to_string().contains("allow_reprovision"),
+                "{refused}"
+            );
+        }
+        let devices = Audience::new("devices", DEVICES, device_codecs());
         // The new audience declared first.
         let upgraded = Server::install(
             world.pool.clone(),
-            vec![erp(), Audience::new("devices", DEVICES, device_codecs())],
+            vec![
+                erp(),
+                if changed {
+                    devices.allow_reprovision()
+                } else {
+                    devices
+                },
+            ],
             wire.clone(),
             Anyone::new(world.pool.clone()),
             Settings::default(),

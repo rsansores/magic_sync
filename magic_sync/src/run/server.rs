@@ -195,6 +195,13 @@ pub struct Settings {
     /// else. The engine never forgets a replica by itself. `None`: no alarm.
     /// Kept in the database with `behind_after`.
     pub retention_alarm: Option<NonZeroU64>,
+    /// Keys of a table a refresh goes past per pass, after a deploy that
+    /// changes how the table's rows are written: each is encoded again and
+    /// sent to a replica holding it only where it differs from what the
+    /// replica was sent. A live change waits behind one batch at most. Not
+    /// zero; 5 000 by default, as measured ([Changing the schema without
+    /// resending](https://rsansores.github.io/magic_sync/guide/schema-changes.html)).
+    pub refresh_batch: NonZeroU32,
 }
 
 impl Default for Settings {
@@ -221,6 +228,10 @@ impl Default for Settings {
             silent_after_keepalives: NonZeroU32::new(3).expect("not zero"),
             compare_timeout: Duration::from_secs(60),
             retention_alarm: None,
+            refresh_batch: u32::try_from(crate::refresh::BATCH)
+                .ok()
+                .and_then(NonZeroU32::new)
+                .expect("not zero"),
         }
     }
 }
@@ -730,6 +741,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
             },
             concurrency: usize::try_from(self.settings.concurrency.get()).unwrap_or(usize::MAX),
             buffered: relay::BUFFERED,
+            refresh_batch: i64::from(self.settings.refresh_batch.get()),
         }
     }
 
@@ -772,7 +784,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
         for (replica, why) in &published.failing {
             tracing::warn!(%replica, why, "sync: a replica could not be sent to — it waits, the others carry on");
         }
-        Ok(outcome.done + published.sent)
+        Ok(outcome.done + outcome.refreshed + published.sent)
     }
 
     /// The relay, for as long as this process holds `lock`: the passes and

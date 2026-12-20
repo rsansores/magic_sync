@@ -49,6 +49,7 @@ async fn drain(pool: &crate::DbPool, engine: &Engine) -> Drained {
         },
         concurrency: 4,
         buffered: crate::relay::BUFFERED,
+        refresh_batch: crate::refresh::BATCH,
     };
     let mut out = Drained {
         notes: 0,

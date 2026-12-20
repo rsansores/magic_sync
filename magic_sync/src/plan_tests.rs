@@ -659,6 +659,7 @@ fn relay<'a>(
         },
         concurrency: 4,
         buffered: 1,
+        refresh_batch: crate::refresh::BATCH,
     }
 }
 
@@ -2560,7 +2561,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0xb0ed_c0e6_c5eb_ddf3,
         0x608a_d287_6f11_952d,
         0x829b_5572_d599_79c8,
-        0x1b62_6864_d351_c8d7,
+        0x5276_da5e_e852_a603,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -3294,12 +3295,11 @@ async fn an_engine_from_before_audiences_is_taken_over_without_provisioning(pool
     world.settle().await;
 }
 
-/// A deploy that changes what places the rows — here, a table mirrored no
-/// more — has every live replica provisioned again, once, and what the
-/// engine kept of that table let go of; the same declarations again change
-/// nothing.
+/// A deploy that mirrors a table no more lets go of what the engine kept
+/// of it, and provisions no replica again; the same declarations again
+/// change nothing.
 #[sqlx::test(migrations = false)]
-async fn a_changed_declaration_provisions_every_replica_again(pool: crate::DbPool) {
+async fn a_table_mirrored_no_more_is_let_go_of_and_nothing_provisioned(pool: crate::DbPool) {
     let mut world = world(pool).await;
     let partition = world.partitions[0];
     let task: i64 = 1 << 40;
@@ -3354,22 +3354,25 @@ async fn a_changed_declaration_provisions_every_replica_again(pool: crate::DbPoo
         .await
         .expect("installed");
     engine.observe(&mut tx).await.expect("observed");
-    let live: i64 = sqlx::query_scalar("SELECT count(*) FROM t_replicas WHERE live")
-        .fetch_one(&mut *tx)
-        .await
-        .expect("live");
     assert_eq!(
         resyncs(&mut tx).await.expect("resyncs"),
-        live,
-        "every live replica"
+        0,
+        "none provisioned"
     );
     let held: i64 = sqlx::query_scalar(held_lines())
         .fetch_one(&mut *tx)
         .await
         .expect("held");
     assert_eq!(held, 0, "what it kept of a table no longer mirrored");
+    let noted: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM sync.notes WHERE kind IN ('refresh', 'rebase', 'reruled')",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("noted");
+    assert_eq!(noted, 0, "nothing else to send");
     engine.observe(&mut tx).await.expect("observed again");
-    assert_eq!(resyncs(&mut tx).await.expect("resyncs"), live, "once");
+    assert_eq!(resyncs(&mut tx).await.expect("resyncs"), 0);
 }
 
 /// A declaration of the replicas, or of a table, that the database does not
@@ -4320,6 +4323,39 @@ async fn a_declaration_kept_only_as_its_digest_sends_nothing_and_is_kept_in_part
         .await
         .expect("drawn");
     assert_eq!(after, before, "nothing sent");
+}
+
+/// An engine of one audience ran before there were audiences, and a
+/// replica of it moved partition since: the relay takes it as a replica
+/// that arrived, not as one of that engine's, and compares nothing with
+/// what that engine declared — so the server does not refuse to start on
+/// it either, whatever that engine declared.
+#[sqlx::test(migrations = false)]
+async fn a_replica_of_an_engine_from_before_audiences_that_moved_is_not_judged_by_it(
+    pool: crate::DbPool,
+) {
+    let mut world = world(pool).await;
+    world.settle().await;
+    sqlx::raw_sql(
+        "UPDATE sync.replicas SET audience = NULL, partition_id = gen_random_uuid(); \
+         DELETE FROM sync.audiences; \
+         UPDATE sync.version SET declared = 'what an engine of one audience ran with';",
+    )
+    .execute(&mut *world.conn)
+    .await
+    .expect("as before audiences, every replica moved since");
+    let codecs = codecs();
+    let tables: Vec<&Table> = codecs.iter().map(|c| &c.table).collect();
+    Engine::new_one(&mut world.conn, &tables, REPLICAS)
+        .await
+        .expect("not refused");
+    let mut tx = world.conn.begin().await.expect("a transaction");
+    world
+        .engine
+        .observe(&mut tx)
+        .await
+        .expect("nor refused by the relay");
+    tx.commit().await.expect("commit");
 }
 
 /// A replica holds a row in the version a parked change left it at, and

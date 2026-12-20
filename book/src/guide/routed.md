@@ -161,8 +161,10 @@ update's compares the columns the views read — as text — before and after.
   written often, in the columns the view reads, re-routes as often; keep
   what moves often out of the view.
 - **A view written otherwise** — another rule, another column read — routes
-  rows otherwise: the first pass after the deploy provisions every replica of
-  the audience again, as a declaration that changed does ([Upgrading](upgrading.md#your-declarations)).
+  rows otherwise: after the deploy the view is asked again for every replica
+  of the audience, and each is sent the rows it now gets and has taken back
+  the rows it no longer does — nothing else ([Changing the schema without
+  resending](schema-changes.md)).
 
 ## The other rules, as views
 

@@ -753,9 +753,11 @@ async fn the_engine_starts_only_on_the_triggers_its_views_need(pool: crate::DbPo
 }
 
 /// A view written otherwise routes rows otherwise: the first pass after
-/// it changed provisions every replica again, as a declaration changed.
+/// it changed asks the view again for every replica — what each holds of
+/// the table compared with what the view now gives it, every partition —
+/// and provisions none again.
 #[sqlx::test(migrations = false)]
-async fn a_view_written_otherwise_provisions_every_replica_again(pool: crate::DbPool) {
+async fn a_view_written_otherwise_compares_every_replica_again(pool: crate::DbPool) {
     let mut conn = fixture(&pool).await;
     let table = Table::of::<Document>();
     engine(&mut conn, &[&table]).await;
@@ -763,16 +765,15 @@ async fn a_view_written_otherwise_provisions_every_replica_again(pool: crate::Db
         .execute(&mut *conn)
         .await
         .expect("provisioned");
-    async fn resyncs(conn: &mut Conn) -> i64 {
-        sqlx::query_scalar(
-            "SELECT count(*) FROM sync.notes WHERE kind = 'resync' AND done_at IS NULL",
-        )
-        .fetch_one(conn)
-        .await
-        .expect("provisionings")
+    async fn pending(conn: &mut Conn, kind: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM sync.notes WHERE kind = $1 AND done_at IS NULL")
+            .bind(kind)
+            .fetch_one(conn)
+            .await
+            .expect("notes")
     }
     engine(&mut conn, &[&table]).await;
-    assert_eq!(resyncs(&mut conn).await, 0, "nothing changed");
+    assert_eq!(pending(&mut conn, "reruled").await, 0, "nothing changed");
 
     sqlx::raw_sql(
         "CREATE OR REPLACE VIEW fixture.document_devices AS \
@@ -785,9 +786,14 @@ async fn a_view_written_otherwise_provisions_every_replica_again(pool: crate::Db
     .expect("the view written otherwise");
     engine(&mut conn, &[&table]).await;
     assert_eq!(
-        resyncs(&mut conn).await,
-        3,
-        "every live device, both companies"
+        pending(&mut conn, "resync").await,
+        0,
+        "none provisioned again"
+    );
+    assert_eq!(
+        pending(&mut conn, "reruled").await,
+        2,
+        "the view asked again, in both companies"
     );
 }
 

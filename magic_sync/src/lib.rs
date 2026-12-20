@@ -67,6 +67,8 @@ mod model;
 #[cfg(feature = "postgres")]
 pub mod plan;
 #[cfg(feature = "postgres")]
+mod refresh;
+#[cfg(feature = "postgres")]
 mod relay;
 #[cfg(feature = "postgres")]
 mod replica;

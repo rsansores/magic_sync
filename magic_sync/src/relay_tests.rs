@@ -266,6 +266,7 @@ impl World {
             },
             concurrency: 4,
             buffered: BUFFERED,
+            refresh_batch: crate::refresh::BATCH,
         }
     }
 

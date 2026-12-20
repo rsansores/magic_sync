@@ -92,6 +92,45 @@ contract 2 (unchanged: fields, a type and an answer added).
   `plan::migration(9)` before the triggers' script. API:
   `wire::Codec::version`.
 
+- **A deploy that changes the schema sends only what would arrive
+  different, and no audience is provisioned again for it.** A declaration
+  that changed provisioned every replica of its audience again, every
+  table. The relay compares a deploy's declaration with what it last ran
+  with, table by table, and notes what each change sends: a table whose
+  rows are written otherwise — a column added, a type, its codec or the
+  codec's version, the view it is read `from` — is **refreshed**: a batch
+  of keys per pass (`Settings::refresh_batch`, 5 000), in the pass's own
+  transaction beside the changes it plans, each row encoded again and sent
+  as an ordinary row only to a replica whose fingerprint of what it was
+  sent differs; resumable, with no sweep, a live change waiting one batch
+  at most. A table that only dropped columns is **rebased**: its
+  fingerprints taken again, nothing sent. A table whose rule changed, or
+  new to the audience, is compared rule by rule for every replica of each
+  partition (`reruled`): the rows it now gets sent, the rows it no longer
+  does taken back, nothing else. A table no longer held is let go of,
+  nothing sent. A table's key that changes, and the replicas' relation,
+  liveness or partition, are refused — `Server::new` and `Server::install`
+  fail, naming what changed and what to do — unless the audience allows
+  it for that deploy (`Audience::allow_full_table`,
+  `Audience::allow_reprovision`), which provisions its replicas again; so
+  is a change that writes rows otherwise while the fingerprints of what was
+  sent are not all taken (`overview.baseline.done`), a deploy that
+  changes a declaration the engine kept only as a digest, and a table held
+  again after a deploy let go of it (its replicas may hold rows of it only
+  a snapshot sweeps). A table new to
+  every audience that holds it, installed with rows, no longer provisions
+  every replica: its rows are sent by its rule. The batch was measured
+  (the book's "Changing the schema without resending"): at 5 000 keys the
+  p95 wait of a live edit stays under a second with every row of a wide
+  table changed (0.84 s), 10 000 does not (1.2–1.7 s), and no message
+  exceeds the transport's limit. **Behaviour: a deploy that changed a
+  declaration and expected every replica provisioned again** gets only the
+  difference; one that changes a key or the replicas fails to start until
+  allowed. Server schema step 9: `sync.notes.audience`,
+  the note kinds `refresh`, `rebase` and `reruled`, and `notes_refresh`.
+  API: `plan::Audience::{allow_full_table, allow_reprovision}`,
+  `run::server::Settings::refresh_batch` (server).
+
 ## 0.8.0 — 2026-12-20
 
 Schemas: server 7, replica 6 (unchanged). Protocol 1 (unchanged). Dashboard
