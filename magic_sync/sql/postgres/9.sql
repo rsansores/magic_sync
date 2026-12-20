@@ -52,3 +52,66 @@ COMMENT ON COLUMN sync.notes.audience IS
 -- An audience's refreshes, rebases and rules to compare again, oldest first.
 CREATE INDEX notes_refresh ON sync.notes (audience, id)
     WHERE kind IN ('refresh', 'rebase', 'reruled') AND done_at IS NULL;
+
+-- What each replica says of how it maps each table it holds (the version
+-- of the mapping, a label of the host's): the server sends a table's rows
+-- again as written now only to a replica of the version it declares, and
+-- marks what would arrive different to one of another (sync.held.lagged),
+-- to send it again once the replica says it is of the version declared.
+CREATE TABLE sync.accepted (
+    replica_id    UUID        NOT NULL,
+    relation      TEXT        NOT NULL,
+    version       TEXT        NOT NULL,
+    said_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    pending       BOOLEAN     NOT NULL DEFAULT false,
+    first_version TEXT,
+    first_declared TEXT,
+    misread       BOOLEAN     NOT NULL DEFAULT false,
+    PRIMARY KEY (replica_id, relation)
+);
+
+COMMENT ON COLUMN sync.accepted.pending IS
+    'The version changed since the relay last looked: the relay — of whatever build filed it — '
+    'refreshes the table for the replica if it is the version it declares.';
+
+COMMENT ON COLUMN sync.accepted.first_version IS
+    'The first version the replica said of the table, until the relay looks: what it was sent '
+    'before it said any (sync.held.lagged NULL) it read at it.';
+
+COMMENT ON COLUMN sync.accepted.first_declared IS
+    'The version its audience declared as the relay last ran (sync.audiences.tables) when the '
+    'replica first said one, until the relay looks: what it was sent before, it was sent at it. '
+    'Read at another version than that one and than the one the relay declares, it is lagged '
+    '(misread).';
+
+COMMENT ON COLUMN sync.accepted.misread IS
+    'What the replica was sent before it said any version of the table (sync.held.lagged NULL) '
+    'it read at neither the version it was sent at nor the one the relay declared as it looked: '
+    'lagged, as if marked.';
+
+COMMENT ON TABLE sync.accepted IS
+    'The version of each table''s mapping each replica said it maps rows by, last it said: '
+    'none said is the empty version. A replica of another version than the one declared is '
+    'not refreshed: what would arrive different is marked lagged.';
+
+ALTER TABLE sync.held ADD COLUMN lagged BOOLEAN;
+
+COMMENT ON COLUMN sync.held.lagged IS
+    'True: sent while the replica mapped the table at another version than the one declared, '
+    'or sent otherwise than written now while it did — it may hold it otherwise, whatever its '
+    'fingerprint; sent again once the replica says it is of the version declared. NULL: sent '
+    'before the replica said any version of the table: lagged when what the replica first said '
+    'shows it read it otherwise (sync.accepted.misread).';
+
+-- A replica's rows to send again once it is of the version declared.
+CREATE INDEX held_lagged ON sync.held (replica_id, relation) WHERE lagged;
+
+-- The host's version of its schema the relay last ran with: a relay of an
+-- earlier one does not take the engine's lock, unless the host allows going
+-- back.
+ALTER TABLE sync.version ADD COLUMN schema_version BIGINT;
+
+COMMENT ON COLUMN sync.version.schema_version IS
+    'The host''s schema version (Settings::schema_version) of the relay that last took the '
+    'engine''s lock: one of a lower version stands by, unless its host allows going back '
+    '(Settings::allow_rollback). NULL until a relay that says one runs.';

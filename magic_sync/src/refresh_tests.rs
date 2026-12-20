@@ -343,6 +343,10 @@ struct World {
     sent: Sent,
     /// Keys of a table a refresh goes past per pass.
     batch: i64,
+    /// Whether the replicas keep a row the server lets go of.
+    keeps: fn(&str, &[u8]) -> bool,
+    /// Whether the replicas refuse a row the server sends.
+    refuses: fn(&str, &[u8]) -> bool,
 }
 
 async fn world(pool: crate::DbPool) -> World {
@@ -392,6 +396,8 @@ async fn world(pool: crate::DbPool) -> World {
         wire: Wire::new(0x5EED),
         sent: Sent::default(),
         batch: 3,
+        keeps: |_, _| false,
+        refuses: |_, _| false,
     };
     // Every partition: lists, and cards on them, with codes.
     for (p, partition) in partitions.into_iter().enumerate() {
@@ -546,7 +552,14 @@ impl World {
                     _ => {}
                 }
                 let model = self.replicas.get_mut(&replica).expect("modelled");
-                model.receive(&bytes, &Rules::ANY);
+                model.receive(
+                    &bytes,
+                    &Rules {
+                        keeps: self.keeps,
+                        refuses: self.refuses,
+                        ..Rules::ANY
+                    },
+                );
                 self.wire.acknowledge(replica);
             }
             let Some(up) = self.replicas[&replica].up() else {
@@ -964,6 +977,8 @@ async fn a_mapping_changed_without_its_version_is_not_seen(pool: crate::DbPool) 
             ],
         )
         .await;
+    // Every replica maps the table at the version declared.
+    world.all_say("tags", "2").await;
     // Weights 120 in each partition: one tag each, two replicas each.
     assert_eq!(
         world.settle().await,
@@ -1055,6 +1070,8 @@ async fn a_mapping_of_another_version_sends_the_rows_it_changes(pool: crate::DbP
             ],
         )
         .await;
+    // Every replica maps the table at the version declared.
+    world.all_say("tags", "2").await;
     let sent = refreshed(&mut world).await;
     assert_eq!(
         sent,
@@ -1791,6 +1808,11 @@ async fn whatever_a_deploy_changes_only_what_changed_travels(pool: crate::DbPool
             _ => Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
         };
         world.deploy(&ddl, vec![lists(), cards, tags]).await;
+        // The replicas map the tags at the version declared, as they are
+        // updated with the server.
+        world
+            .all_say("tags", if shouting == 2 { "2" } else { "" })
+            .await;
         let sent = world.settle().await;
         if !noted {
             // Each replica's own migration drops the column the server
@@ -1848,4 +1870,853 @@ async fn whatever_a_deploy_changes_only_what_changed_travels(pool: crate::DbPool
             "step {step} (seed {seed}): sent {sent:?}, {arrived} arrived or changed, {went} went"
         );
     }
+}
+
+impl World {
+    /// `replica` says, with the last message it applied, the version of how
+    /// it maps each table of `versions`.
+    async fn says(&self, replica: Uuid, versions: &[(&str, &str)]) {
+        let last: i64 =
+            sqlx::query_scalar("SELECT last_sequence FROM sync.chains WHERE replica_id = $1")
+                .bind(replica)
+                .fetch_one(&self.pool)
+                .await
+                .expect("its chain");
+        let mut up = crate::testkit::confirmation(
+            &self.pool,
+            replica,
+            u64::try_from(last).expect("a sequence"),
+        )
+        .await;
+        up.versions = versions
+            .iter()
+            .map(|(table, version)| crate::envelope::TableVersion {
+                table: (*table).to_owned(),
+                version: (*version).to_owned(),
+            })
+            .collect();
+        crate::testkit::file(&self.pool, &self.codecs, &up, replica, &()).await;
+    }
+
+    /// Every replica says it maps `table` at `version`.
+    async fn all_say(&self, table: &str, version: &str) {
+        for replica in self.replicas.keys() {
+            self.says(*replica, &[(table, version)]).await;
+        }
+    }
+
+    /// The replicas of `partition`, in order.
+    async fn of(&self, partition: Uuid) -> Vec<Uuid> {
+        sqlx::query_scalar("SELECT id FROM fixture.t_replicas WHERE partition_id = $1 ORDER BY id")
+            .bind(partition)
+            .fetch_all(&self.pool)
+            .await
+            .expect("replicas")
+    }
+
+    /// The bytes the server sends now of `key` of `table`.
+    async fn now(&self, table: &str, key: &str) -> Vec<u8> {
+        let mut conn = self.pool.acquire().await.expect("a connection");
+        let planner = self.engine.only();
+        let i = planner.index(table).expect("declared");
+        let mut encoded = planner
+            .encode(&mut conn, &self.codecs, i, &[key.to_owned()], usize::MAX)
+            .await
+            .expect("encoded");
+        encoded.rows.remove(key).expect("a row")
+    }
+}
+
+/// 15. A replica of an earlier build — it maps a table at an earlier
+/// version than the server declares — is sent nothing of the table's
+/// refresh: it would read the rows otherwise. What it is sent meanwhile is
+/// marked so. Once it says it maps the table at the version declared, it
+/// alone is sent the rows whose bytes differ from what it was sent, and
+/// what it was sent meanwhile.
+#[sqlx::test(migrations = false)]
+async fn a_replica_of_an_earlier_version_is_refreshed_once_it_is_of_the_one_declared(
+    pool: crate::DbPool,
+) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![lists(), Codec::json::<Card>(None), wide_tags()],
+        )
+        .await;
+    world.settle().await;
+    for replica in world.replicas.keys().copied().collect::<Vec<_>>() {
+        world.says(replica, &[("tags", "")]).await;
+    }
+    world
+        .deploy(
+            "",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        world.settle().await,
+        Sent::default(),
+        "no replica of version 2 yet"
+    );
+    let partition = world.partitions[0];
+    world
+        .exec(&format!(
+            "UPDATE fixture.tags SET weight = weight + 50 \
+              WHERE partition_id = '{partition}' AND name = 'tag 2'"
+        ))
+        .await;
+    assert_eq!(
+        world.settle().await,
+        Sent {
+            upserts: 2,
+            ..Sent::default()
+        },
+        "a change goes as ever"
+    );
+    let lagged: i64 = world
+        .count("SELECT count(*) FROM sync.held WHERE relation = 'tags' AND lagged")
+        .await;
+    assert_eq!(
+        lagged,
+        4 + 2,
+        "marked: tag 4, heavy, on every replica of version '', and the change sent to them"
+    );
+    let [upgraded, behind] = world.of(partition).await[..] else {
+        panic!("two replicas")
+    };
+    world.says(upgraded, &[("tags", "2")]).await;
+    assert_eq!(
+        world.settle().await,
+        Sent {
+            upserts: 2,
+            ..Sent::default()
+        },
+        "to it alone: tag 4, heavy, and tag 2, sent while it was of ''"
+    );
+    let heavy: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id::text, name FROM fixture.tags WHERE partition_id = $1 AND weight >= 100",
+    )
+    .bind(partition)
+    .fetch_all(&world.pool)
+    .await
+    .unwrap();
+    for (key, name) in heavy {
+        let now = world.now("tags", &key).await;
+        let row = ("tags".to_owned(), key.clone());
+        assert_eq!(
+            world.replicas[&upgraded].rows[&row], now,
+            "{name}: as sent now"
+        );
+        // The one behind holds the change it was sent, and the rest as it
+        // was.
+        assert_eq!(
+            world.replicas[&behind].rows[&row] == now,
+            name == "tag 2",
+            "{name}"
+        );
+    }
+    let lagged: i64 = world
+        .count(&format!(
+            "SELECT count(*) FROM sync.held WHERE relation = 'tags' AND lagged \
+               AND replica_id = '{upgraded}'"
+        ))
+        .await;
+    assert_eq!(lagged, 0, "nothing it holds sent while it lagged");
+}
+
+/// A replica provisioned while the server declares a version, that then
+/// says it maps the table at that version — a new replica of the current
+/// build — read its snapshot as it was written: nothing of it goes again.
+/// One that says an earlier version read it otherwise: the rows it holds
+/// of the table go again, to it alone, once it says the version declared.
+#[sqlx::test(migrations = false)]
+async fn a_new_replica_of_the_version_declared_is_not_sent_its_snapshot_again(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.all_say("tags", "2").await;
+    world.settle().await;
+    world.check().await;
+    let partition = world.partitions[0];
+    let (current, earlier) = (Uuid::now_v7(), Uuid::now_v7());
+    for replica in [current, earlier] {
+        world
+            .exec(&format!(
+                "INSERT INTO fixture.t_replicas (id, partition_id, live) \
+                 VALUES ('{replica}', '{partition}', true)"
+            ))
+            .await;
+        world.replicas.insert(replica, Model::default());
+    }
+    world.settle().await;
+    world.check().await;
+    let tags = |replica: Uuid| {
+        world.replicas[&replica]
+            .rows
+            .keys()
+            .filter(|(t, _)| t == "tags")
+            .count()
+    };
+    assert_eq!(tags(current), 4, "its snapshot");
+    world.says(current, &[("tags", "2")]).await;
+    world.says(earlier, &[("tags", "")]).await;
+    assert_eq!(
+        world.settle().await,
+        Sent::default(),
+        "the one of version 2 read its snapshot as written; the other is not of it yet"
+    );
+    let refreshes: i64 = world
+        .count(&format!(
+            "SELECT count(*) FROM sync.notes WHERE kind = 'refresh' AND replica_id = '{current}'"
+        ))
+        .await;
+    assert_eq!(refreshes, 0, "no refresh of it noted");
+    let lagged: i64 = world
+        .count(&format!(
+            "SELECT count(*) FROM sync.held h JOIN sync.accepted a USING (replica_id, relation) \
+              WHERE relation = 'tags' AND coalesce(h.lagged, a.misread) \
+                AND replica_id = '{earlier}'"
+        ))
+        .await;
+    assert_eq!(lagged, 4, "the earlier read its snapshot otherwise");
+    world.says(earlier, &[("tags", "2")]).await;
+    assert_eq!(
+        world.settle().await,
+        Sent {
+            upserts: 4,
+            ..Sent::default()
+        },
+        "the tags it read otherwise, to it alone"
+    );
+    world.check().await;
+}
+
+impl World {
+    /// The tables each replica is shown lagging in, by replica: table, the
+    /// version said, rows lagged.
+    async fn lagging(&self) -> BTreeMap<Uuid, Vec<(String, String, Option<String>, i64)>> {
+        let mut conn = self.pool.acquire().await.expect("a connection");
+        let overview = self
+            .engine
+            .overview(&mut conn, crate::status::Scope::All, 100)
+            .await
+            .expect("an overview");
+        overview
+            .replicas
+            .first
+            .into_iter()
+            .map(|r| {
+                (
+                    r.replica,
+                    r.lagging
+                        .into_iter()
+                        .map(|t| (t.table, t.declared, t.said, t.lagged))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+}
+
+/// A replica's status shows the tables it maps at another version than its
+/// audience declares — one that never said a version is of the empty one —
+/// with the rows to go again once it says the version declared; a replica
+/// of the version declared, with nothing to go again, shows none.
+#[sqlx::test(migrations = false)]
+async fn a_replica_of_another_version_is_shown_lagging(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    assert!(
+        world.lagging().await.values().all(Vec::is_empty),
+        "no version declared, none said"
+    );
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    assert_eq!(world.settle().await, Sent::default(), "none of version 2");
+    let shown = world.lagging().await;
+    assert_eq!(shown.len(), 4);
+    for (replica, tables) in &shown {
+        assert_eq!(
+            tables,
+            &[("tags".to_owned(), "2".to_owned(), None, 1)],
+            "{replica} never said a version: its heavy tag to go again"
+        );
+    }
+    let partition = world.partitions[0];
+    let [upgraded, other] = world.of(partition).await[..] else {
+        panic!("two replicas")
+    };
+    world.says(upgraded, &[("tags", "2")]).await;
+    world.says(other, &[("tags", "1")]).await;
+    assert_eq!(
+        world.settle().await,
+        Sent {
+            upserts: 1,
+            ..Sent::default()
+        },
+        "its heavy tag, to the one of version 2"
+    );
+    let shown = world.lagging().await;
+    assert_eq!(shown[&upgraded], [], "of the version declared, caught up");
+    assert_eq!(
+        shown[&other],
+        [("tags".to_owned(), "2".to_owned(), Some("1".to_owned()), 4)],
+        "of another version, which read every tag it holds otherwise"
+    );
+}
+
+/// The next version of the mapping, which cannot write a heavy tag.
+fn fussy_to_wire(t: WideTag) -> Result<TagRow, MapError> {
+    if t.weight >= 100 {
+        return Err(MapError::new("too heavy"));
+    }
+    wide_to_wire(t)
+}
+
+/// A row a refresh cannot write now, held by a replica of another version,
+/// is looked at again once the replica says the version declared — and set
+/// aside for it then, as for any replica of it — rather than left as it
+/// was sent.
+#[sqlx::test(migrations = false)]
+async fn a_row_that_cannot_be_written_is_looked_at_again_once_its_replica_catches_up(
+    pool: crate::DbPool,
+) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(fussy_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let set_aside = "SELECT count(*) FROM sync.quarantine WHERE relation = 'tags'";
+    assert_eq!(world.count(set_aside).await, 0, "no replica of version 2");
+    let partition = world.partitions[0];
+    let [upgraded, _] = world.of(partition).await[..] else {
+        panic!("two replicas")
+    };
+    world.says(upgraded, &[("tags", "2")]).await;
+    world.settle().await;
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM sync.quarantine WHERE relation = 'tags' \
+                   AND replica_id = '{upgraded}'"
+            ))
+            .await,
+        1,
+        "its heavy tag, set aside for it"
+    );
+}
+
+/// Tags with a column more.
+#[derive(sqlx::FromRow, Clone, Debug, crate::Row)]
+#[row(
+    table = "tags",
+    schema = "fixture",
+    mirror = "catalog",
+    sync = "broadcast"
+)]
+struct ExtraTag {
+    id: Uuid,
+    partition_id: Uuid,
+    name: String,
+    weight: i32,
+    extra: Option<String>,
+}
+
+/// A mapping that cannot write a tag of a thousand or more.
+fn picky_to_wire(t: Tag) -> Result<TagRow, MapError> {
+    if t.weight >= 1000 {
+        return Err(MapError::new("too heavy"));
+    }
+    tag_to_wire(t)
+}
+
+fn picky_extra_to_wire(t: ExtraTag) -> Result<TagRow, MapError> {
+    picky_to_wire(Tag {
+        id: t.id,
+        partition_id: t.partition_id,
+        name: t.name,
+        weight: t.weight,
+    })
+}
+
+fn extra_from_wire(m: TagRow) -> Result<ExtraTag, MapError> {
+    let t = tag_from_wire(m)?;
+    Ok(ExtraTag {
+        id: t.id,
+        partition_id: t.partition_id,
+        name: t.name,
+        weight: t.weight,
+        extra: None,
+    })
+}
+
+/// The same for a rebase: a row it cannot write now, held by a replica of
+/// another version, is looked at again once the replica catches up.
+#[sqlx::test(migrations = false)]
+async fn a_row_a_rebase_cannot_write_is_looked_at_again_once_its_replica_catches_up(
+    pool: crate::DbPool,
+) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ADD COLUMN extra TEXT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<ExtraTag, TagRow>(picky_extra_to_wire, extra_from_wire, None)
+                    .version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let partition = world.partitions[0];
+    // A tag made one it cannot write, behind the engine's back; then the
+    // column dropped.
+    world
+        .deploy(
+            &format!(
+                "ALTER TABLE fixture.tags DISABLE TRIGGER USER; \
+                 UPDATE fixture.tags SET weight = 5000 \
+                  WHERE partition_id = '{partition}' AND name = 'tag 1'; \
+                 ALTER TABLE fixture.tags ENABLE TRIGGER USER; \
+                 ALTER TABLE fixture.tags DROP COLUMN extra;"
+            ),
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<Tag, TagRow>(picky_to_wire, tag_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let rebases: i64 = world
+        .count("SELECT count(*) FROM sync.notes WHERE kind = 'rebase'")
+        .await;
+    assert_eq!(rebases, 1, "a rebase");
+    let [upgraded, _] = world.of(partition).await[..] else {
+        panic!("two replicas")
+    };
+    world.says(upgraded, &[("tags", "2")]).await;
+    world.settle().await;
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM sync.quarantine WHERE relation = 'tags' \
+                   AND replica_id = '{upgraded}'"
+            ))
+            .await,
+        1,
+        "tag 1, set aside for it"
+    );
+}
+
+/// The relay looking at what replicas said, while an upload of one of them
+/// is filed — which writes what it holds, then what it says of its
+/// versions — waits for it or is waited for, but does not deadlock with it:
+/// the relay touches none of what a replica holds as it looks.
+#[sqlx::test(migrations = false)]
+async fn looking_at_versions_said_does_not_deadlock_with_a_filing(pool: crate::DbPool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let replica = *world.replicas.keys().next().expect("a replica");
+    // It first says a version it was sent neither at nor declared now.
+    world.says(replica, &[("tags", "1")]).await;
+    // A filing of it: what it holds first.
+    let mut filing = world.pool.begin().await.expect("a transaction");
+    sqlx::query("UPDATE sync.held SET sent_at = sent_at WHERE replica_id = $1")
+        .bind(replica)
+        .execute(&mut *filing)
+        .await
+        .expect("what it holds");
+    let looked = AtomicBool::new(false);
+    let relay = async {
+        let mut tx = world.pool.begin().await.expect("a transaction");
+        let done = world.engine.observe(&mut tx).await;
+        if done.is_ok() {
+            tx.commit().await.expect("commit");
+        }
+        looked.store(true, Ordering::SeqCst);
+        done
+    };
+    let filed = async {
+        // Once the relay looked, or waits for a lock.
+        for _ in 0..500 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                  WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(&world.pool)
+            .await
+            .expect("activity");
+            if waiting > 0 || looked.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Then what it says of its versions.
+        let said = sqlx::query(
+            "INSERT INTO sync.accepted (replica_id, relation, version) VALUES ($1, 'tags', '2') \
+             ON CONFLICT (replica_id, relation) DO UPDATE SET version = EXCLUDED.version, \
+               pending = true WHERE sync.accepted.version <> EXCLUDED.version",
+        )
+        .bind(replica)
+        .execute(&mut *filing)
+        .await;
+        if said.is_ok() {
+            filing.commit().await.expect("commit");
+        }
+        said.map(|_| ())
+    };
+    let (looked, filed) = tokio::join!(relay, filed);
+    assert!(looked.is_ok(), "the relay looked: {looked:?}");
+    assert!(filed.is_ok(), "the upload was filed: {filed:?}");
+}
+
+/// A row a replica that read its snapshot otherwise refuses to let go of,
+/// after it caught up, is held refused — not lagged: nothing of it is to go
+/// again, and the replica is shown lagging in no table.
+#[sqlx::test(migrations = false)]
+async fn a_row_kept_after_catching_up_is_not_shown_lagging(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let partition = world.partitions[0];
+    let [replica, _] = world.of(partition).await[..] else {
+        panic!("two replicas")
+    };
+    // It read what it holds at a version it was sent at by no one.
+    world.says(replica, &[("tags", "1")]).await;
+    world.settle().await;
+    world.says(replica, &[("tags", "2")]).await;
+    world.settle().await;
+    assert_eq!(world.lagging().await[&replica], [], "caught up");
+    // It keeps a tag the server deletes.
+    world.keeps = |table, _| table == "tags";
+    world
+        .exec(&format!(
+            "DELETE FROM fixture.tags WHERE partition_id = '{partition}' AND name = 'tag 1'"
+        ))
+        .await;
+    world.settle().await;
+    let refused: i64 = world
+        .count(&format!(
+            "SELECT count(*) FROM sync.held WHERE replica_id = '{replica}' \
+               AND relation = 'tags' AND refused IS NOT NULL"
+        ))
+        .await;
+    assert_eq!(refused, 1, "held refused");
+    assert_eq!(world.lagging().await[&replica], [], "nothing to go again");
+}
+
+/// A row a replica refused is not shown lagging, nor brings a catch-up:
+/// what goes of it is the row as it is, once the replica takes it.
+#[sqlx::test(migrations = false)]
+async fn a_row_refused_is_not_shown_lagging(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let partition = world.partitions[0];
+    let [replica, _] = world.of(partition).await[..] else {
+        panic!("two replicas")
+    };
+    // It refuses a tag renamed, before it says any version.
+    world.refuses =
+        |table, bytes| table == "tags" && TagRow::decode(bytes).is_ok_and(|t| t.name == "refused");
+    world
+        .exec(&format!(
+            "UPDATE fixture.tags SET name = 'refused' \
+              WHERE partition_id = '{partition}' AND name = 'tag 1'"
+        ))
+        .await;
+    world.settle().await;
+    // It read what it holds at a version it was sent at by no one; then
+    // it catches up.
+    world.says(replica, &[("tags", "1")]).await;
+    world.settle().await;
+    world.says(replica, &[("tags", "2")]).await;
+    world.settle().await;
+    assert_eq!(
+        world.lagging().await[&replica],
+        [],
+        "the refused row is no lagged one"
+    );
+}
+
+/// The server's side of the world, as a host builds it: a build of the
+/// host's `schema` version, with `codecs`.
+async fn server(
+    world: &World,
+    codecs: Vec<Codec<()>>,
+    schema: u64,
+    allow_rollback: bool,
+) -> crate::run::server::Server<crate::run::server::Anyone, Wire> {
+    crate::run::server::Server::new(
+        world.pool.clone(),
+        vec![crate::plan::Audience::new("test", REPLICAS, codecs)],
+        Wire::new(1),
+        crate::run::server::Anyone::new(world.pool.clone()),
+        crate::run::server::Settings {
+            schema_version: schema,
+            allow_rollback,
+            ..crate::run::server::Settings::default()
+        },
+    )
+    .await
+    .expect("a server")
+}
+
+/// 16 and 17. Two builds side by side, during a deploy: the one of the
+/// earlier schema version does not run the relay once the later one ran
+/// it — no refresh back and forth — unless its host allows going back, and
+/// then it sends what its declaration makes arrive different, as any deploy.
+#[sqlx::test(migrations = false)]
+async fn a_build_of_an_earlier_schema_stands_by_unless_allowed_back(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![lists(), Codec::json::<Card>(None), wide_tags()],
+        )
+        .await;
+    world.settle().await;
+    let plain = || vec![lists(), Codec::json::<Card>(None), wide_tags()];
+    let shouting = || {
+        vec![
+            lists(),
+            Codec::json::<Card>(None),
+            Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+        ]
+    };
+    let refreshes = "SELECT count(*) FROM sync.notes WHERE kind = 'refresh'";
+    let before = world.count(refreshes).await;
+    let later = server(&world, shouting(), 2, false).await;
+    while later.pass_now().await.expect("a pass").unwrap_or_default() > 0 {}
+    assert_eq!(
+        world.count(refreshes).await,
+        before + 1,
+        "the later build's"
+    );
+    let earlier = server(&world, plain(), 1, false).await;
+    for _ in 0..3 {
+        assert_eq!(
+            earlier.pass_now().await.expect("asked"),
+            None,
+            "the earlier build stands by"
+        );
+        assert_eq!(later.pass_now().await.expect("a pass"), Some(0));
+    }
+    assert_eq!(
+        world.count(refreshes).await,
+        before + 1,
+        "no refresh back and forth"
+    );
+    let back = server(&world, plain(), 1, true).await;
+    while back.pass_now().await.expect("a pass").unwrap_or_default() > 0 {}
+    assert_eq!(
+        world.count(refreshes).await,
+        before + 2,
+        "going back refreshes what it writes"
+    );
+    let ran: Option<i64> = sqlx::query_scalar("SELECT schema_version FROM sync.version")
+        .fetch_one(&world.pool)
+        .await
+        .unwrap();
+    assert_eq!(ran, Some(1));
+    // What every replica was sent is what the build that went back writes:
+    // the next refresh of its declaration would find nothing to send.
+    let stale: i64 = world
+        .count("SELECT count(*) FROM sync.notes WHERE kind = 'refresh' AND done_at IS NULL")
+        .await;
+    assert_eq!(stale, 0, "both refreshes done");
+}
+
+/// A version said in an upload a process of another build files — one that
+/// declares another, during a deploy that runs two — is judged by the relay,
+/// by what it declares: the replica caught up is refreshed all the same.
+#[sqlx::test(migrations = false)]
+async fn a_version_filed_by_another_build_is_judged_by_the_relay(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let replica = *world.replicas.keys().next().expect("a replica");
+    // Filed by the earlier build, which declares no version.
+    let earlier = crate::wish::with_wishes(vec![lists(), Codec::json::<Card>(None), wide_tags()])
+        .expect("the codecs");
+    let current = std::mem::replace(&mut world.codecs, earlier);
+    world.says(replica, &[("tags", "2")]).await;
+    world.codecs = current;
+    world.pass().await;
+    let refreshed: i64 = world
+        .count(&format!(
+            "SELECT count(*) FROM sync.notes WHERE kind = 'refresh' AND replica_id = '{replica}'"
+        ))
+        .await;
+    assert_eq!(refreshed, 1, "the relay refreshes it");
+}
+
+/// A version a replica says that cannot be kept — a text the database
+/// refuses — holds back nothing else its message says: what it applied is
+/// recorded.
+#[sqlx::test(migrations = false)]
+async fn a_version_that_cannot_be_kept_holds_back_what_was_applied(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let replica = *world.replicas.keys().next().expect("a replica");
+    sqlx::query("UPDATE sync.replicas SET applied_sequence = NULL WHERE replica_id = $1")
+        .bind(replica)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.says(replica, &[("tags", "\0")]).await;
+    let applied: Option<i64> =
+        sqlx::query_scalar("SELECT applied_sequence FROM sync.replicas WHERE replica_id = $1")
+            .bind(replica)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    assert!(applied.is_some(), "what it applied is recorded");
+}
+
+/// The relay's look at the host's schema version is the engine's, as the
+/// engine's role: a login that may not read where it is kept itself,
+/// running as a role that may, runs the relay.
+#[sqlx::test(migrations = false)]
+async fn the_schema_version_is_read_as_the_engines_role(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let suffix = Uuid::now_v7().simple();
+    let (owner, login) = (
+        format!("sync_owner_{suffix}"),
+        format!("sync_login_{suffix}"),
+    );
+    world
+        .exec(&format!(
+            "CREATE ROLE {owner} NOLOGIN SUPERUSER; \
+             CREATE ROLE {login} LOGIN NOINHERIT PASSWORD 'login'; \
+             GRANT {owner} TO {login}; \
+             GRANT USAGE ON SCHEMA sync TO {login}; \
+             GRANT ALL ON ALL TABLES IN SCHEMA sync TO {login}; \
+             GRANT ALL ON ALL SEQUENCES IN SCHEMA sync TO {login}; \
+             REVOKE ALL ON sync.version FROM {login};"
+        ))
+        .await;
+    let options = (*world.pool.connect_options())
+        .clone()
+        .username(&login)
+        .password("login")
+        .statement_cache_capacity(0);
+    let as_login = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await
+        .expect("a pool of the login");
+    let server = crate::run::server::Server::new(
+        as_login.clone(),
+        vec![crate::plan::Audience::new("test", REPLICAS, first())],
+        Wire::new(1),
+        crate::run::server::Anyone::new(as_login.clone()),
+        crate::run::server::Settings {
+            role: Some(owner.clone()),
+            ..crate::run::server::Settings::default()
+        },
+    )
+    .await
+    .expect("a server");
+    assert!(server.pass_now().await.expect("a pass").is_some());
+    as_login.close().await;
+    world
+        .exec(&format!(
+            "DROP OWNED BY {login}; DROP ROLE {login}; DROP ROLE {owner};"
+        ))
+        .await;
+}
+
+/// Versions said in an upload whose seal is not the server's are not
+/// taken, as nothing else it says of itself is.
+#[sqlx::test(migrations = false)]
+async fn versions_said_under_a_seal_not_the_servers_are_not_taken(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let replica = *world.replicas.keys().next().expect("a replica");
+    let last: i64 =
+        sqlx::query_scalar("SELECT last_sequence FROM sync.chains WHERE replica_id = $1")
+            .bind(replica)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    let mut up =
+        crate::testkit::confirmation(&world.pool, replica, u64::try_from(last).unwrap()).await;
+    up.mac = vec![0; 16];
+    up.versions = vec![crate::envelope::TableVersion {
+        table: "tags".to_owned(),
+        version: "2".to_owned(),
+    }];
+    crate::testkit::file(&world.pool, &world.codecs, &up, replica, &()).await;
+    assert_eq!(
+        world.count("SELECT count(*) FROM sync.accepted").await,
+        0,
+        "not taken"
+    );
 }

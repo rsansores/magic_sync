@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-Schemas: server 9, replica 6 (unchanged). Protocol 1 (unchanged). Dashboard
-contract 2 (unchanged: fields, a type and an answer added).
+Schemas: server 9, replica 6 (unchanged). Protocol 1 (unchanged: a field
+added). Dashboard contract 2 (unchanged: fields, a type and an answer
+added).
 
 - **Marks, and the life of a replica.** A mark (`Engine::mark`) is a
   snapshot of the server's transactions, kept in `sync.marks` with the last
@@ -130,6 +131,42 @@ contract 2 (unchanged: fields, a type and an answer added).
   the note kinds `refresh`, `rebase` and `reruled`, and `notes_refresh`.
   API: `plan::Audience::{allow_full_table, allow_reprovision}`,
   `run::server::Settings::refresh_batch` (server).
+
+- **A replica says how it maps each table, and is refreshed only at the
+  version declared; two builds side by side do not take turns.** A replica
+  of an earlier build ignores what it does not know, and would hold less
+  than the server records sending it. A replica now says, on its first
+  lane with what it applied, the version of each table's mapping (`Up`'s
+  new field `versions`, protocol 1 unchanged: a field added; PROTOCOL.md
+  5.2 and A.7, and the conformance list) — and says its last applied again
+  with its first message once it starts, so a build that maps a table
+  otherwise says so at once; one that says nothing is of the empty
+  version. A refresh sends nothing to a replica of another version
+  than the one declared: it marks what would arrive different
+  (`sync.held.lagged`), as it marks a change sent to one; once it says it
+  is of the version declared, that table is refreshed for it alone — the
+  rows marked, and any whose bytes differ from what it was sent. What a
+  replica is sent before it says any version — a new one's snapshot — was
+  sent at the version declared then: read at the first it says, or at the
+  one declared now, nothing of it goes again (a new replica of the current
+  build is not sent its snapshot twice); read at another, all of it does
+  once it catches up. Each replica's status lists the tables it maps at
+  another version than declared, or holds rows of still to go again
+  (`ReplicaOverview::lagging`): a replica that never says versions shows
+  every table whose version is declared. `Settings::schema_version` (0 by
+  default) is the host's schema version: a relay of a lower one than the
+  relay that last ran stands by rather than take the lock — no refresh
+  back and forth while two builds run — unless `Settings::allow_rollback`. A replica's main-lane message
+  keeps room for the last applied only until it carries it, so the rows
+  fill what is left. **Behaviour: a server that declares a
+  `Codec::version`** refreshes no replica that does not say it maps the
+  table at that version — a replica of an earlier release, or one of the
+  host's own that does not send `versions` yet. Server schema step 9:
+  `sync.accepted`, `sync.held.lagged` (and the index `held_lagged`),
+  `sync.version.schema_version`. API:
+  `run::server::Settings::{schema_version, allow_rollback}`,
+  `status::{ReplicaOverview::lagging, TableLagging}` (server); the
+  dashboard's `ReplicaRow.lagging` and the contract's `TableLagging`.
 
 ## 0.8.0 — 2026-12-20
 

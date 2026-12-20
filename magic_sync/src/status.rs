@@ -478,6 +478,31 @@ pub struct ReplicaOverview {
     pub filed: Vec<TableFiled>,
     /// Its settings' wishes, by where they stand.
     pub wishes: WishCounts,
+    /// The tables it maps at another version than its audience declares —
+    /// one that never said a version maps every table at the empty one —
+    /// or holds rows of sent while it did: a refresh of such a table is not
+    /// sent it, and what was sent it meanwhile goes again once it says the
+    /// version declared. Empty while it is of every version declared.
+    pub lagging: Vec<TableLagging>,
+}
+
+/// A table a replica maps at another version than its audience declares,
+/// or holds rows of it read otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[non_exhaustive]
+pub struct TableLagging {
+    /// The table.
+    pub table: String,
+    /// The version of its mapping the audience declares: empty, none.
+    pub declared: String,
+    /// The version the replica last said it maps it at: `None`, it never
+    /// said one.
+    pub said: Option<String>,
+    /// Rows of it the replica holds that go again once it says the version
+    /// declared: sent while it read the table otherwise, or written
+    /// otherwise since.
+    pub lagged: i64,
 }
 
 /// What a replica wrote and the server has not filed, as of when it said so.
@@ -1986,6 +2011,7 @@ impl Engine {
         .bind(scoped.ids())
         .fetch_all(&mut *conn)
         .await?;
+        let mut lagging = self.lagging(conn, scoped).await?;
         let mut states = ReplicaCounts::default();
         let mut replicas: Vec<ReplicaOverview> = recorded
             .into_iter()
@@ -2067,6 +2093,7 @@ impl Engine {
                         refused: r.wishes_refused,
                         superseded: r.wishes_superseded,
                     },
+                    lagging: lagging.remove(&r.replica).unwrap_or_default(),
                 }
             })
             .collect();
@@ -2079,6 +2106,70 @@ impl Engine {
             )
         });
         Ok(Fleet { states, replicas })
+    }
+
+    /// The tables each replica of the scope maps at another version than
+    /// its audience declares, or holds rows of sent while it did, by
+    /// replica.
+    async fn lagging(
+        &self,
+        conn: &mut Conn,
+        scoped: &Scoped,
+    ) -> Result<HashMap<Uuid, Vec<TableLagging>>, Error> {
+        let ids = scoped.ids();
+        let said: Vec<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT replica_id, relation, version FROM sync.accepted WHERE replica_id = ANY($1)",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        let said: HashMap<(Uuid, String), String> = said
+            .into_iter()
+            .map(|(replica, table, version)| ((replica, table), version))
+            .collect();
+        let lagged: Vec<(Uuid, String, i64)> = sqlx::query_as(&format!(
+            "SELECT replica_id, relation, count(*) FROM sync.held h \
+              WHERE replica_id = ANY($1) AND lagged AND NOT {REFUSED} GROUP BY 1, 2"
+        ))
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        // And what it was sent before it said a version it showed it read
+        // otherwise.
+        let misread: Vec<(Uuid, String, i64)> = sqlx::query_as(&format!(
+            "SELECT a.replica_id, a.relation, \
+                    (SELECT count(*) FROM sync.held h WHERE h.replica_id = a.replica_id \
+                        AND h.relation = a.relation AND h.lagged IS NULL AND NOT {REFUSED}) \
+               FROM sync.accepted a WHERE a.replica_id = ANY($1) AND a.misread"
+        ))
+        .bind(&ids)
+        .fetch_all(&mut *conn)
+        .await?;
+        let mut counted: HashMap<(Uuid, String), i64> = HashMap::new();
+        for (replica, table, n) in lagged.into_iter().chain(misread) {
+            *counted.entry((replica, table)).or_default() += n;
+        }
+        let lagged = counted;
+        let mut out: HashMap<Uuid, Vec<TableLagging>> = HashMap::new();
+        for &(replica, _) in &scoped.replicas {
+            let Some(&a) = scoped.of.get(&replica) else {
+                continue;
+            };
+            for plan in &self.audiences[a].plans {
+                let key = (replica, plan.table.to_owned());
+                let said = said.get(&key);
+                let lagged = lagged.get(&key).copied().unwrap_or(0);
+                if said.map_or("", String::as_str) != plan.version || lagged > 0 {
+                    out.entry(replica).or_default().push(TableLagging {
+                        table: plan.table.to_owned(),
+                        declared: plan.version.to_owned(),
+                        said: said.cloned(),
+                        lagged,
+                    });
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Each table of each audience of the scope, over that audience's
@@ -2265,6 +2356,7 @@ pub(crate) mod tests {
             (Failing::docs(), Failing::decl(&cfg)),
             (Silent::docs(), Silent::decl(&cfg)),
             (TableFiled::docs(), TableFiled::decl(&cfg)),
+            (TableLagging::docs(), TableLagging::decl(&cfg)),
             (Health::docs(), Health::decl(&cfg)),
             (Unhashable::docs(), Unhashable::decl(&cfg)),
             (Baseline::docs(), Baseline::decl(&cfg)),

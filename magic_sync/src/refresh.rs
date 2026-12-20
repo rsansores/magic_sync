@@ -17,7 +17,11 @@
 //! the columns dropped until its own migration drops them, which changes
 //! nothing it holds of what the server sends. A row whose fingerprint is
 //! the same is neither sent nor touched, and nothing is swept: a refresh
-//! sends what would arrive different, and only that.
+//! sends what would arrive different, and only that. To a replica that maps
+//! the table at another version than the one declared it sends nothing: it
+//! marks what would arrive different (`sync.held.lagged`), which goes once
+//! the replica says it is of the version declared
+//! ([`crate::plan::Engine::caught_up`]).
 //!
 //! Where the note is moves on in the same transaction as the messages are
 //! written, so a pass that does not commit is taken again whole, and one
@@ -182,8 +186,15 @@ pub(crate) async fn step<P: Sync + 'static>(
     // version was sent and planned again no way is compared as any: what
     // it is sent now is the row as it is.
     let stale = crate::plan::stale(crate::baseline::NEWEST);
-    let held: Vec<(Uuid, String, i64)> = sqlx::query_as(&format!(
-        "SELECT h.replica_id, h.row_key, h.sent_hash FROM sync.held h {replicas} \
+    // Each with whether its replica maps the table at the version declared
+    // — none said is the empty version. One of another would read the rows
+    // otherwise: what would arrive different is not sent it but marked
+    // lagged, and sent once it says it is of the version declared.
+    let held: Vec<(Uuid, String, i64, Option<bool>, bool)> = sqlx::query_as(&format!(
+        "SELECT h.replica_id, h.row_key, h.sent_hash, coalesce(h.lagged, a.misread), \
+                coalesce(a.version, '') = $6 \
+           FROM sync.held h {replicas} \
+           LEFT JOIN sync.accepted a ON a.replica_id = h.replica_id AND a.relation = h.relation \
           WHERE h.relation = $1 AND h.row_key = ANY($5) AND h.sent_hash IS NOT NULL \
             AND NOT {refused} AND NOT ({stale} AND {PLANNED}) \
             AND NOT {provisioning}",
@@ -195,11 +206,12 @@ pub(crate) async fn step<P: Sync + 'static>(
     .bind(note.partition)
     .bind(note.replica)
     .bind(&keys)
+    .bind(planner.plans[i].version)
     .fetch_all(&mut *conn)
     .await?;
     let wanted: Vec<String> = held
         .iter()
-        .map(|(_, key, _)| key.clone())
+        .map(|(_, key, _, _, _)| key.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -217,9 +229,27 @@ pub(crate) async fn step<P: Sync + 'static>(
         .map(|(key, bytes)| (key.as_str(), crate::baseline::sent_hash(json, bytes)))
         .collect();
     let mut differ = (Vec::new(), Vec::new(), Vec::new());
-    for (replica, key, sent) in &held {
+    let mut lagging = (Vec::new(), Vec::new());
+    for (replica, key, sent, lagged, current) in &held {
+        let lagged = *lagged == Some(true);
         if let Some(now) = hashes.get(key.as_str()) {
-            if now != sent {
+            if note.rebase {
+                // Only columns dropped: the replica holds what it was sent
+                // and more, whatever its version.
+                if now != sent {
+                    differ.0.push(*replica);
+                    differ.1.push(key.as_str());
+                    differ.2.push(*now);
+                }
+            } else if !current {
+                // Of another version: sent once it is of this one.
+                if now != sent && !lagged {
+                    lagging.0.push(*replica);
+                    lagging.1.push(key.as_str());
+                }
+            } else if now != sent || lagged {
+                // Or sent while the replica read the table otherwise: what
+                // it made of it is not what was sent.
                 differ.0.push(*replica);
                 differ.1.push(key.as_str());
                 differ.2.push(*now);
@@ -228,10 +258,29 @@ pub(crate) async fn step<P: Sync + 'static>(
             // Gone from the server: what goes of it is a delete, which its
             // own change sends.
         } else if let Some(why) = encoded.failed.get(key) {
-            stepped
-                .blocked
-                .insert((*replica, i, key.clone()), why.clone());
+            if *current {
+                stepped
+                    .blocked
+                    .insert((*replica, i, key.clone()), why.clone());
+            } else if !lagged {
+                // Looked at again once the replica is of the version
+                // declared: planned around then, as for any.
+                lagging.0.push(*replica);
+                lagging.1.push(key.as_str());
+            }
         }
+    }
+    if !lagging.0.is_empty() {
+        sqlx::query(
+            "UPDATE sync.held h SET lagged = true \
+               FROM unnest($1::uuid[], $2::text[]) AS u(r, k) \
+              WHERE h.replica_id = u.r AND h.relation = $3 AND h.row_key = u.k",
+        )
+        .bind(&lagging.0)
+        .bind(&lagging.1)
+        .bind(&note.table)
+        .execute(&mut *conn)
+        .await?;
     }
     if note.rebase {
         stepped.rebased = sqlx::query(

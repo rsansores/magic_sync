@@ -76,8 +76,24 @@ the declaration it last ran with, and the fingerprints of what was sent:
   remove the call once the deploy ran.
 
 The step also adds `sync.notes.audience` and the note kinds `refresh`,
-`rebase` and `reruled`, with an index of them (`notes_refresh`): a role
-granted table by table needs nothing more than it had on `sync.notes`.
+`rebase` and `reruled`, with an index of them (`notes_refresh`);
+`sync.accepted`, what each replica says of the version of each table's
+mapping; `sync.held.lagged`, with an index of the rows marked
+(`held_lagged`); and `sync.version.schema_version`, your
+schema's version the relay last ran with. A role granted table by table
+needs `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `sync.accepted`, and
+one that files uploads `SELECT` on `sync.audiences`; one that reads a
+status, `SELECT` on `sync.accepted`.
+
+A replica of 0.9.0 says, with what it applied, the version of each
+table's mapping ([Changing the schema without
+resending](schema-changes.md#replicas-of-another-build)); one of an earlier
+release says nothing, and is of the empty version: as long as you declare
+no `Codec::version`, nothing changes. Declare one, and a replica that does
+not say it — an earlier build of ours, or a replica of your own that does
+not send `versions` yet — is sent no refresh of that table until it does.
+Give each build [`Settings::schema_version`](schema-changes.md#two-builds-at-once)
+before a deploy that runs two side by side.
 
 ### 0.7.0: the fingerprints of what was sent
 

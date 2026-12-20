@@ -241,7 +241,15 @@ filed: Array<TableFiled>,
 /**
  * Its settings' wishes, by where they stand.
  */
-wishes: WishCounts, };
+wishes: WishCounts, 
+/**
+ * The tables it maps at another version than its audience declares —
+ * one that never said a version maps every table at the empty one —
+ * or holds rows of sent while it did: a refresh of such a table is not
+ * sent it, and what was sent it meanwhile goes again once it says the
+ * version declared. Empty while it is of every version declared.
+ */
+lagging: Array<TableLagging>, };
 
 /**
  * How many replicas are in each state.
@@ -478,6 +486,31 @@ table: string,
  * When a row of it was last filed.
  */
 last_filed_at: string, };
+
+/**
+ * A table a replica maps at another version than its audience declares,
+ * or holds rows of it read otherwise.
+ */
+export type TableLagging = { 
+/**
+ * The table.
+ */
+table: string, 
+/**
+ * The version of its mapping the audience declares: empty, none.
+ */
+declared: string, 
+/**
+ * The version the replica last said it maps it at: `None`, it never
+ * said one.
+ */
+said: string | null, 
+/**
+ * Rows of it the replica holds that go again once it says the version
+ * declared: sent while it read the table otherwise, or written
+ * otherwise since.
+ */
+lagged: number, };
 
 /**
  * What the engine is waiting on, over a scope: each entry is either the

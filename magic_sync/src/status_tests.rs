@@ -987,6 +987,19 @@ async fn the_json_a_dashboard_reads_is_the_contract(pool: crate::DbPool) {
     .execute(&world.pool)
     .await
     .unwrap();
+    // `synced` says it maps items at a version the server does not declare,
+    // and holds a row sent while it did.
+    sqlx::query(
+        "WITH said AS (INSERT INTO sync.accepted (replica_id, relation, version) \
+                       VALUES ($1, 'items', '1')) \
+         UPDATE sync.held SET lagged = true \
+          WHERE replica_id = $1 AND relation = 'items' AND row_key = $2",
+    )
+    .bind(synced)
+    .bind(one.to_string())
+    .execute(&world.pool)
+    .await
+    .unwrap();
 
     let mut conn = world.pool.acquire().await.unwrap();
     let overview = world

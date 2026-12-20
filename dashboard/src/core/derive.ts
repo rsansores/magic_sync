@@ -10,6 +10,7 @@ import type {
   ReplicaProgress,
   ReplicaState,
   RowState,
+  TableLagging,
   TableOverview,
   WishCounts,
   WishState,
@@ -65,6 +66,10 @@ export interface ReplicaRow {
   backlog: { unsent: number; unfiled: number; setAside: number; waits: boolean; at: number | null } | null
   /** Its settings' wishes, by where they stand. */
   wishes: WishCounts
+  /** The tables it maps at another version than the server declares, or
+   * holds rows of still to go again: one that never says its versions lists
+   * every table whose version is declared. */
+  lagging: TableLagging[]
   source: ReplicaOverview
 }
 
@@ -242,6 +247,8 @@ function replicaRow(r: ReplicaOverview, options: SummaryOptions): ReplicaRow {
         : null,
     // An engine that predates wishes says nothing of them.
     wishes: r.wishes ?? { pending: 0, waiting: 0, refused: 0, superseded: 0 },
+    // Nor does one that predates versions of its tables.
+    lagging: r.lagging ?? [],
     source: r,
   }
 }

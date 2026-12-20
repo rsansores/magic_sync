@@ -30,6 +30,7 @@ export default {
         "digests_dropped_at": null,
         "failures": 0,
         "filed": [],
+        "lagging": [],
         "last_error": null,
         "last_heard_at": "2026-01-01T00:00:00.123456Z",
         "lifecycle": "provisioning",

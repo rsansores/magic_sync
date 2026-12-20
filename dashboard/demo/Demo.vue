@@ -71,6 +71,7 @@ function replica(i: number, scenario: Scenario): ReplicaOverview {
     backlog: null,
     filed: [{ table: 'receipts', last_filed_at: ago(2 + i) }],
     wishes: { pending: 0, waiting: 0, refused: 0, superseded: 0 },
+    lagging: [],
   }
   if (scenario === 'healthy') return base
   if (i % 5 === 1) return { ...base, state: 'catching_up', unconfirmed: true, waiting_since: ago(1) }
@@ -95,6 +96,8 @@ function replica(i: number, scenario: Scenario): ReplicaOverview {
     }
   if (i === 11)
     return { ...base, state: 'catching_up', wishes: { pending: 1, waiting: 1, refused: 1, superseded: 0 } }
+  // A register of an earlier build: it never said how it maps prices.
+  if (i === 15) return { ...base, lagging: [{ table: 'prices', declared: '2', said: null, lagged: 12 }] }
   if (scenario === 'attention' && i === 2)
     return { ...base, state: 'awaiting_fix', quarantined: 2, awaiting_fix: 2 }
   if (scenario === 'attention' && i === 9)

@@ -481,6 +481,18 @@ newest message it could not follow, on every `Up` of its first lane, with
 its last applied, until a snapshot begins; and it **must** send one at once
 whenever that sequence grows. The server answers with a snapshot (A.2).
 
+With its last applied, a replica **should** say how it maps the rows of each
+table it holds from the server: `versions`, one `TableVersion` per table —
+its name, and the version of the mapping, a label of the host's, empty for
+none (section 3). The server sends a table's rows again, after a deploy that
+writes them otherwise, only to a replica of the version it declares: one of
+another would read them otherwise. What a replica says stands until it says
+otherwise; one that never says is of the empty version. A replica whose
+build changes how it reads a table says so with its next `Up` that carries
+what it applied, and is then sent the rows whose bytes differ from what it
+was sent (A.7). The field is new in protocol 1: a server of an earlier build
+ignores it.
+
 ---
 
 ## 6. Rejections
@@ -791,6 +803,10 @@ A replica implementation is complete when:
 - [ ] it reports digests with the fingerprint above (optional, recommended);
 - [ ] it says its backlog when it changes, what the `Up` carries left out,
       with the age of each table's oldest row (optional, recommended);
+- [ ] it says the version of each table's mapping with what it applied, as
+      its host declares them (5.2; optional, recommended: one that never
+      says is of the empty version);
+- [ ] it reads a JSON column that is not there as null (section 3);
 - [ ] it says its keepalive, and keeps it (optional, recommended);
 - [ ] if it holds settings: it holds their wishes as a two-way table, takes
       no answer from the server, carries each out after the message that
@@ -1002,6 +1018,20 @@ encoding, and encodes it as it sends the wish: the setting row it holds, or
 the one wished when it holds none, with the wished columns and the version the
 wish is based on laid over it. Table names beginning `sync_` are the
 engine's: no host table may take one.
+
+### A.7 How the server sends a table again after a deploy (section 5.2)
+
+A deploy that changes how a table's rows are written — a column, a type, a
+codec, the version of a mapping — makes the server compare each row a
+replica holds, as it would send it now, with what it sent: it keeps a
+fingerprint of each row it sent each replica. A row that differs is sent as
+an ordinary row of a `Down`, and nothing else is: no snapshot, no sweep. It
+does so only for a replica that said it maps the table at the version the
+server declares (`versions`, 5.2); a row it sends meanwhile to a replica of
+another version, it marks, and once that replica says it is of the version
+declared, it sends it those rows and the ones that differ, it alone. A
+change of which row is which — a key, the replicas themselves — is the one
+a deploy provisions replicas again for, and only when the host allows it.
 
 ---
 

@@ -6145,3 +6145,172 @@ mod wishes;
 
 #[path = "replica_status_tests.rs"]
 mod status_of;
+
+/// What the replica applied, what it refused and the version of each
+/// table's mapping go on its main lane together only while they fit the
+/// transport: the versions, said with the next message — the last applied
+/// with them, again — wait rather than make one larger than it takes.
+#[sqlx::test(migrations = false)]
+async fn the_versions_go_only_where_they_fit(pool: SqlitePool) {
+    let bytes = ENVELOPE_ROOM + 1;
+    let mut said = (0, 0);
+    for refused in 40..80 {
+        let settings = Settings {
+            outbox: Outbox {
+                limits: Limits::new(500, bytes).unwrap(),
+                ..Outbox::default()
+            },
+            ..Settings::default()
+        };
+        // A database of its own for each.
+        let file = std::env::temp_dir().join(format!("magic_sync_versions_{}.db", Uuid::now_v7()));
+        let pool = SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&file)
+                .create_if_missing(true),
+        )
+        .await
+        .expect("a database");
+        // Versions of a long label, which the room kept for what was
+        // applied does not cover.
+        const LONG: &str = "a version whose label is longer than the room a message keeps \
+                            for the last message applied, so that a message full of what the \
+                            replica refused has no room left for it";
+        let codecs = codecs().into_iter().map(|c| c.version(LONG)).collect();
+        let w = world_of(pool, TABLES, settings, codecs).await;
+        let broken: Vec<(WireKey, Vec<u8>)> = (0..refused)
+            .map(|_| (key(&[&Uuid::now_v7().to_string()]), vec![0xff]))
+            .collect();
+        w.receive(&down(1, "", vec![upserts("items", broken)]))
+            .await;
+        while let Some(up) = w.up(0, false).await {
+            assert!(
+                up.encoded_len() <= bytes,
+                "{} bytes in a message of {bytes}: {} refused, {} versions",
+                up.encoded_len(),
+                up.rejected.len(),
+                up.versions.len()
+            );
+            if up.sequence > 0 {
+                if up.versions.is_empty() {
+                    said.0 += 1;
+                    // Left to the next, which says the last applied again
+                    // with them.
+                    let next = loop {
+                        let next = w.up(0, false).await.expect("the versions, still to say");
+                        if next.sequence > 0 {
+                            break next;
+                        }
+                    };
+                    assert_eq!(next.sequence, up.sequence);
+                    assert!(!next.versions.is_empty(), "said with the next");
+                } else {
+                    said.1 += 1;
+                }
+                break;
+            }
+        }
+        drop(w);
+        let _ = std::fs::remove_file(&file);
+    }
+    assert!(said.0 > 0 && said.1 > 0, "with and without room: {said:?}");
+    drop(pool);
+}
+
+/// A replica started again — of a build that maps a table otherwise —
+/// says its last applied again with its first message, and with it how it
+/// maps each table, though nothing new came: the server learns of the
+/// build at once, not with the next message it sends.
+#[sqlx::test(migrations = false)]
+async fn a_replica_started_again_says_its_versions_at_once(pool: SqlitePool) {
+    let w = world(pool).await;
+    w.receive(&down(
+        1,
+        "",
+        vec![upserts("items", vec![item(Uuid::now_v7(), "one")])],
+    ))
+    .await;
+    let first = w.up(0, false).await.expect("what it applied");
+    assert!(first.sequence > 0);
+    assert!(w.up(0, false).await.is_none(), "nothing new to say");
+    let codecs: Vec<Codec<()>> = codecs().into_iter().map(|c| c.version("2")).collect();
+    let again = Replica::new(
+        w.pool.clone(),
+        codecs,
+        w.me,
+        w.uplink.clone(),
+        Settings::default(),
+    )
+    .await
+    .expect("started again");
+    again.send_lane(0, false).await.expect("sent");
+    let up = w
+        .uplink
+        .taken()
+        .pop()
+        .map(|(_, up)| up)
+        .expect("said at once");
+    assert_eq!(up.sequence, first.sequence, "its last applied, again");
+    assert!(
+        !up.versions.is_empty() && up.versions.iter().all(|v| v.version == "2"),
+        "{:?}",
+        up.versions
+    );
+}
+
+/// Versions that do not fit even a message carrying nothing but the last
+/// applied never will: the last applied is told without them, once, rather
+/// than said again and again.
+#[sqlx::test(migrations = false)]
+async fn versions_that_never_fit_do_not_hold_back_the_last_applied(pool: SqlitePool) {
+    // A label long enough that a message of the last applied and the
+    // versions is larger than the least limit a transport may have.
+    let long: &'static str = Box::leak("v".repeat(ENVELOPE_ROOM).into_boxed_str());
+    let codecs = || -> Vec<Codec<()>> { codecs().into_iter().map(|c| c.version(long)).collect() };
+    // The size of a message of the last applied and the versions.
+    let w = world_of(pool, TABLES, Settings::default(), codecs()).await;
+    w.receive(&down(
+        1,
+        "",
+        vec![upserts("items", vec![item(Uuid::now_v7(), "one")])],
+    ))
+    .await;
+    let whole = w.up(0, false).await.expect("what it applied").encoded_len();
+    drop(w);
+    for bytes in whole.saturating_sub(40)..whole + 40 {
+        let settings = Settings {
+            outbox: Outbox {
+                limits: Limits::new(500, bytes.max(ENVELOPE_ROOM + 1)).unwrap(),
+                ..Outbox::default()
+            },
+            ..Settings::default()
+        };
+        let file = std::env::temp_dir().join(format!("magic_sync_versions_{}.db", Uuid::now_v7()));
+        let pool = SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&file)
+                .create_if_missing(true),
+        )
+        .await
+        .expect("a database");
+        let w = world_of(pool, TABLES, settings, codecs()).await;
+        w.receive(&down(
+            1,
+            "",
+            vec![upserts("items", vec![item(Uuid::now_v7(), "one")])],
+        ))
+        .await;
+        let mut said = 0;
+        while let Some(up) = w.up(0, false).await {
+            if up.sequence > 0 {
+                said += 1;
+            }
+            assert!(
+                said <= 2,
+                "a limit of {bytes}: the last applied said again and again"
+            );
+        }
+        drop(w);
+        let _ = std::fs::remove_file(&file);
+    }
+}

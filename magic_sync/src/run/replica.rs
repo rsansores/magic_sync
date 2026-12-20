@@ -320,6 +320,12 @@ impl<P: Sync + 'static, I: Identity, U: Uplink> Replica<P, I, U> {
         let mut conn = pool.acquire().await?;
         replica::checked(&mut conn, &codecs.iter().collect::<Vec<_>>()).await?;
         replica::evict::check(&mut conn, &codecs, &settings.evict).await?;
+        // The last applied is said again with the first message, and with
+        // it how this build maps each table: a build that reads a table
+        // otherwise than the one before says so though nothing new came.
+        sqlx::query("UPDATE sync_applied SET acknowledged = 0 WHERE id = 1")
+            .execute(&mut *conn)
+            .await?;
         let offered = replica::retry_set_aside(&mut conn).await?;
         if offered > 0 {
             tracing::info!(offered, "sync: writes set aside go up again");

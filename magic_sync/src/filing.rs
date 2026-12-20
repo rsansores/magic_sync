@@ -510,6 +510,60 @@ async fn said<P: Sync + 'static>(
     if let Some(told) = &upload.backlog {
         backlog(conn, sender, told).await?;
     }
+    // Said with what it applied: only what the server sealed is taken.
+    if matches!(confirmed, Confirmed::Applied(..)) && !upload.versions.is_empty() {
+        // Apart, as the digests: versions that cannot be kept hold back
+        // nothing else the upload says.
+        crate::row::savepoint(conn).await?;
+        let kept = versions(conn, codecs, sender, &upload.versions).await;
+        if let Err(e) = crate::row::released(conn, kept).await? {
+            tracing::error!(%sender, "sync: a replica's versions could not be kept — left out: {e}");
+        }
+    }
+    Ok(())
+}
+
+/// What a replica says of the version of each table's mapping — of the
+/// tables `codecs` send down — kept, each one said the first time or
+/// changed marked for the relay to look at
+/// ([`crate::plan::Engine::caught_up`]): the relay, of whatever build files
+/// this, judges by what it declares. The first one said is kept beside the
+/// version declared as the relay last ran ([`crate::plan::Shapes`]): what
+/// the replica was sent before it said any was sent at that one. A table it
+/// does not say is as it was.
+async fn versions<P: Sync + 'static>(
+    conn: &mut Conn,
+    codecs: &[Codec<P>],
+    sender: Uuid,
+    said: &[envelope::TableVersion],
+) -> Result<(), Error> {
+    let (tables, versions): (Vec<&str>, Vec<&str>) = said
+        .iter()
+        .filter(|v| {
+            codecs
+                .iter()
+                .any(|c| c.table.mirror.sent_down() && c.table.name == v.table)
+        })
+        .map(|v| (v.table.as_str(), v.version.as_str()))
+        .unzip();
+    sqlx::query(
+        "INSERT INTO sync.accepted (replica_id, relation, version, pending, first_version, \
+                                    first_declared) \
+         SELECT DISTINCT ON (t) $1, t, v, true, v, \
+                coalesce((SELECT d.tables -> 'tables' -> t ->> 'version' \
+                                 FROM sync.replicas r JOIN sync.audiences d ON d.name = r.audience \
+                                WHERE r.replica_id = $1), '') \
+           FROM unnest($2::text[], $3::text[]) AS s(t, v) \
+          ORDER BY t \
+         ON CONFLICT (replica_id, relation) DO UPDATE SET version = EXCLUDED.version, \
+           said_at = now(), pending = true \
+          WHERE sync.accepted.version <> EXCLUDED.version",
+    )
+    .bind(sender)
+    .bind(&tables)
+    .bind(&versions)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
@@ -892,10 +946,11 @@ async fn refuse(
                 return Ok(None);
             }
             // Held again, refused: a row the comparison did not count, and
-            // counts no more than before.
+            // counts no more than before — nor goes again for a version.
             let held = sqlx::query(
-                "INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence, refused) \
-                 VALUES ($1, $2, $3, $5, $4, $4) \
+                "INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence, refused, \
+                                        lagged) \
+                 VALUES ($1, $2, $3, $5, $4, $4, false) \
                  ON CONFLICT (replica_id, relation, row_key) DO NOTHING",
             )
             .bind(replica)

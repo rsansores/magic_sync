@@ -1891,6 +1891,7 @@ impl Engine {
                   untaken AS (DELETE FROM sync.gone t USING gone g WHERE t.replica_id = g.replica_id), \
                   dropped AS (DELETE FROM sync.outbox o USING gone g WHERE o.replica_id = g.replica_id), \
                   unchained AS (DELETE FROM sync.chains c USING gone g WHERE c.replica_id = g.replica_id), \
+                  unsaid AS (DELETE FROM sync.accepted a USING gone g WHERE a.replica_id = g.replica_id), \
                   undeclared AS (DELETE FROM sync.audiences WHERE name <> ALL($1)), \
                   legacy AS (UPDATE sync.version SET declared = NULL WHERE declared IS NOT NULL) \
              UPDATE sync.replicas r SET live = false, partition_id = NULL, \
@@ -1940,6 +1941,103 @@ impl Engine {
         .bind(&tables)
         .execute(&mut *conn)
         .await?;
+        self.caught_up(conn).await
+    }
+
+    /// Looks at what each live replica said, since the relay last looked,
+    /// of how it maps each table, by what its audience declares. What a
+    /// replica was sent before it said any version of a table was sent at
+    /// the version declared then (kept as it was filed): read at the first
+    /// it says, it is lagged only when that is neither the version it was
+    /// sent at nor the one declared now — read at the one it was sent at,
+    /// or at the one that would send it now, a row whose bytes differ from
+    /// what it was sent goes again as any. One that says it maps the table at the version declared,
+    /// holding rows lagged — sent while it read the table otherwise, or
+    /// written otherwise since — is refreshed, it alone: those rows, and any
+    /// whose bytes differ from what it was sent, go again. One newly
+    /// provisioned that says the version declared holds none: it read its
+    /// snapshot as it was written, and nothing goes again. A version said
+    /// by an upload a process of another build filed is judged here, by
+    /// what this one declares.
+    pub(crate) async fn caught_up(&self, conn: &mut Conn) -> Result<(), Error> {
+        /// A replica, a table, the version it says, and the first it said
+        /// with the one declared then, until the relay looks.
+        type Said = (Uuid, String, String, Option<String>, Option<String>);
+        for planner in &self.audiences {
+            let said: Vec<Said> = sqlx::query_as(
+                "WITH s AS (SELECT a.replica_id, a.relation, a.version, a.first_version, \
+                                   a.first_declared \
+                              FROM sync.accepted a JOIN sync.replicas r \
+                                ON r.replica_id = a.replica_id AND r.live AND r.audience = $1 \
+                             WHERE a.pending \
+                             ORDER BY a.replica_id, a.relation FOR UPDATE OF a), \
+                      looked AS (UPDATE sync.accepted a \
+                                    SET pending = false, first_version = NULL, \
+                                        first_declared = NULL \
+                                   FROM s WHERE a.replica_id = s.replica_id \
+                                    AND a.relation = s.relation) \
+                 SELECT replica_id, relation, version, first_version, first_declared FROM s",
+            )
+            .bind(planner.name)
+            .fetch_all(&mut *conn)
+            .await?;
+            let mut misread = (Vec::new(), Vec::new());
+            let mut caught = (Vec::new(), Vec::new());
+            for (replica, table, version, first, then) in &said {
+                let Some(declared) = planner.index(table).map(|i| planner.plans[i].version) else {
+                    continue;
+                };
+                if first
+                    .as_deref()
+                    .is_some_and(|first| Some(first) != then.as_deref() && first != declared)
+                {
+                    misread.0.push(*replica);
+                    misread.1.push(table.as_str());
+                }
+                if version == declared {
+                    caught.0.push(*replica);
+                    caught.1.push(table.as_str());
+                }
+            }
+            // Kept beside what it said, not written over what it holds: an
+            // upload of it being filed writes what it holds first, then what
+            // it says — and waits for these rows, locked in its order.
+            if !misread.0.is_empty() {
+                sqlx::query(
+                    "UPDATE sync.accepted a SET misread = true \
+                       FROM unnest($1::uuid[], $2::text[]) AS u(r, t) \
+                      WHERE a.replica_id = u.r AND a.relation = u.t",
+                )
+                .bind(&misread.0)
+                .bind(&misread.1)
+                .execute(&mut *conn)
+                .await?;
+            }
+            if caught.0.is_empty() {
+                continue;
+            }
+            // One under way for it begins again.
+            sqlx::query(&format!(
+                "WITH c AS (SELECT c.* FROM unnest($1::uuid[], $2::text[]) AS c(r, t) \
+                               JOIN sync.accepted a ON a.replica_id = c.r AND a.relation = c.t \
+                             WHERE EXISTS (SELECT 1 FROM sync.held h \
+                                            WHERE h.replica_id = c.r AND h.relation = c.t \
+                                              AND h.lagged AND NOT {REFUSED}) \
+                                OR a.misread AND EXISTS (SELECT 1 FROM sync.held h \
+                                            WHERE h.replica_id = c.r AND h.relation = c.t \
+                                              AND h.lagged IS NULL AND NOT {REFUSED})), \
+                      ended AS (UPDATE sync.notes n SET done_at = now() FROM c \
+                                 WHERE n.kind = 'refresh' AND n.replica_id = c.r \
+                                   AND n.relation = c.t AND n.done_at IS NULL) \
+                 INSERT INTO sync.notes (kind, relation, audience, replica_id) \
+                 SELECT 'refresh', c.t, $3, c.r FROM c"
+            ))
+            .bind(&caught.0)
+            .bind(&caught.1)
+            .bind(planner.name)
+            .execute(&mut *conn)
+            .await?;
+        }
         Ok(())
     }
 
@@ -2665,8 +2763,9 @@ impl Planner {
     /// nothing is sent it until it is live again. A replica live in another
     /// of the audiences `declared` is that one's until it lets it go; one
     /// recorded live in an audience no longer declared is taken as one that
-    /// arrived. When what places the audience's rows changed since the
-    /// engine last ran, every one of its live replicas is provisioned again.
+    /// arrived. When what places the audience's rows, or what a row
+    /// carries, changed since the engine last ran, what would arrive
+    /// different is noted ([`Planner::redeclared`]).
     /// One that arrived is sent to whatever its lifecycle was — held at a
     /// mark, suspended, forgotten ([`crate::lifecycle`]); one gone is
     /// forgotten, and so is one held whose row the relation no longer has,
@@ -2707,6 +2806,7 @@ impl Planner {
              untaken AS (DELETE FROM sync.gone t USING gone g WHERE t.replica_id = g.replica_id), \
              dropped AS (DELETE FROM sync.outbox o USING gone g WHERE o.replica_id = g.replica_id), \
              unchained AS (DELETE FROM sync.chains c USING gone g WHERE c.replica_id = g.replica_id), \
+             unsaid AS (DELETE FROM sync.accepted a USING gone g WHERE a.replica_id = g.replica_id), \
              claimed AS (UPDATE sync.replicas r SET audience = {name} FROM seen s \
                           WHERE r.replica_id = s.replica_id AND r.audience IS NULL \
                             AND s.replica_id NOT IN (SELECT id FROM arrived) \

@@ -137,6 +137,19 @@ message Up {
   // says nothing for several of these for one that stopped. 0: it does not
   // say, and is never taken for one that stopped.
   uint64 keepalive_ms = 13;
+  // How the replica maps the rows of each table it holds from the server:
+  // the version of each one's mapping (a label of the host's, empty when it
+  // declares none), said with the last message it applied. The server sends
+  // a table's rows again as written now only to a replica of the version it
+  // declares: one of another is behind, or ahead. Absent: it did not say,
+  // and what it said last stands.
+  repeated TableVersion versions = 14;
+}
+
+// The version of one table's mapping on a replica.
+message TableVersion {
+  string table = 1;
+  string version = 2;
 }
 
 // What a replica wrote that the server has not filed yet.

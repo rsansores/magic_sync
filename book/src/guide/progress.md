@@ -186,6 +186,21 @@ compared are not counted. A count that keeps rising is a replica never
 compared: one so busy that what the server records of it moves on each time
 before its digests are read.
 
+## A replica of another version
+
+A replica's `lagging` lists the tables it maps at another version than its
+audience declares ([Changing the schema without
+resending](schema-changes.md#replicas-of-another-build)): each with the
+version `declared`, the one the replica `said` — none, when it never said
+one, and then it maps every table at the empty version — and how many rows
+it holds of it are `lagged`, sent while it read the table otherwise or
+written otherwise since, which go again once it says the version declared.
+A table whose versions match is listed only while rows of it are still to
+go again. A replica that never says versions — an earlier build, or one of
+the host's own that does not send them yet — is listed with every table
+whose version is declared: it is sent no refresh of them. The list does not
+change its state. A role that reads a status reads `sync.accepted`.
+
 `engine().states(&mut conn, scope)` answers every replica's state at once,
 and nothing else of them: what a map of the fleet colours its tiles by —
 some 15 ms over 4000 replicas.

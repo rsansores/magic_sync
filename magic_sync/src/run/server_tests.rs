@@ -1353,6 +1353,12 @@ async fn whatever_a_replica_sends_up_the_server_never_stops_on_it(pool: PgPool) 
                 mac: (0..walk.below(20)).map(|_| walk.below(256) as u8).collect(),
                 gap: [0, 0, 1, walk.next(), u64::MAX][walk.below(5)],
                 keepalive_ms: [0, 60_000, u64::MAX][walk.below(3)],
+                versions: (0..walk.below(3))
+                    .map(|_| crate::envelope::TableVersion {
+                        table: pick(&mut walk, &tables),
+                        version: ["", "2", "\0"][walk.below(3)].into(),
+                    })
+                    .collect(),
             };
             came += up
                 .tables
@@ -1393,14 +1399,21 @@ async fn whatever_a_replica_sends_up_the_server_never_stops_on_it(pool: PgPool) 
         assert_eq!(
             count(
                 &pool,
-                "SELECT count(*) FROM sync.notes WHERE done_at IS NULL AND kind <> 'resync'"
+                // A replica that says it maps a table at the version
+                // declared, having said another, is refreshed.
+                "SELECT count(*) FROM sync.notes WHERE done_at IS NULL \
+                   AND kind NOT IN ('resync', 'refresh')"
             )
             .await,
             0,
             "step {step}"
         );
         assert!(
-            count(&pool, "SELECT coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM sync.notes WHERE done_at IS NULL GROUP BY replica_id) c").await <= 1,
+            count(&pool, "SELECT coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM sync.notes WHERE done_at IS NULL AND kind = 'refresh' GROUP BY replica_id, relation) c").await <= 1,
+            "step {step}: one refresh per replica and table at most"
+        );
+        assert!(
+            count(&pool, "SELECT coalesce(max(n), 0) FROM (SELECT count(*) AS n FROM sync.notes WHERE done_at IS NULL AND kind = 'resync' GROUP BY replica_id) c").await <= 1,
             "step {step}: one provisioning per replica at most"
         );
         assert_eq!(
