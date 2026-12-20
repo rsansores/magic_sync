@@ -67,6 +67,7 @@ to replay.
 | **retired** | a row the replica let go of but kept, because a row of its own still points at it |
 | **mark** | a snapshot of the server's transactions: a change is after it when the mark did not see its transaction committed |
 | **lifecycle** | where a replica is in its life on the server: `pending`, `provisioning`, `running`, `suspended` or `forgotten` |
+| **bulk load** | writes of one partition its triggers do not note, by transactions enlisted in it; the replicas of the partition that lack it are provisioned once it is finished |
 | **relay** | the server process that turns notes into messages, one at a time per server |
 | **transport** | whatever carries messages between server and replicas |
 
@@ -412,6 +413,50 @@ waits for a prune under way and judges what it did, and a prune finding a
 hold under way prunes nothing this time. Besides, a hold refuses a mark
 taken longer ago than `prune_after`, and one taken in a cluster the database
 has left.
+
+### 4.7 Bulk loads, and changes nobody is owed
+
+A [bulk load](guide/bulk.md) (`sync.bulk_loads`) writes one partition
+without a note per row. `bulk::begin` takes a mark and opens it;
+`enlist` sets `sync.bulk` for the transaction to the load's id and the
+transaction's own (`pg_current_xact_id()`), after locking the load's row
+`FOR SHARE`. Each trigger — `note_row`, `note_group`, `note_reroute` — asks
+`sync.bulk_partition()` which partition the transaction is enlisted in: the
+load's, when `sync.bulk` names this transaction and a load not finished;
+none otherwise, with a warning once a transaction for a value that names
+neither. A row whose partition is the load's before and after is not noted
+(nor what it pointed at); a row of a table without the partition column, a
+row that crosses into or out of the partition — noted on both sides, as any
+move — and whatever a transaction not enlisted writes, are noted as ever.
+So a change another user makes during the load, or one a transaction still
+running at the load's mark commits after it, is a note after the mark, and
+what the load wrote is not: a replica that holds the load lacks only those.
+
+`bulk::finish` sets `finished_at`, which waits for every transaction
+holding the row's lock — every one enlisted — to end, and refuses any
+later. The relay settles a load in a pass whose snapshot sees it finished,
+and so sees all it wrote: in that pass's transaction, before it reads its
+batch, every replica of the partition provisioning or running is noted for
+a provisioning from scratch — one the load is held by, too, until a
+provisioning by adoption from the load's mark exists; a replica held
+(`held_by`, before it is live) or suspended is left as it is, and provisioned
+when it is sent to. Such an adoption must never adopt, from a mark before a
+load, a replica the load is not held by: what the load wrote has no notes.
+
+In the same transaction, before its batch, the relay marks done the oldest
+changes pending — as many as a batch — of rows of a partition with no
+replica provisioning or running in it, in any audience, whose row no
+replica holds (`sync.held`), has to take back (`sync.gone`) or set aside
+(`sync.quarantine`): planning them would send nothing. Only the changes of a
+table broadcast in every audience that holds it — each partitioned — copied
+from by none and read by no routing view: its rows go to the replicas of
+their partition, and to one that holds a row pointing at them, which holds
+them too, and to no other. A row that follows another, or that a group or a
+view places, may travel to a replica of another partition, and is always
+planned; so are a change of no partition and a provisioning. A replica of
+the partition that comes later is provisioned; one held or suspended there
+keeps them past the prune, done or not, as it keeps every change after its
+mark.
 
 ---
 

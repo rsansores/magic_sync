@@ -135,6 +135,21 @@ need. A change of lifecycle runs in a `READ COMMITTED` transaction, and
 waits for a pass under way to commit; so does a prune, now. The relay keeps
 its `prune_after` in `sync.settings`, where a hold reads it.
 
+### Server schema 10: bulk loads
+
+Step 10 adds the bulk loads (`sync.bulk_loads`, `sync.bulk_holders`) and
+replaces the triggers' functions (`sync.note_row`, `sync.note_group`,
+`sync.note_reroute`) with ones that leave out what a transaction enlisted in
+a load writes of its partition; the triggers themselves, as
+`Engine::triggers` prints them, do not change, and every one already there
+calls the new functions. A host that grants roles table by table grants
+every role that writes a mirrored table `SELECT` on `sync.bulk_loads`, which
+the triggers read; the one that runs loads `SELECT`, `INSERT` and `UPDATE`
+on it (and `USAGE` on its sequence), `INSERT` on `sync.bulk_holders`, and
+what a mark needs; the engine's role all four on both, as on the rest. The
+relay now marks done, unplanned, the changes nobody is owed
+([Bulk loads](bulk.md#changes-nobody-is-owed)).
+
 ## Your declarations
 
 What decides which rows each replica holds, and what a row carries, is

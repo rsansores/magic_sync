@@ -495,6 +495,7 @@ const MIGRATIONS: [&str; crate::SERVER_SCHEMA_VERSION as usize] = [
     include_str!("../sql/postgres/7.sql"),
     include_str!("../sql/postgres/8.sql"),
     include_str!("../sql/postgres/9.sql"),
+    include_str!("../sql/postgres/10.sql"),
 ];
 
 /// The engine's step to `version` of its schema on the server, as one SQL
@@ -2066,6 +2067,35 @@ impl Engine {
             .flat_map(|a| &a.plans)
             .filter_map(|p| p.routing.as_ref())
             .flat_map(|r| r.reads.keys().map(Relation::sql))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The name of every table whose rows go to no replica but those of
+    /// their own partition, or one a row that goes points at: broadcast in
+    /// every audience that holds it — each partitioned — copied from by
+    /// none, read by no view that routes a table. A change of one of its
+    /// rows matters to a replica of the row's partition, or to one that
+    /// holds the row; no other is owed it.
+    pub(crate) fn partition_bound(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .audiences
+            .iter()
+            .flat_map(|a| a.plans.iter().map(|p| p.table))
+            .filter(|table| {
+                self.audiences.iter().all(|a| {
+                    !a.depends_on(table)
+                        && a.index(table).is_none_or(|i| {
+                            let plan = &a.plans[i];
+                            matches!(plan.route, Route::Broadcast)
+                                && plan.has_partition
+                                && a.replicas.partition.is_some()
+                                && !a.routes_through(&plan.relation.sql())
+                        })
+                })
+            })
             .collect();
         out.sort_unstable();
         out.dedup();
@@ -5340,15 +5370,21 @@ pub(crate) async fn prune(
         .await?;
         pruned = u64::try_from(done).unwrap_or_default();
     }
+    // A bulk load settled that long ago is history: its mark goes with it.
+    sqlx::query("DELETE FROM sync.bulk_loads WHERE settled_at < now() - make_interval(secs => $1)")
+        .bind(age.as_secs_f64())
+        .execute(&mut *conn)
+        .await?;
     // A mark a hold is taking is locked, and skipped; one a hold took after
     // this statement's snapshot is still referred to, and the statement
     // fails on its foreign key: the marks are let go of the next time, and
-    // the notes pruned stay pruned.
+    // the notes pruned stay pruned. A bulk load's is kept while it is.
     let mut marks = sqlx::Connection::begin(&mut *conn).await?;
     let let_go = sqlx::query(
         "DELETE FROM sync.marks WHERE id IN (SELECT m.id FROM sync.marks m \
            WHERE m.taken_at < now() - make_interval(secs => $1) \
              AND NOT EXISTS (SELECT 1 FROM sync.replicas r WHERE r.mark = m.id) \
+             AND NOT EXISTS (SELECT 1 FROM sync.bulk_loads b WHERE b.mark = m.id) \
            FOR UPDATE SKIP LOCKED)",
     )
     .bind(age.as_secs_f64())

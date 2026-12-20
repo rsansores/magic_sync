@@ -5,6 +5,7 @@ pub mod filed;
 pub mod partitioned;
 
 use crate::rows::RegisterSetting;
+use magic_sync::bulk;
 use magic_sync::envelope::Limits;
 use magic_sync::plan::{Audience, Engine};
 use magic_sync::run::server::{Senders, Server, Settings, Transport, Wished};
@@ -130,6 +131,61 @@ pub async fn waiting(engine: &Engine, pool: &PgPool) -> Result<(), Error> {
     Ok(())
 }
 // ANCHOR_END: lifecycle
+
+// ANCHOR: bulk
+/// A company's catalog imported from the old system, a page per
+/// transaction, without a note per row — `register` already has it, and is
+/// not live yet.
+pub async fn import(
+    engine: &Engine,
+    pool: &PgPool,
+    company: Uuid,
+    register: Uuid,
+    pages: &[Vec<(Uuid, String)>],
+) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    let load = bulk::begin(&mut tx, company, "import from the old system").await?;
+    load.held_by(engine, &mut tx, register).await?;
+    tx.commit().await?;
+    for page in pages {
+        let mut tx = pool.begin().await?;
+        load.enlist(&mut tx).await?;
+        for (id, name) in page {
+            sqlx::query("INSERT INTO fleet.products (id, company_id, name) VALUES ($1, $2, $3)")
+                .bind(id)
+                .bind(company)
+                .bind(name)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+    }
+    let mut tx = pool.begin().await?;
+    bulk::finish(&mut tx, load).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// What an operator sees of the loads not settled yet.
+pub async fn loads(pool: &PgPool) -> Result<(), Error> {
+    let mut conn = pool.acquire().await?;
+    for load in bulk::loads(&mut conn, None).await?.loads {
+        println!(
+            "load {} of {} ({}) since {}: {}",
+            load.id,
+            load.partition,
+            load.why,
+            load.began_at,
+            if load.finished_at.is_some() {
+                "finished, settling"
+            } else {
+                "open"
+            }
+        );
+    }
+    Ok(())
+}
+// ANCHOR_END: bulk
 
 // ANCHOR: overview
 pub async fn overview(engine: &Engine, pool: &PgPool, customer: Uuid) -> Result<(), Error> {

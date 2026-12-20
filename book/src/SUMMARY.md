@@ -15,6 +15,7 @@
 - [Several kinds of replica](guide/audiences.md)
 - [Rows a view places](guide/routed.md)
 - [Provisioning a replica](guide/provisioning.md)
+- [Bulk loads](guide/bulk.md)
 - [Progress and health](guide/progress.md)
 - [The dashboard](guide/dashboard.md)
 - [Recipes](guide/recipes.md)

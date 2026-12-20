@@ -1685,3 +1685,6 @@ async fn a_suspended_replica_retains_what_was_planned_after_whatever_the_clock(
     );
     assert_eq!(world.retained(a).await.expect("suspended").notes, 1);
 }
+
+#[path = "bulk_tests.rs"]
+mod bulk;

@@ -2375,6 +2375,11 @@ pub(crate) mod tests {
             (WishListing::docs(), WishListing::decl(&cfg)),
             (Retained::docs(), Retained::decl(&cfg)),
             (Retention::docs(), Retention::decl(&cfg)),
+            (
+                crate::bulk::BulkLoad::docs(),
+                crate::bulk::BulkLoad::decl(&cfg),
+            ),
+            (crate::bulk::Loads::docs(), crate::bulk::Loads::decl(&cfg)),
         ];
         let mut text = format!(
             "// Generated from magic_sync::status by its test \

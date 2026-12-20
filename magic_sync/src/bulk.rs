@@ -1,0 +1,369 @@
+//! Bulk loads by partition: a partition written wholesale — a seed, an
+//! import — without a note per row.
+//!
+//! ```no_run
+//! # async fn seed(engine: &magic_sync::plan::Engine, pool: sqlx::PgPool, tenant: uuid::Uuid,
+//! #               instance: uuid::Uuid) -> Result<(), magic_sync::Error> {
+//! use magic_sync::bulk;
+//!
+//! let mut tx = pool.begin().await?;
+//! let load = bulk::begin(&mut tx, tenant, "seed from the old system").await?;
+//! load.held_by(engine, &mut tx, instance).await?;
+//! tx.commit().await?;
+//!
+//! // Each page, in a transaction of its own, any process:
+//! let mut tx = pool.begin().await?;
+//! load.enlist(&mut tx).await?;
+//! // ... write the page's rows of `tenant` ...
+//! tx.commit().await?;
+//!
+//! let mut tx = pool.begin().await?;
+//! bulk::finish(&mut tx, load).await?;
+//! tx.commit().await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! - [`begin`] takes a mark ([`Engine::mark`]) and opens a load of one
+//!   partition. There is no time limit: a load is open until [`finish`]
+//!   finishes it, and [`loads`] lists every one not settled yet.
+//! - [`Load::held_by`] says a replica has what the load writes, besides
+//!   what the engine sends it: one not live yet is held at the load's mark
+//!   ([`Engine::hold`], `pending`), and the notes of its partition after the
+//!   mark are kept for it.
+//! - [`Load::enlist`] enlists the caller's transaction (`SET LOCAL
+//!   sync.bulk`): the triggers note no row of the transaction that is in
+//!   the load's partition before and after the write. A row of a table
+//!   without the partition column, a row that crosses into or out of the
+//!   partition, and whatever a transaction not enlisted writes — another
+//!   user's edit during the load — are noted as ever. A `sync.bulk` that
+//!   names no open load, or another transaction, enlists in nothing: every
+//!   write is noted, and PostgreSQL warns.
+//! - [`finish`] closes it, once every transaction enlisted in it ended. The
+//!   next pass of the relay settles it: every replica of the partition sent
+//!   to is provisioned again — it has none of what the load wrote — and
+//!   one held stays held, to be provisioned when the host makes it live.
+//!
+//! A replica held, or one running that holds the load by other means, is
+//! provisioned from scratch for now, as [`Engine::resume`] does: once the
+//! protocol carries a provisioning by adoption, what the load wrote goes to
+//! it as identities alone, and what others changed since the mark whole.
+//! Such a provisioning must not adopt, from a mark before a load of its
+//! partition, a replica the load is not held by: what the load wrote has no
+//! notes.
+
+use crate::lifecycle::{Mark, MARK};
+use crate::plan::{resync_sql, Engine};
+use crate::status::CONTRACT;
+use crate::{Conn, Error};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// A bulk load of one partition, as [`begin`] opened it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Load(i64);
+
+impl Load {
+    /// The load numbered `id`, as [`Load::id`] answered it: for a process
+    /// other than the one that began it.
+    #[must_use]
+    pub const fn from_id(id: i64) -> Self {
+        Load(id)
+    }
+
+    /// Its number, for a host to keep and give back to [`Load::from_id`].
+    #[must_use]
+    pub const fn id(self) -> i64 {
+        self.0
+    }
+
+    /// Says `replica`, of the load's partition, has what the load writes,
+    /// besides what the engine sends it, in the caller's transaction, while
+    /// the load is open. One not live yet — or forgotten — is held at the
+    /// load's mark ([`Engine::hold`]): sent nothing, the notes of its
+    /// partition after the mark kept for it, until the host makes it live,
+    /// which provisions it. One sent to, or suspended, stays as it is: when
+    /// the load is settled it is provisioned again with the rest — from
+    /// scratch for now, by adoption once the protocol carries it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Misuse`] for a load finished or never begun, a replica live
+    /// in another partition, and whatever [`Engine::hold`] refuses;
+    /// [`Error::Database`] when the database fails.
+    pub async fn held_by(
+        self,
+        engine: &Engine,
+        conn: &mut Conn,
+        replica: Uuid,
+    ) -> Result<(), Error> {
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        let conn: &mut Conn = &mut tx;
+        let (partition, mark) = self.open(conn).await?;
+        let live: Option<Option<Uuid>> = sqlx::query_scalar(
+            "SELECT partition_id FROM sync.replicas \
+              WHERE replica_id = $1 AND live AND lifecycle IN ('active', 'suspended')",
+        )
+        .bind(replica)
+        .fetch_optional(&mut *conn)
+        .await?;
+        match live {
+            Some(p) if p == Some(partition) => {}
+            Some(_) => {
+                return Err(Error::Misuse(format!(
+                    "{replica} is live in another partition than load {}'s ({partition})",
+                    self.0
+                )))
+            }
+            None => {
+                engine
+                    .hold(conn, replica, Some(partition), Mark::from_id(mark))
+                    .await?;
+            }
+        }
+        sqlx::query(
+            "INSERT INTO sync.bulk_holders (load_id, replica_id) VALUES ($1, $2) \
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(self.0)
+        .bind(replica)
+        .execute(&mut *conn)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Enlists the caller's transaction in the load, until it ends: the
+    /// triggers note none of its writes of a row in the load's partition
+    /// before and after — the rows of a table without the partition column,
+    /// and those that cross into or out of it, are noted as ever. Holds the
+    /// load open until the transaction ends: [`finish`] waits for it.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Misuse`] outside a transaction, or for a load finished or
+    /// never begun; [`Error::Database`] when the database fails.
+    pub async fn enlist(self, conn: &mut Conn) -> Result<(), Error> {
+        type Manager = <crate::Db as sqlx::Database>::TransactionManager;
+        if <Manager as sqlx::TransactionManager>::get_transaction_depth(conn) == 0 {
+            return Err(Error::Misuse(format!(
+                "load {} is enlisted in a transaction, and this connection is in none",
+                self.0
+            )));
+        }
+        self.open(conn).await?;
+        sqlx::query(
+            "SELECT set_config('sync.bulk', $1::text || '/' || pg_current_xact_id(), true)",
+        )
+        .bind(self.0)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
+    }
+
+    /// The load's partition and mark, locked against [`finish`] until the
+    /// caller's transaction ends: a load open.
+    async fn open(self, conn: &mut Conn) -> Result<(Uuid, i64), Error> {
+        sqlx::query_as(
+            "SELECT partition_id, mark FROM sync.bulk_loads \
+              WHERE id = $1 AND finished_at IS NULL FOR SHARE",
+        )
+        .bind(self.0)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or_else(|| Error::Misuse(format!("load {} is finished, or was never begun", self.0)))
+    }
+}
+
+/// Opens a bulk load of `partition`, in the caller's transaction, at a mark
+/// taken now ([`Engine::mark`]): whoever holds it ([`Load::held_by`]) has
+/// the partition as of the mark, and what the load writes after. `why` is
+/// what an operator reads of it. Hold its replicas within
+/// `Settings::prune_after` of it, as any mark.
+///
+/// # Errors
+///
+/// [`Error::Database`] when the database fails.
+pub async fn begin(conn: &mut Conn, partition: Uuid, why: &str) -> Result<Load, Error> {
+    let id: i64 = sqlx::query_scalar(&format!(
+        "WITH mark AS ({MARK}) \
+         INSERT INTO sync.bulk_loads (partition_id, mark, why) \
+         SELECT $1, id, $2 FROM mark RETURNING id"
+    ))
+    .bind(partition)
+    .bind(why)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(Load(id))
+}
+
+/// Finishes `load`, in the caller's transaction — after every transaction
+/// enlisted in it ended, which it waits for: none is enlisted in it since.
+/// The relay's next pass that sees it committed provisions again every
+/// replica of its partition sent to, which has none of what the load wrote.
+/// A load finished already is left as it is: finishing it again is
+/// harmless.
+///
+/// # Errors
+///
+/// [`Error::Misuse`] for a load never begun; [`Error::Database`] when the
+/// database fails.
+pub async fn finish(conn: &mut Conn, load: Load) -> Result<(), Error> {
+    let known: bool = sqlx::query_scalar(
+        "WITH finished AS (UPDATE sync.bulk_loads SET finished_at = clock_timestamp() \
+                            WHERE id = $1 AND finished_at IS NULL) \
+         SELECT EXISTS (SELECT 1 FROM sync.bulk_loads WHERE id = $1)",
+    )
+    .bind(load.0)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !known {
+        return Err(Error::Misuse(format!("load {} was never begun", load.0)));
+    }
+    Ok(())
+}
+
+/// What [`loads`] answers: every bulk load not settled yet.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[non_exhaustive]
+pub struct Loads {
+    /// The contract this answer serializes as: `CONTRACT`.
+    pub contract: u32,
+    /// The server's time when the answer was read.
+    pub now: DateTime<Utc>,
+    /// Each load open, or finished and not settled by the relay yet, the
+    /// oldest first.
+    pub loads: Vec<BulkLoad>,
+}
+
+/// One bulk load not settled yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[non_exhaustive]
+pub struct BulkLoad {
+    /// Its number, as `Load::id` answers it.
+    pub id: i64,
+    /// The partition it writes.
+    pub partition: Uuid,
+    /// What the host said it is.
+    pub why: String,
+    /// The mark it began at.
+    pub mark: i64,
+    /// When it began.
+    pub began_at: DateTime<Utc>,
+    /// When it was finished: the relay's next pass settles it. `None`: open,
+    /// for as long as the host leaves it so.
+    pub finished_at: Option<DateTime<Utc>>,
+    /// The replicas the host said have what it writes.
+    pub held_by: Vec<Uuid>,
+}
+
+/// Every bulk load not settled yet — of `partition`, or of any — the oldest
+/// first: an open one waits for its host to finish it, and the engine never
+/// closes one by itself.
+///
+/// # Errors
+///
+/// [`Error::Database`] when the database fails.
+pub async fn loads(conn: &mut Conn, partition: Option<Uuid>) -> Result<Loads, Error> {
+    let mut tx = crate::status::snapshot(conn).await?;
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *tx)
+        .await?;
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        i64,
+        Uuid,
+        String,
+        i64,
+        DateTime<Utc>,
+        Option<DateTime<Utc>>,
+        Vec<Uuid>,
+    )> = sqlx::query_as(
+        "SELECT b.id, b.partition_id, b.why, b.mark, b.began_at, b.finished_at, \
+                coalesce(array_agg(h.replica_id ORDER BY h.replica_id) \
+                           FILTER (WHERE h.replica_id IS NOT NULL), '{}') \
+           FROM sync.bulk_loads b LEFT JOIN sync.bulk_holders h ON h.load_id = b.id \
+          WHERE b.settled_at IS NULL AND ($1::uuid IS NULL OR b.partition_id = $1) \
+          GROUP BY b.id ORDER BY b.id",
+    )
+    .bind(partition)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Loads {
+        contract: CONTRACT,
+        now,
+        loads: rows
+            .into_iter()
+            .map(
+                |(id, partition, why, mark, began_at, finished_at, held_by)| BulkLoad {
+                    id,
+                    partition,
+                    why,
+                    mark,
+                    began_at,
+                    finished_at,
+                    held_by,
+                },
+            )
+            .collect(),
+    })
+}
+
+/// Settles every load finished and not settled yet, in the relay's pass —
+/// its snapshot sees what each load wrote, as each finished only after every
+/// transaction enlisted in it ended: every replica of its partition sent to
+/// is provisioned again. One the load is held by, too, from scratch, until
+/// a provisioning by adoption from the load's mark takes its place; one
+/// held or suspended is left as it is, and provisioned when it is sent to.
+pub(crate) async fn settle(conn: &mut Conn) -> Result<(), Error> {
+    sqlx::query(&format!(
+        "WITH settled AS (UPDATE sync.bulk_loads SET settled_at = now() \
+                           WHERE settled_at IS NULL AND finished_at IS NOT NULL \
+                           RETURNING partition_id) {}",
+        resync_sql(
+            "SELECT r.replica_id, r.partition_id FROM sync.replicas r \
+              WHERE r.live AND r.lifecycle = 'active' \
+                AND r.partition_id IN (SELECT partition_id FROM settled)"
+        )
+    ))
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Marks done, without planning them, the oldest `window` changes pending
+/// of rows of `tables` — tables whose rows go to no replica but those of
+/// their own partition, or one a row that goes points at
+/// ([`Engine::partition_bound`]) — of a partition no replica is sent to in
+/// (none provisioning or running, in any audience), that no replica holds,
+/// has to take back, or has set aside: planning them would send nothing. A
+/// replica of the partition that comes later is provisioned, or held at a
+/// mark that keeps them (done is not pruned while one retains them). Never
+/// a provisioning, nor a change of no partition. Answers how many. In the
+/// relay's pass, before its batch is read.
+pub(crate) async fn unplanned(conn: &mut Conn, window: i64, tables: &[&str]) -> Result<u64, Error> {
+    let done = sqlx::query(
+        "UPDATE sync.notes n SET done_at = now() \
+          WHERE n.id IN (SELECT id FROM sync.notes WHERE done_at IS NULL AND parked_at IS NULL \
+                            AND noted_at <= now() ORDER BY id LIMIT $1) \
+            AND n.kind = 'row' AND n.partition_id IS NOT NULL \
+            AND n.relation = ANY($2) AND n.row_key IS NOT NULL \
+            AND NOT EXISTS (SELECT 1 FROM sync.replicas r WHERE r.partition_id = n.partition_id \
+                               AND r.live AND r.lifecycle = 'active') \
+            AND NOT EXISTS (SELECT 1 FROM sync.held h \
+                             WHERE h.relation = n.relation AND h.row_key = n.row_key) \
+            AND NOT EXISTS (SELECT 1 FROM sync.gone g \
+                             WHERE g.relation = n.relation AND g.row_key = n.row_key) \
+            AND NOT EXISTS (SELECT 1 FROM sync.quarantine q \
+                             WHERE q.relation = n.relation AND q.row_key = n.row_key)",
+    )
+    .bind(window)
+    .bind(tables)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
+}

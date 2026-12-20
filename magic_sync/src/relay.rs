@@ -233,6 +233,11 @@ impl<P: Sync + 'static> Relay<'_, P> {
     /// nothing but a pass writes under it, but a filing that refuses a row
     /// it resends: then it fails to serialize, which is transient.
     pub(crate) async fn record(&self, conn: &mut Conn) -> Result<Outcome, Error> {
+        // The bulk loads finished provision their partitions again, and
+        // what no replica is sent to in, nor holds, is done unplanned —
+        // before the batch is read, which plans what they noted.
+        crate::bulk::settle(conn).await?;
+        crate::bulk::unplanned(conn, self.batch, &self.engine.partition_bound()).await?;
         let notes = pending(conn, self.batch).await?;
         // Each audience's refresh, a batch of it, beside the notes: a live
         // change waits for one batch at most.

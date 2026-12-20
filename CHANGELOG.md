@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-Schemas: server 9, replica 6 (unchanged). Protocol 1 (unchanged: a field
-added). Dashboard contract 2 (unchanged: fields, a type and an answer
+Schemas: server 10, replica 6 (unchanged). Protocol 1 (unchanged: a field
+added). Dashboard contract 2 (unchanged: fields, types and answers
 added).
 
 - **Marks, and the life of a replica.** A mark (`Engine::mark`) is a
@@ -167,6 +167,42 @@ added).
   `run::server::Settings::{schema_version, allow_rollback}`,
   `status::{ReplicaOverview::lagging, TableLagging}` (server); the
   dashboard's `ReplicaRow.lagging` and the contract's `TableLagging`.
+
+- **Bulk loads by partition.** `bulk::begin(&mut tx, partition, why)` opens
+  a load of one partition at a mark; `Load::held_by(engine, &mut tx,
+  replica)` says a replica of it has what the load writes — one not live
+  yet is held at the load's mark (`pending`), one sent to or suspended is
+  left as it is; `Load::enlist(&mut tx)` enlists a transaction (`SET LOCAL
+  sync.bulk`, naming the load and the transaction): the triggers note none
+  of its writes of a row in the load's partition before and after, nor what
+  it pointed at. A row of a table without the partition column, a row that
+  crosses into or out of the partition, and whatever a transaction not
+  enlisted writes — an edit during the load, a transaction in flight at the
+  mark — are noted as ever. A `sync.bulk` that names no open load, or another
+  transaction, enlists in nothing: every write is noted, and PostgreSQL
+  warns once a transaction. `bulk::finish` closes a load once every
+  transaction enlisted in it ended (it waits); no time limit. The relay's
+  first pass that sees it finished provisions again every replica of the
+  partition provisioning or running — those that hold the load too, from
+  scratch until a provisioning by adoption exists; one held or suspended
+  stays so, and is provisioned when it is sent to. `bulk::loads` lists the
+  loads not settled, with who holds each (dashboard contract: `Loads`,
+  `BulkLoad`). A load settled longer ago than `prune_after` is pruned, and
+  its mark with it.
+  **Behaviour:** before it plans a batch, the relay marks done, unplanned,
+  the changes of rows of a partition no replica is sent to in — none
+  provisioning or running, in any audience — that no replica holds, has to
+  take back or has set aside, of a table broadcast in every audience that
+  holds it (copied from by none, read by no routing view); a provisioning,
+  a change of no partition and one of any other table are always planned,
+  and a replica held or suspended in the partition keeps them as before.
+  Server schema step 10: `sync.bulk_loads`, `sync.bulk_holders`,
+  `sync.bulk_partition()`, and `sync.note_row`, `sync.note_group` and
+  `sync.note_reroute` replaced — the triggers as `Engine::triggers` prints
+  them are unchanged; a host with migrations runs `plan::migration(9)`, and
+  one that grants roles table by table grants every role that writes a
+  mirrored table `SELECT` on `sync.bulk_loads`. API: `bulk::{begin, finish,
+  loads, Load, Loads, BulkLoad}` (server).
 
 ## 0.8.0 — 2026-12-20
 
