@@ -37,9 +37,10 @@ COMMENT ON COLUMN sync.marks.snapshot IS
     'pg_current_snapshot() of the transaction that took it, as it took it.';
 COMMENT ON COLUMN sync.marks.noted IS
     'The last number drawn for a note when it was taken: a note numbered past it was written '
-    'after, and one numbered up to it was written in the cluster that took the mark, so its '
-    'transaction is judged by the snapshot — a database moved to another cluster numbers on, '
-    'and its transaction ids start elsewhere.';
+    'after it, whatever cluster the database moved to since — it numbers on, and its '
+    'transaction ids start elsewhere. One numbered up to it is judged by the snapshot: one '
+    'written in a cluster the database left before the mark may be judged after it, and is '
+    'kept for nothing but that.';
 COMMENT ON COLUMN sync.marks.xact IS
     'The transaction that took it, when it had written something by then: what it writes '
     'counts as after the mark. NULL: none yet.';

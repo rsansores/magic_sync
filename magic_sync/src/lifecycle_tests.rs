@@ -1019,3 +1019,41 @@ async fn a_replica_held_for_an_audience_no_longer_declared_is_forgotten(pool: cr
     assert_eq!(world.lifecycle(c).await, Lifecycle::Forgotten);
     assert_eq!(world.retained(c).await, None);
 }
+
+/// A replica held whose row the host's relation no longer has is
+/// forgotten, as one no longer live is.
+#[sqlx::test(migrations = false)]
+async fn a_replica_held_and_gone_from_the_relation_is_forgotten(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let c = world.newcomer().await;
+    world.hold(c, world.mark().await).await;
+    sqlx::query("DELETE FROM fixture.t_replicas WHERE id = $1")
+        .bind(c)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.pass(&Fake::default()).await;
+    assert_eq!(world.lifecycle(c).await, Lifecycle::Forgotten);
+    assert_eq!(world.retained(c).await, None);
+}
+
+/// A replica with a provisioning noted for later — it asked too soon — is
+/// provisioning, as a filing of its uploads judges it: suspended, it keeps
+/// no mark, and resumes from scratch.
+#[sqlx::test(migrations = false)]
+async fn a_replica_with_a_provisioning_noted_for_later_is_provisioning(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    world.settle_all(&Fake::default()).await;
+    sqlx::query(
+        "INSERT INTO sync.notes (kind, replica_id, noted_at) \
+         VALUES ('resync', $1, now() + interval '1 hour')",
+    )
+    .bind(a)
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    assert_eq!(world.lifecycle(a).await, Lifecycle::Provisioning);
+    world.suspend(Scope::Replicas(&[a])).await;
+    assert_eq!(world.retained(a).await.expect("suspended").mark, None);
+}

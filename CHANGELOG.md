@@ -99,8 +99,8 @@ contract 2 (unchanged: fields, a type and an answer added).
   `lifecycle_since` and `marked_at`; a status lists a suspended replica, and
   counts what it should hold, as it does every live one — catching up,
   never synced, as one forgotten while the host counts it live. A replica
-  held for an audience no longer declared is forgotten, as a live one of it
-  is.
+  held for an audience no longer declared, or whose row the host's relation
+  no longer has, is forgotten, as a live one is.
   **Behaviour:** a replica a host moves to another partition, or makes live,
   is provisioned whatever its lifecycle — a suspended one so moved too.
   Server schema step 8: `sync.notes.xact` (the notes before it take the

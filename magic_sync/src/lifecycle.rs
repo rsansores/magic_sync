@@ -121,10 +121,13 @@ impl Lifecycle {
 /// Whether the note aliased `n` changed after the mark aliased `m`
 /// (`sync.marks`), as SQL: numbered past the last number the mark saw drawn,
 /// written by a transaction its snapshot does not see, or by the one that
-/// took it. A note numbered up to it was written in the cluster that took
-/// the mark, so its transaction id is that cluster's: a database moved to
-/// another cluster — `pg_dump` into `pg_restore`, its transaction ids
-/// starting elsewhere — numbers its notes on from where it was.
+/// took it. A database moved to another cluster — `pg_dump` into
+/// `pg_restore`, its transaction ids starting elsewhere — numbers its notes
+/// on from where it was: a note numbered past a mark taken before the move
+/// is after it, whatever its transaction id. A note written before a move,
+/// against a mark taken after it, is judged by an id of another cluster:
+/// one of a cluster behind is before the mark, as it is; one of a cluster
+/// ahead is taken for after it — kept, and nothing lost.
 pub(crate) fn after(n: &str, m: &str) -> String {
     format!(
         "({n}.id > {m}.noted OR NOT pg_visible_in_snapshot({n}.xact, {m}.snapshot) \
@@ -148,15 +151,14 @@ pub(crate) fn retains(n: &str, r: &str, m: &str) -> String {
 }
 
 /// The replica aliased `r`'s [`Lifecycle`], as SQL: one sent to is
-/// provisioning while a provisioning is noted for it, due, or until it
-/// confirms the end of a snapshot of this epoch — as a filing that judges its
-/// uploads says — and running after.
+/// provisioning while a provisioning is noted for it, due or not — as a
+/// filing that judges its uploads says — or until it confirms the end of a
+/// snapshot of this epoch, and running after.
 pub(crate) fn lifecycle_sql(r: &str) -> String {
     format!(
         "CASE WHEN {r}.lifecycle <> 'active' THEN {r}.lifecycle \
               WHEN EXISTS (SELECT 1 FROM sync.notes p WHERE p.kind = 'resync' \
-                              AND p.replica_id = {r}.replica_id AND p.done_at IS NULL \
-                              AND p.noted_at <= now()) \
+                              AND p.replica_id = {r}.replica_id AND p.done_at IS NULL) \
                 OR NOT EXISTS (SELECT 1 FROM sync.chains c CROSS JOIN sync.epoch e \
                                 WHERE c.replica_id = {r}.replica_id AND c.snapshot_end IS NOT NULL \
                                   AND {r}.applied_epoch = e.epoch \

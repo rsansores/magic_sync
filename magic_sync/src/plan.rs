@@ -2409,7 +2409,7 @@ impl Planner {
     /// engine last ran, every one of its live replicas is provisioned again.
     /// One that arrived is sent to whatever its lifecycle was — held at a
     /// mark, suspended, forgotten ([`crate::lifecycle`]); one gone is
-    /// forgotten. A replica suspended, or forgotten while the host still
+    /// forgotten, and so is one held whose row the relation no longer has. A replica suspended, or forgotten while the host still
     /// counts it live, neither arrives nor goes: it stays as it is. The
     /// relay runs it before every pass.
     pub(crate) async fn observe(&self, conn: &mut Conn, declared: &[&str]) -> Result<(), Error> {
@@ -2450,10 +2450,15 @@ impl Planner {
                             lifecycle = 'forgotten', mark = NULL, \
                             lifecycle_at = CASE WHEN r.lifecycle = 'forgotten' THEN r.lifecycle_at \
                                                 ELSE now() END \
-                           FROM gone g WHERE r.replica_id = g.replica_id) \
+                           FROM gone g WHERE r.replica_id = g.replica_id), \
+             vanished AS (UPDATE sync.replicas r SET partition_id = NULL, \
+                            lifecycle = 'forgotten', mark = NULL, lifecycle_at = now() \
+                           WHERE r.lifecycle = 'pending' AND r.audience = {name} \
+                             AND NOT EXISTS (SELECT 1 FROM {} x WHERE x.id = r.replica_id)) \
              SELECT count(*) FROM claimed",
             Self::replicas_of(self.replicas),
-            resync_sql("SELECT id, partition FROM arrived")
+            resync_sql("SELECT id, partition FROM arrived"),
+            self.replicas.relation
         ))
         .bind(declared)
         .fetch_one(&mut *conn)
