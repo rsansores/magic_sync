@@ -69,7 +69,7 @@ async fn drain(pool: &crate::DbPool, engine: &Engine) -> Drained {
         let outcome = relay.record(&mut tx).await.expect("recorded");
         tx.commit().await.expect("commit");
         out.took += started.elapsed();
-        if outcome.done == 0 {
+        if outcome.done == 0 && outcome.unplanned == 0 {
             return out;
         }
         out.notes += outcome.done;

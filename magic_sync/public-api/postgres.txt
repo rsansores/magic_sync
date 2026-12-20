@@ -1,6 +1,84 @@
 pub mod magic_sync
 pub use magic_sync::Columns
 pub use magic_sync::Row
+pub mod magic_sync::bulk
+#[non_exhaustive] pub struct magic_sync::bulk::BulkLoad
+pub magic_sync::bulk::BulkLoad::began_at: chrono::datetime::DateTime<chrono::offset::utc::Utc>
+pub magic_sync::bulk::BulkLoad::finished_at: core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
+pub magic_sync::bulk::BulkLoad::held_by: alloc::vec::Vec<uuid::Uuid>
+pub magic_sync::bulk::BulkLoad::id: i64
+pub magic_sync::bulk::BulkLoad::mark: i64
+pub magic_sync::bulk::BulkLoad::partition: uuid::Uuid
+pub magic_sync::bulk::BulkLoad::why: alloc::string::String
+impl core::clone::Clone for magic_sync::bulk::BulkLoad
+pub fn magic_sync::bulk::BulkLoad::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::bulk::BulkLoad
+impl core::cmp::PartialEq for magic_sync::bulk::BulkLoad
+pub fn magic_sync::bulk::BulkLoad::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::bulk::BulkLoad
+pub fn magic_sync::bulk::BulkLoad::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::bulk::BulkLoad
+impl serde_core::ser::Serialize for magic_sync::bulk::BulkLoad
+pub fn magic_sync::bulk::BulkLoad::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl core::marker::Freeze for magic_sync::bulk::BulkLoad
+impl core::marker::Send for magic_sync::bulk::BulkLoad
+impl core::marker::Sync for magic_sync::bulk::BulkLoad
+impl core::marker::Unpin for magic_sync::bulk::BulkLoad
+impl core::marker::UnsafeUnpin for magic_sync::bulk::BulkLoad
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::bulk::BulkLoad
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::bulk::BulkLoad
+pub struct magic_sync::bulk::Load(_)
+impl magic_sync::bulk::Load
+pub async fn magic_sync::bulk::Load::enlist(self, &mut magic_sync::Conn) -> core::result::Result<(), magic_sync::Error>
+pub const fn magic_sync::bulk::Load::from_id(i64) -> Self
+pub async fn magic_sync::bulk::Load::held_by(self, &magic_sync::plan::Engine, &mut magic_sync::Conn, uuid::Uuid) -> core::result::Result<(), magic_sync::Error>
+pub const fn magic_sync::bulk::Load::id(self) -> i64
+impl core::clone::Clone for magic_sync::bulk::Load
+pub fn magic_sync::bulk::Load::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::bulk::Load
+impl core::cmp::Ord for magic_sync::bulk::Load
+pub fn magic_sync::bulk::Load::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for magic_sync::bulk::Load
+pub fn magic_sync::bulk::Load::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for magic_sync::bulk::Load
+pub fn magic_sync::bulk::Load::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for magic_sync::bulk::Load
+pub fn magic_sync::bulk::Load::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for magic_sync::bulk::Load
+pub fn magic_sync::bulk::Load::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for magic_sync::bulk::Load
+impl core::marker::StructuralPartialEq for magic_sync::bulk::Load
+impl serde_core::ser::Serialize for magic_sync::bulk::Load
+pub fn magic_sync::bulk::Load::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for magic_sync::bulk::Load
+pub fn magic_sync::bulk::Load::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+impl core::marker::Freeze for magic_sync::bulk::Load
+impl core::marker::Send for magic_sync::bulk::Load
+impl core::marker::Sync for magic_sync::bulk::Load
+impl core::marker::Unpin for magic_sync::bulk::Load
+impl core::marker::UnsafeUnpin for magic_sync::bulk::Load
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::bulk::Load
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::bulk::Load
+#[non_exhaustive] pub struct magic_sync::bulk::Loads
+pub magic_sync::bulk::Loads::contract: u32
+pub magic_sync::bulk::Loads::loads: alloc::vec::Vec<magic_sync::bulk::BulkLoad>
+pub magic_sync::bulk::Loads::now: chrono::datetime::DateTime<chrono::offset::utc::Utc>
+impl core::clone::Clone for magic_sync::bulk::Loads
+pub fn magic_sync::bulk::Loads::clone(&self) -> Self
+impl core::fmt::Debug for magic_sync::bulk::Loads
+pub fn magic_sync::bulk::Loads::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl serde_core::ser::Serialize for magic_sync::bulk::Loads
+pub fn magic_sync::bulk::Loads::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl core::marker::Freeze for magic_sync::bulk::Loads
+impl core::marker::Send for magic_sync::bulk::Loads
+impl core::marker::Sync for magic_sync::bulk::Loads
+impl core::marker::Unpin for magic_sync::bulk::Loads
+impl core::marker::UnsafeUnpin for magic_sync::bulk::Loads
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::bulk::Loads
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::bulk::Loads
+pub async fn magic_sync::bulk::begin(&mut magic_sync::Conn, uuid::Uuid, &str) -> core::result::Result<magic_sync::bulk::Load, magic_sync::Error>
+pub async fn magic_sync::bulk::finish(&mut magic_sync::Conn, magic_sync::bulk::Load) -> core::result::Result<(), magic_sync::Error>
+pub async fn magic_sync::bulk::loads(&mut magic_sync::Conn, core::option::Option<uuid::Uuid>) -> core::result::Result<magic_sync::bulk::Loads, magic_sync::Error>
 pub mod magic_sync::envelope
 pub struct magic_sync::envelope::Limits
 impl magic_sync::envelope::Limits

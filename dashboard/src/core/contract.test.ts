@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { Lifecycle, NoteKind, ReplicaState, RowState, WishState } from './contract/types.js'
 import overview from './contract/fixtures/overview.js'
 import listing from './contract/fixtures/listing.js'
+import loads from './contract/fixtures/loads.js'
 import progress from './contract/fixtures/progress.js'
 import retention from './contract/fixtures/retention.js'
 import rows from './contract/fixtures/rows.js'
@@ -75,8 +76,13 @@ describe('the contract fixtures', () => {
     for (const r of overview.replicas.first) expect(Object.keys(lifecycles)).toContain(r.lifecycle)
   })
 
+  it('hold a load open, held by a replica, and one finished the relay has not settled', () => {
+    expect(loads.loads.map((l) => l.finished_at === null)).toEqual([true, false])
+    expect(loads.loads.map((l) => l.held_by.length)).toEqual([1, 0])
+  })
+
   it('write every time as the engine does, and every one reads', () => {
-    const all = [overview, listing, progress, rows, states, wishes, retention].flatMap((answer) =>
+    const all = [overview, listing, progress, rows, states, wishes, retention, loads].flatMap((answer) =>
       times(answer),
     )
     expect(all.length).toBeGreaterThan(10)

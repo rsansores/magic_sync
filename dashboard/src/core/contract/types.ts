@@ -997,3 +997,55 @@ alarm_bytes: number | null,
  * retain the most first.
  */
 replicas: Array<Retained>, };
+
+/**
+ * One bulk load not settled yet.
+ */
+export type BulkLoad = { 
+/**
+ * Its number, as `Load::id` answers it.
+ */
+id: number, 
+/**
+ * The partition it writes.
+ */
+partition: string, 
+/**
+ * What the host said it is.
+ */
+why: string, 
+/**
+ * The mark it began at.
+ */
+mark: number, 
+/**
+ * When it began.
+ */
+began_at: string, 
+/**
+ * When it was finished: the relay's next pass settles it. `None`: open,
+ * for as long as the host leaves it so.
+ */
+finished_at: string | null, 
+/**
+ * The replicas the host said have what it writes.
+ */
+held_by: Array<string>, };
+
+/**
+ * What `loads` answers: every bulk load not settled yet.
+ */
+export type Loads = { 
+/**
+ * The contract this answer serializes as: `CONTRACT`.
+ */
+contract: number, 
+/**
+ * The server's time when the answer was read.
+ */
+now: string, 
+/**
+ * Each load open, or finished and not settled by the relay yet, the
+ * oldest first.
+ */
+loads: Array<BulkLoad>, };

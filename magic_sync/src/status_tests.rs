@@ -881,9 +881,12 @@ async fn the_json_a_dashboard_reads_is_the_contract(pool: crate::DbPool) {
     let one = world.item("one").await;
     let two = world.item("two").await;
     let three = world.item("three").await;
+    // Set aside already: of a partition no replica is sent to in, a pass
+    // would mark it done unplanned — no replica is owed it.
     sqlx::query(
-        "INSERT INTO sync.notes (kind, relation, row_key, partition_id) \
-         VALUES ('row', 'items', 'not-a-key', $1)",
+        "INSERT INTO sync.notes (kind, relation, row_key, partition_id, parked_at, attempts, last_error) \
+         VALUES ('row', 'items', 'not-a-key', $1, now(), 1, \
+                 '`items`: `not-a-key` is no value of the key column `id`')",
     )
     .bind(Uuid::now_v7())
     .execute(&world.pool)

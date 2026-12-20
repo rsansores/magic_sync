@@ -2562,6 +2562,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0x608a_d287_6f11_952d,
         0x829b_5572_d599_79c8,
         0x3bc9_ad49_0af0_8d39,
+        0xbed5_0113_14b9_13f7,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -2866,6 +2867,95 @@ async fn a_schema_of_version_7_is_upgraded_keeping_its_replicas_and_notes(pool: 
             .await
             .expect("the notes' transactions");
     assert_eq!(xacts, 1, "a note written since has its transaction");
+}
+
+/// A database of version 9 is brought to 10: its triggers note as before
+/// until they are written as the engine prints them now — a table with the
+/// partition column by `sync.note_partitioned_row`, which leaves out what a
+/// bulk load writes there.
+#[sqlx::test(migrations = false)]
+async fn a_schema_of_version_9_is_upgraded_and_its_partitioned_tables_noted_anew(
+    pool: crate::DbPool,
+) {
+    let mut conn = pool.acquire().await.expect("a connection");
+    sqlx::raw_sql("DROP SCHEMA IF EXISTS sync CASCADE")
+        .execute(&mut *conn)
+        .await
+        .expect("drop the schema");
+    for step in 1..=9 {
+        sqlx::raw_sql(&migration(step).expect("a released step"))
+            .execute(&mut *conn)
+            .await
+            .expect("the step");
+    }
+    sqlx::raw_sql(
+        "CREATE SCHEMA fixture; \
+         CREATE TABLE fixture.t_replicas (id UUID PRIMARY KEY, partition_id UUID NOT NULL, live BOOLEAN NOT NULL); \
+         CREATE TABLE fixture.items (id UUID PRIMARY KEY, partition_id UUID NOT NULL, name TEXT NOT NULL, retired_at TIMESTAMPTZ); \
+         CREATE VIEW items AS SELECT * FROM fixture.items WHERE retired_at IS NULL; \
+         CREATE TRIGGER sync_note_row AFTER INSERT OR UPDATE OR DELETE ON fixture.items \
+           FOR EACH ROW EXECUTE FUNCTION sync.note_row('items', 'partition_id', '1', 'id', '0'); \
+         CREATE TRIGGER sync_refuse_truncate BEFORE TRUNCATE ON fixture.items \
+           FOR EACH STATEMENT EXECUTE FUNCTION sync.refuse_truncate();",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("a table noted by version 9");
+    let function = "SELECT p.proname::text FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid \
+                    WHERE t.tgrelid = 'fixture.items'::regclass AND t.tgname = 'sync_note_row'";
+    let codec: Codec<()> = Codec::new::<crate::testkit::Item, crate::testkit::ItemRow>(
+        crate::testkit::to_wire,
+        crate::testkit::from_wire,
+        None,
+    );
+    let replicas = Replicas::new("fixture.t_replicas", "t_replicas")
+        .live("live")
+        .partitioned_by("partition_id");
+    let mut tx = conn.begin().await.expect("a transaction");
+    migrate(&mut tx).await.expect("upgraded");
+    tx.commit().await.expect("upgraded");
+    assert_eq!(
+        version(&mut conn).await.unwrap(),
+        Some(crate::SERVER_SCHEMA_VERSION)
+    );
+    // Until its triggers are written anew, a table notes every write, as
+    // before; and the engine says which trigger to write.
+    let refused = Engine::new_one(&mut conn, &[&codec.table], replicas).await;
+    assert!(
+        matches!(&refused, Err(Error::Misuse(m)) if m.contains("note_partitioned_row")),
+        "{:?}",
+        refused.err()
+    );
+    let mut tx = conn.begin().await.expect("a transaction");
+    Engine::install_one(&mut tx, &[&codec.table], replicas)
+        .await
+        .expect("installed");
+    tx.commit().await.expect("installed");
+    let written: String = sqlx::query_scalar(function)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("the trigger");
+    assert_eq!(written, "note_partitioned_row");
+    let partition = Uuid::now_v7();
+    let mut tx = conn.begin().await.expect("a transaction");
+    let load = crate::bulk::begin(&mut tx, partition, "after the upgrade")
+        .await
+        .expect("a load");
+    load.enlist(&mut tx).await.expect("enlisted");
+    for p in [partition, Uuid::now_v7()] {
+        sqlx::query("INSERT INTO fixture.items (id, partition_id, name) VALUES ($1, $2, 'x')")
+            .bind(Uuid::now_v7())
+            .bind(p)
+            .execute(&mut *tx)
+            .await
+            .expect("an item");
+    }
+    tx.commit().await.expect("committed");
+    let noted: i64 = sqlx::query_scalar("SELECT count(*) FROM sync.notes WHERE kind = 'row'")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("the notes");
+    assert_eq!(noted, 1, "the load's row unnoted, the other noted");
 }
 
 #[sqlx::test(migrations = false)]

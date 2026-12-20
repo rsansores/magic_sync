@@ -431,12 +431,14 @@ pub(crate) enum Change {
     /// A replica is provisioned again, from scratch.
     Resync { replica: Uuid },
     /// What the rules of `audience` send of `table` to the replicas of
-    /// `partition` — of every partition, `None` — is compared with what they
-    /// hold, every row of it in question: a deploy changed its rule.
+    /// `partition` — of every partition, `None` — or to `replica` alone, is
+    /// compared with what they hold, every row of it in question: a deploy
+    /// changed its rule, or a bulk load wrote rows of it unnoted.
     Reruled {
         audience: String,
         table: String,
         partition: Option<Uuid>,
+        replica: Option<Uuid>,
     },
 }
 
@@ -495,6 +497,7 @@ const MIGRATIONS: [&str; crate::SERVER_SCHEMA_VERSION as usize] = [
     include_str!("../sql/postgres/7.sql"),
     include_str!("../sql/postgres/8.sql"),
     include_str!("../sql/postgres/9.sql"),
+    include_str!("../sql/postgres/10.sql"),
 ];
 
 /// The engine's step to `version` of its schema on the server, as one SQL
@@ -528,8 +531,32 @@ pub struct Engine {
     pub(crate) audiences: Vec<Planner>,
     /// Every trigger the audiences need, one per table.
     triggers: Vec<Trigger>,
+    /// The tables bound to their partition ([`Engine::partition_bound`]):
+    /// those whose changes no replica may be owed where none is sent to.
+    pub(crate) bound: Vec<&'static str>,
     /// What it was built from, for [`Engine::built_from`].
     declared: Vec<Declaration>,
+}
+
+/// The partitions, and the replicas, whose rule for a table is compared
+/// again ([`Change::Reruled`]).
+type Compared = (BTreeSet<Uuid>, BTreeSet<Uuid>);
+
+/// What a bulk load may have changed for one replica of another partition
+/// than its own, of one table of the replica's audience ([`Engine::reach`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Reach {
+    pub(crate) audience: &'static str,
+    pub(crate) table: &'static str,
+    pub(crate) replica: Uuid,
+    /// The replica's partition.
+    pub(crate) partition: Option<Uuid>,
+    /// It holds rows of the table in the load's partition: encoded again,
+    /// they are sent where they differ from what it was sent.
+    pub(crate) refresh: bool,
+    /// Its rule for the table may give or take a row of the load's: what
+    /// the rule gives it is compared with what it holds.
+    pub(crate) rerule: bool,
 }
 
 /// An audience as an engine was built from it: its name, its replicas and
@@ -1322,7 +1349,9 @@ impl Engine {
                 // Disabled, or firing for some writes only: what it let by
                 // was never noted.
                 unnoted |= !existing.plain;
-            } else if expected.function == "note_row" && !new.contains(&expected.on.sql()) {
+            } else if matches!(expected.function, "note_row" | "note_partitioned_row")
+                && !new.contains(&expected.on.sql())
+            {
                 let has_rows: bool = sqlx::query_scalar(&format!(
                     "SELECT EXISTS (SELECT 1 FROM {})",
                     expected.on.sql()
@@ -1547,8 +1576,10 @@ impl Engine {
         let mut engine = Engine {
             audiences: planners,
             triggers: Vec::new(),
+            bound: Vec::new(),
             declared: Declaration::of(audiences),
         };
+        engine.bound = engine.partition_bound();
         engine.triggers = engine.noted_rows()?;
         Ok(engine)
     }
@@ -1729,11 +1760,22 @@ impl Engine {
                 args.extend(columns.iter().cloned());
             }
             args.extend(noted.owned.iter().map(|c| (*c).to_owned()));
+            // A table with the partition column leaves out what a bulk load
+            // writes of it there — but one whose columns other rows copy:
+            // what changed is theirs too, wherever they go.
+            let function = if !noted.effective.is_empty()
+                && !noted.partition.is_empty()
+                && !self.audiences.iter().any(|a| a.depends_on(&noted.table))
+            {
+                "note_partitioned_row"
+            } else {
+                "note_row"
+            };
             out.push(Trigger {
                 on: on.clone(),
                 name: "sync_note_row",
                 kind: ROW | INSERT | UPDATE | DELETE,
-                function: "note_row",
+                function,
                 args,
                 old_table: false,
                 new_table: false,
@@ -1753,7 +1795,13 @@ impl Engine {
                 on,
                 name: "sync_note_group",
                 kind: ROW | INSERT | UPDATE | DELETE,
-                function: "note_group",
+                // A group table with the partition column leaves out the rows
+                // a bulk load inserts there.
+                function: if partition.is_empty() {
+                    "note_group"
+                } else {
+                    "note_partitioned_group"
+                },
                 args: vec![name, column, role.to_owned(), partition.to_owned()],
                 old_table: false,
                 new_table: false,
@@ -2028,7 +2076,8 @@ impl Engine {
                                               AND h.lagged IS NULL AND NOT {REFUSED})), \
                       ended AS (UPDATE sync.notes n SET done_at = now() FROM c \
                                  WHERE n.kind = 'refresh' AND n.replica_id = c.r \
-                                   AND n.relation = c.t AND n.done_at IS NULL) \
+                                   AND n.relation = c.t AND n.rows_of IS NULL \
+                                   AND n.done_at IS NULL) \
                  INSERT INTO sync.notes (kind, relation, audience, replica_id) \
                  SELECT 'refresh', c.t, $3, c.r FROM c"
             ))
@@ -2070,6 +2119,189 @@ impl Engine {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// The name of every table whose rows go to no replica but those of
+    /// their own partition, or one that holds a row pointing at them:
+    /// broadcast, routed — a view pairs a row with a replica of its own
+    /// partition — or held only as what points at it, in every audience
+    /// that holds it, each partitioned, by one column; copied from by none,
+    /// read by no view that routes a table. A change of one of its rows
+    /// matters to a replica of the row's partition, or to one that holds
+    /// the row; no other is owed it, and the changes of one in a partition
+    /// no replica is sent to in may be done unplanned ([`crate::bulk`]). A
+    /// table assigned, grouped or following another is not: its rows may
+    /// go to a replica of another partition that holds none of them yet.
+    pub(crate) fn partition_bound(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = self
+            .audiences
+            .iter()
+            .flat_map(|a| a.plans.iter().map(|p| p.table))
+            .filter(|table| {
+                let mut columns = self
+                    .audiences
+                    .iter()
+                    .filter(|a| a.index(table).is_some())
+                    .map(|a| a.replicas.partition);
+                let first = columns.next().flatten();
+                first.is_some()
+                    && columns.all(|c| c == first)
+                    && self.audiences.iter().all(|a| {
+                        !a.depends_on(table)
+                            && a.index(table).is_none_or(|i| {
+                                let plan = &a.plans[i];
+                                matches!(
+                                    plan.route,
+                                    Route::Broadcast | Route::Routed { .. } | Route::Referenced
+                                ) && plan.has_partition
+                                    && !a.routes_through(&plan.relation.sql())
+                            })
+                    })
+            })
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// What a bulk load of `partition` that wrote rows of `tables` unnoted
+    /// — the tables as the engine knows them, a group table by its name —
+    /// may have changed for a replica of another partition, sent to, of
+    /// each audience: by table, the replicas that hold a row of it in the
+    /// partition, whose rows are encoded again and sent where they differ
+    /// ([`Reach::refresh`]), and those whose rule for it may give or take a
+    /// row of it — a row assigned to it, in a group given to it, following
+    /// a row it holds, or held by it as one of those — whose rule is
+    /// compared with what they hold ([`Reach::rerule`]). A table broadcast,
+    /// routed or held only as what points at it reaches no replica of
+    /// another partition but one that holds its row: what points at it
+    /// there is not the load's. Tables no audience holds now, or without
+    /// the partition column, are left out: the triggers noted their rows.
+    pub(crate) async fn reach(
+        &self,
+        conn: &mut Conn,
+        partition: Uuid,
+        tables: &[String],
+    ) -> Result<Vec<Reach>, Error> {
+        let mut out: BTreeMap<(&'static str, &'static str, Uuid), Reach> = BTreeMap::new();
+        for planner in &self.audiences {
+            let Some(column) = planner.replicas.partition else {
+                continue;
+            };
+            // The audience's replicas sent to, of another partition.
+            let outside = format!(
+                "(SELECT replica_id AS id, partition_id AS partition FROM sync.replicas \
+                   WHERE live AND lifecycle = 'active' AND audience = {} \
+                     AND partition_id IS DISTINCT FROM $1) AS s",
+                literal(planner.name)
+            );
+            let mut found: Vec<(usize, Uuid, Option<Uuid>, bool)> = Vec::new();
+            for (i, plan) in planner.plans.iter().enumerate() {
+                let written = tables.iter().any(|t| t == plan.table);
+                if written && plan.has_partition {
+                    let names: Vec<&str> = plan.key.iter().map(|c| c.name).collect();
+                    // Who holds a row of it in the partition.
+                    let holders: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
+                        "SELECT DISTINCT s.id, s.partition FROM {} t \
+                           JOIN sync.held h ON h.relation = $2 AND h.row_key = {} \
+                           JOIN {outside} ON s.id = h.replica_id \
+                          WHERE t.{} = $1",
+                        plan.relation.sql(),
+                        key_sql("t", &names),
+                        ident(column)
+                    ))
+                    .bind(partition)
+                    .bind(plan.table)
+                    .fetch_all(&mut *conn)
+                    .await?;
+                    let ruled = matches!(plan.route, Route::Assigned(_) | Route::Grouped { .. });
+                    found.extend(holders.into_iter().map(|(r, p)| (i, r, p, true)));
+                    // Whom its rule gives a row of it in the partition.
+                    if ruled {
+                        if let Some(wanted) =
+                            planner.wanted_among(i, &format!("t.{} = $1", ident(column)), &outside)
+                        {
+                            let given: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
+                                "SELECT DISTINCT w.replica_id, s.partition FROM ({wanted}) w \
+                                   JOIN {outside} ON s.id = w.replica_id"
+                            ))
+                            .bind(partition)
+                            .fetch_all(&mut *conn)
+                            .await?;
+                            found.extend(given.into_iter().map(|(r, p)| (i, r, p, false)));
+                        }
+                    }
+                    // Who holds the row a row of it in the partition follows.
+                    if let Some((_, follows, parent)) =
+                        planner.followers().find(|(f, _, _)| *f == i)
+                    {
+                        let following: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
+                            "SELECT DISTINCT s.id, s.partition FROM {} t \
+                               JOIN sync.held h ON h.relation = $2 AND h.row_key = {} \
+                               JOIN {outside} ON s.id = h.replica_id \
+                              WHERE t.{} = $1",
+                            plan.relation.sql(),
+                            key_sql("t", &[follows]),
+                            ident(column)
+                        ))
+                        .bind(partition)
+                        .bind(planner.plans[parent].table)
+                        .fetch_all(&mut *conn)
+                        .await?;
+                        found.extend(following.into_iter().map(|(r, p)| (i, r, p, false)));
+                    }
+                }
+                // Whom a group the load added to, or gave, is given to: its
+                // group tables are read by their columns, as the triggers
+                // read them.
+                let Some(g) = plan.group.as_ref() else {
+                    continue;
+                };
+                if !tables
+                    .iter()
+                    .any(|t| *t == g.members.name || *t == g.assigned.name)
+                {
+                    continue;
+                }
+                let pairs: Vec<String> = g
+                    .group
+                    .iter()
+                    .map(|(m, a)| format!("a.{} = m.{}", ident(a), ident(m)))
+                    .collect();
+                let given: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
+                    "SELECT DISTINCT s.id, s.partition FROM {} m JOIN {} a ON {} \
+                       JOIN {outside} ON s.id = a.{} \
+                      WHERE (to_jsonb(m) ->> {})::uuid = $1 OR (to_jsonb(a) ->> {})::uuid = $1",
+                    g.members.sql(),
+                    g.assigned.sql(),
+                    pairs.join(" AND "),
+                    ident(&g.assigned_replica),
+                    literal(column),
+                    literal(column)
+                ))
+                .bind(partition)
+                .fetch_all(&mut *conn)
+                .await?;
+                found.extend(given.into_iter().map(|(r, p)| (i, r, p, false)));
+            }
+            for (i, replica, at, holds) in found {
+                let plan = &planner.plans[i];
+                let reach = out
+                    .entry((planner.name, plan.table, replica))
+                    .or_insert(Reach {
+                        audience: planner.name,
+                        table: plan.table,
+                        replica,
+                        partition: at,
+                        refresh: false,
+                        rerule: false,
+                    });
+                reach.refresh |= holds;
+                reach.rerule |=
+                    !holds || matches!(plan.route, Route::Assigned(_) | Route::Grouped { .. });
+            }
+        }
+        Ok(out.into_values().collect())
     }
 
     /// The name of every table some audience notes.
@@ -3490,7 +3722,10 @@ impl Planner {
         let mut reassigned: BTreeSet<(usize, Uuid)> = BTreeSet::new();
         // Tables whose rule a deploy changed, with the partitions to compare
         // again: `None`, every one.
-        let mut reruled: BTreeMap<usize, Option<BTreeSet<Uuid>>> = BTreeMap::new();
+        // Tables whose rule a deploy changed, or a bulk load wrote rows of,
+        // with the partitions and the replicas to compare again: `None`,
+        // every one.
+        let mut reruled: BTreeMap<usize, Option<Compared>> = BTreeMap::new();
         // Parents changed whose columns rows of the audience copy, by key,
         // with their note.
         let mut copied: Vec<(&str, &str, i64)> = Vec::new();
@@ -3569,6 +3804,7 @@ impl Planner {
                     audience,
                     table,
                     partition,
+                    replica,
                 } => {
                     if audience != self.name {
                         continue;
@@ -3578,12 +3814,17 @@ impl Planner {
                         // compare (the relay marks it done).
                         continue;
                     };
-                    let partitions = reruled.entry(i).or_insert_with(|| Some(BTreeSet::new()));
-                    match (partitions.as_mut(), partition) {
-                        (Some(partitions), Some(partition)) => {
+                    let asked = reruled
+                        .entry(i)
+                        .or_insert_with(|| Some((BTreeSet::new(), BTreeSet::new())));
+                    match (asked.as_mut(), replica, partition) {
+                        (Some((_, replicas)), Some(replica), _) => {
+                            replicas.insert(*replica);
+                        }
+                        (Some((partitions, _)), None, Some(partition)) => {
                             partitions.insert(*partition);
                         }
-                        _ => *partitions = None,
+                        _ => *asked = None,
                     }
                 }
                 Change::Resync { .. } => {}
@@ -3595,15 +3836,18 @@ impl Planner {
         // and followers the rule now gives it, and what it no longer needs
         // is taken back.
         let mut requestioned: BTreeSet<(usize, Uuid)> = BTreeSet::new();
-        for (i, partitions) in reruled {
-            let every = partitions.is_none();
-            let partitions: Vec<Uuid> = partitions.into_iter().flatten().collect();
+        for (i, asked) in reruled {
+            let every = asked.is_none();
+            let (partitions, replicas) = asked.unwrap_or_default();
+            let partitions: Vec<Uuid> = partitions.into_iter().collect();
+            let replicas: Vec<Uuid> = replicas.into_iter().collect();
             let replicas: Vec<Uuid> = sqlx::query_scalar(&format!(
-                "SELECT s.id FROM {} WHERE $1 OR s.partition = ANY($2)",
+                "SELECT s.id FROM {} WHERE $1 OR s.partition = ANY($2) OR s.id = ANY($3)",
                 self.replicas_sql()
             ))
             .bind(every)
             .bind(&partitions)
+            .bind(&replicas)
             .fetch_all(&mut *conn)
             .await?;
             // A table with no rule of its own is held as what points at it,
@@ -4381,6 +4625,20 @@ impl Planner {
             let reference = plan.references.iter().find(|r| r.columns == [column])?;
             Some((f, column, reference.parent))
         })
+    }
+
+    /// Whether the row of `i` whose key is the text `text` is in the
+    /// partition `partition` (SQL expressions): `None` for a table without
+    /// the partition column.
+    pub(crate) fn in_partition(&self, i: usize, text: &str, partition: &str) -> Option<String> {
+        let plan = &self.plans[i];
+        let column = self.replicas.partition.filter(|_| plan.has_partition)?;
+        Some(format!(
+            "EXISTS (SELECT 1 FROM {} t WHERE {} AND t.{} = {partition})",
+            plan.relation.sql(),
+            self.row_is(i, text),
+            ident(column)
+        ))
     }
 
     /// The key text of the row of `i` aliased `t`.
@@ -5177,6 +5435,7 @@ impl Noted {
                 audience: self.audience?,
                 table: self.relation?,
                 partition: self.partition_id,
+                replica: self.replica_id,
             },
             _ => return None,
         })
@@ -5275,8 +5534,10 @@ pub(crate) async fn mark_done(conn: &mut Conn, ids: &[i64]) -> Result<(), Error>
 
 /// Deletes the notes done longer ago than `age`, the oldest first, at most
 /// `limit` of them, but those of a row a replica holds a version of from
-/// before them, and those a replica held or suspended retains
-/// ([`crate::lifecycle`]); answers how many: a backlog of them is pruned a
+/// before them, those a replica held or suspended retains
+/// ([`crate::lifecycle`]), and those of its partition after the mark of a
+/// bulk load open ([`crate::bulk`]) — a replica it is held by later is held
+/// at that mark; answers how many: a backlog of them is pruned a
 /// statement — and a transaction — at a time, never in one. The marks no
 /// replica is at, taken longer ago than `age`, go with the first. In the
 /// caller's transaction, `READ COMMITTED`, or one of its own outside one.
@@ -5321,6 +5582,10 @@ pub(crate) async fn prune(
                                     AND g.noted < n.id) \
                  AND NOT EXISTS (SELECT 1 FROM sync.replicas r JOIN sync.marks m ON m.id = r.mark \
                                   WHERE r.mark IS NOT NULL AND {}) \
+                 AND NOT EXISTS (SELECT 1 FROM sync.bulk_loads b JOIN sync.marks m ON m.id = b.mark \
+                                  WHERE b.finished_at IS NULL AND n.kind NOT IN ('resync', 'retry') \
+                                    AND (n.partition_id IS NULL OR n.partition_id = b.partition_id) \
+                                    AND {}) \
                ORDER BY n.done_at LIMIT $2) \
                RETURNING id, xact), \
              here AS (SELECT pg_snapshot_xmax(pg_current_snapshot()) AS xmax), \
@@ -5332,7 +5597,8 @@ pub(crate) async fn prune(
                              pruner = pg_current_xact_id() \
                         FROM here WHERE EXISTS (SELECT 1 FROM gone)) \
              SELECT count(*) FROM gone",
-            crate::lifecycle::retains("n", "r", "m")
+            crate::lifecycle::retains("n", "r", "m"),
+            crate::lifecycle::after("n", "m")
         ))
         .bind(age.as_secs_f64())
         .bind(limit)
@@ -5340,15 +5606,27 @@ pub(crate) async fn prune(
         .await?;
         pruned = u64::try_from(done).unwrap_or_default();
     }
+    // A bulk load settled that long ago is history, and its mark goes with
+    // it — once no replica waits at a mark before it: what it wrote has no
+    // notes, and a provisioning from that mark must know it was written.
+    sqlx::query(
+        "DELETE FROM sync.bulk_loads b WHERE b.settled_at < now() - make_interval(secs => $1) \
+           AND NOT EXISTS (SELECT 1 FROM sync.replicas r \
+                            WHERE r.mark <= b.mark AND r.partition_id = b.partition_id)",
+    )
+    .bind(age.as_secs_f64())
+    .execute(&mut *conn)
+    .await?;
     // A mark a hold is taking is locked, and skipped; one a hold took after
     // this statement's snapshot is still referred to, and the statement
     // fails on its foreign key: the marks are let go of the next time, and
-    // the notes pruned stay pruned.
+    // the notes pruned stay pruned. A bulk load's is kept while it is.
     let mut marks = sqlx::Connection::begin(&mut *conn).await?;
     let let_go = sqlx::query(
         "DELETE FROM sync.marks WHERE id IN (SELECT m.id FROM sync.marks m \
            WHERE m.taken_at < now() - make_interval(secs => $1) \
              AND NOT EXISTS (SELECT 1 FROM sync.replicas r WHERE r.mark = m.id) \
+             AND NOT EXISTS (SELECT 1 FROM sync.bulk_loads b WHERE b.mark = m.id) \
            FOR UPDATE SKIP LOCKED)",
     )
     .bind(age.as_secs_f64())

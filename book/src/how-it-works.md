@@ -67,6 +67,7 @@ to replay.
 | **retired** | a row the replica let go of but kept, because a row of its own still points at it |
 | **mark** | a snapshot of the server's transactions: a change is after it when the mark did not see its transaction committed |
 | **lifecycle** | where a replica is in its life on the server: `pending`, `provisioning`, `running`, `suspended` or `forgotten` |
+| **bulk load** | writes of one partition its triggers do not note, by transactions enlisted in it; the replicas of the partition that lack it are provisioned once it is finished |
 | **relay** | the server process that turns notes into messages, one at a time per server |
 | **transport** | whatever carries messages between server and replicas |
 
@@ -412,6 +413,91 @@ waits for a prune under way and judges what it did, and a prune finding a
 hold under way prunes nothing this time. Besides, a hold refuses a mark
 taken longer ago than `prune_after`, and one taken in a cluster the database
 has left.
+
+### 4.7 Bulk loads, and changes nobody is owed
+
+A [bulk load](guide/bulk.md) (`sync.bulk_loads`) writes one partition
+without a note per row. `bulk::begin` takes a mark and opens it; `enlist`
+sets `sync.bulk` for a `READ COMMITTED` transaction to the load's id and the
+transaction's own (`pg_current_xact_id()`), and takes the load's advisory
+lock shared. Every table with the partition column — broadcast, routed,
+assigned, following another or held only as what points at it — leaves out
+what the load writes there, but one whose columns another table copies
+(`from`), whose change is a change of rows that may be anywhere. Its trigger
+calls `sync.note_partitioned_row` (the same arguments as `note_row`), which
+asks `sync.bulk_partition()` which partition the transaction is enlisted in
+— taking the load's lock shared, then reading whether it is open — and
+notes no insert of a row in it, nor an update of a row in it before and
+after that keeps its key and every column that points at another table;
+the first it leaves out, a transaction, it records in `sync.bulk_tables`.
+A group's tables call `sync.note_partitioned_group`, which leaves out an
+insert there in the same way. A delete, a row crossing into or out of the
+partition (noted on both sides, as any move), an update of a row's key or
+of what it points at — whose plan looks at where the row was, and at what
+it pointed at — what a routing view reads (a note a statement and a
+partition), a group table's update, and whatever a transaction not enlisted
+writes are noted. So a change another user makes during the load, or one a
+transaction still running at the load's mark commits after it, is a note
+after the mark, and what the load wrote is not: a replica that holds the
+load lacks only those. While the load is open, the prune keeps every note
+of its partition after its mark, as for a replica held there; `begin` locks
+how far the prunes went (`sync.pruned`) shared until its transaction ends,
+as a hold does, so no prune deletes a change after the mark before the load
+is seen.
+
+`bulk::finish` takes the load's lock alone — waiting for every transaction
+that wrote unnoted — and sets `finished_at`. The relay settles a load in a
+pass whose snapshot sees it finished, and so sees all it wrote: in that
+pass's transaction, before it reads its batch, every replica of the
+partition provisioning or running is noted for a provisioning from scratch.
+A replica of another partition, provisioning or running, is owed only the
+difference, for each table the load recorded (`Engine::reach`):
+
+- one that holds a row of the table in the load's partition — one a row of
+  its own points at, assigned to it, following one it holds — is noted for
+  a `refresh` of that table for it alone, of the rows of the partition
+  (`sync.notes.rows_of`): a batch of the keys it holds at a time, each row
+  encoded again and sent where its fingerprint differs from what it was
+  sent, or none was taken
+  ([fingerprints of what was sent](#fingerprints-of-what-was-sent));
+- one the table's rule may give a row of the load's, or take one from — a
+  row assigned to it or held by it as such, in a group given to it or
+  given by a group the load added to, following a row it holds — is noted
+  for a `reruled` of the table for it alone (`replica_id`): what the rule
+  gives it is compared with all it holds of the table, what it lacks is
+  sent with what it points at and what follows it, and what it no longer
+  should hold is taken back, as after a deploy that changes the rule.
+
+The rules go first, as after a deploy: a refresh waits for the `reruled`
+notes of its audience noted before it. Each is planned in the relay's
+passes beside the notes that keep coming, and is done, or moves on, in the
+transaction of the pass that plans it: a relay stopped in the middle goes on
+where it was, and no row is missed or sent twice. Rows of the other
+partitions are read only as what the replicas reached hold; none travels
+that did not change. A table broadcast or routed reaches no replica of
+another partition but one that holds its row, and one held only as what
+points at it, none but one that holds it or is sent what points at it. A
+replica the load is held by is provisioned too, until a provisioning by
+adoption from the load's mark exists; a replica held (`held_by`, before it
+is live) or suspended is left as it is, and provisioned when it is sent to.
+Such an adoption must never adopt, from a mark before a load, a replica the
+load is not held by: what the load wrote has no notes.
+
+In the same transaction, before its batch, the relay marks done the oldest
+changes pending — as many as a batch — of rows of a partition with no
+replica provisioning or running in it, in any audience, whose row no
+replica holds (`sync.held`), has to take back (`sync.gone`) or set aside
+(`sync.quarantine`): planning them would send nothing. Only the changes of a
+table broadcast, routed or held only as what points at it in every audience
+that holds it — each partitioned — copied from by none and read by no
+routing view: its rows go to the replicas of their partition, and to one
+that holds a row pointing at them, which holds them too, and to no other; a
+row pointed at later is sent with what points at it. A row assigned, in a
+group, or that follows another may travel to a replica of another partition
+that holds none of it yet, and is always planned; so are a change of no
+partition and a provisioning. A replica of the partition that comes later
+is provisioned; one held or suspended there keeps them past the prune, done
+or not, as it keeps every change after its mark.
 
 ---
 

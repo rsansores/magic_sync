@@ -416,6 +416,22 @@ impl Engine {
         partition: Option<Uuid>,
         mark: Mark,
     ) -> Result<(), Error> {
+        self.hold_at(conn, replica, partition, mark, false).await
+    }
+
+    /// [`Engine::hold`]; `retained`: the notes of `partition` after `mark`
+    /// are kept whatever the prunes did — the mark of a bulk load open of
+    /// that partition, held open by the caller's transaction, whose notes
+    /// the prune keeps from when it began ([`crate::bulk`]) — so a prune
+    /// that went past the mark, or the mark's age, refuses nothing.
+    pub(crate) async fn hold_at(
+        &self,
+        conn: &mut Conn,
+        replica: Uuid,
+        partition: Option<Uuid>,
+        mark: Mark,
+        retained: bool,
+    ) -> Result<(), Error> {
         // One transaction, nested in the caller's if any: the mark is locked
         // from when it is read until the replica is held at it.
         let mut tx = sqlx::Connection::begin(&mut *conn).await?;
@@ -490,7 +506,7 @@ impl Engine {
                     mark.0
                 )));
             }
-            Some((true, _, _)) => {
+            Some((true, _, _)) if !retained => {
                 return Err(Error::Misuse(format!(
                     "mark {} was taken longer ago than `prune_after`: the changes after it may \
                      be pruned — take a new one",
@@ -503,14 +519,14 @@ impl Engine {
                     mark.0
                 )));
             }
-            Some((_, _, true)) => {
+            Some((_, _, true)) if !retained => {
                 return Err(Error::Misuse(format!(
                     "mark {} was gone past by a prune: a change after it may be pruned — take a \
                      new one",
                     mark.0
                 )));
             }
-            Some((false, false, false)) => {}
+            Some(_) => {}
         }
         let held: Option<bool> = sqlx::query_scalar(
             "INSERT INTO sync.replicas AS r \
