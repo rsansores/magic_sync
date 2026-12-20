@@ -167,13 +167,16 @@ pub(crate) async fn step<P: Sync + 'static>(
     // Of those, what each replica was sent, but where the row is left to
     // something else: a change of it still to go — which sends it, and
     // takes its fingerprint — its replica to be provisioned again, a row
-    // the replica refused, or none fingerprinted.
+    // the replica refused, or none fingerprinted. A row changed since its
+    // version was sent and planned again no way is compared as any: what
+    // it is sent now is the row as it is.
     let stale = crate::plan::stale(crate::baseline::NEWEST);
     let held: Vec<(Uuid, String, i64)> = sqlx::query_as(&format!(
         "SELECT h.replica_id, h.row_key, h.sent_hash FROM sync.held h {replicas} \
           WHERE h.relation = $1 AND h.row_key = ANY($5) AND h.sent_hash IS NOT NULL \
-            AND NOT {refused} AND NOT {stale} AND NOT {provisioning}",
+            AND NOT {refused} AND NOT ({stale} AND {planned}) AND NOT {provisioning}",
         refused = crate::plan::REFUSED,
+        planned = crate::baseline::PLANNED_AGAIN,
         provisioning = crate::baseline::PROVISIONING,
     ))
     .bind(&note.table)

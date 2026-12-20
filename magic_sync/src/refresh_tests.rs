@@ -1096,25 +1096,173 @@ async fn a_row_read_otherwise_sends_the_rows_it_changes(pool: crate::DbPool) {
 async fn a_table_added_sends_that_table_alone(pool: crate::DbPool) {
     let mut world = world(pool).await;
     world
-        .deploy("", vec![lists(), Codec::json::<Card>(None)])
-        .await;
-    world.settle().await;
-    // What a replica kept of a table it no longer holds is its own: a
-    // replica that dropped it.
-    for model in world.replicas.values_mut() {
-        model.rows.retain(|(t, _), _| t != "tags");
-    }
-    world.check().await;
-    world
-        .deploy("", vec![lists(), Codec::json::<Card>(None), tags()])
+        .deploy(
+            "CREATE TABLE fixture.labels ( \
+                 id UUID PRIMARY KEY, partition_id UUID NOT NULL, name TEXT NOT NULL); \
+             INSERT INTO fixture.labels SELECT uuidv7(), p.partition_id, 'label ' || n \
+               FROM (SELECT DISTINCT partition_id FROM fixture.lists) p, \
+                    generate_series(1, 3) AS n;",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                tags(),
+                Codec::json::<Label>(None),
+            ],
+        )
         .await;
     assert_eq!(
         world.settle().await,
         Sent {
-            upserts: 4 * 4,
+            upserts: 3 * 4,
             ..Sent::default()
         },
-        "four tags to each of four replicas"
+        "three labels to each of four replicas"
+    );
+    world.check().await;
+}
+
+/// A table new to the audience.
+#[derive(sqlx::FromRow, Clone, Debug, serde::Serialize, serde::Deserialize, crate::Row)]
+#[row(
+    table = "labels",
+    schema = "fixture",
+    mirror = "catalog",
+    sync = "broadcast"
+)]
+struct Label {
+    id: Uuid,
+    partition_id: Uuid,
+    name: String,
+}
+
+/// A table the audience held once, let go of, and held again: its
+/// replicas may still hold rows of it the server deleted meanwhile, which
+/// only a snapshot sweeps — refused unless allowed, and then every replica
+/// is provisioned again, and holds what the server has.
+#[sqlx::test(migrations = false)]
+async fn a_table_held_again_is_provisioned_as_allowed(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world
+        .deploy("", vec![lists(), Codec::json::<Card>(None)])
+        .await;
+    world.settle().await;
+    world
+        .exec("DELETE FROM fixture.tags WHERE name = 'tag 1'")
+        .await;
+    let refused = world
+        .try_deploy("", first(), REPLICAS, Allowed::default())
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("allow_full_table(\"tags\")"),
+        "{refused}"
+    );
+    world
+        .try_deploy(
+            "",
+            first(),
+            REPLICAS,
+            Allowed {
+                tables: vec!["tags"],
+                reprovision: false,
+            },
+        )
+        .await
+        .expect("allowed");
+    assert_eq!(
+        world.settle().await.sweeps,
+        4,
+        "every replica, from scratch"
+    );
+    world.check().await;
+}
+
+/// A refresh under way, and a deploy that only drops a column of the same
+/// table: the refresh goes on as one — what it had not gone past is still
+/// to be sent — rather than taking the fingerprints of rows never sent.
+#[sqlx::test(migrations = false)]
+async fn a_refresh_under_way_stays_one_whatever_the_next_deploy_drops(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world.batch = 2;
+    world
+        .deploy(
+            "ALTER TABLE fixture.cards ADD COLUMN note TEXT; \
+             ALTER TABLE fixture.cards DISABLE TRIGGER USER; \
+             UPDATE fixture.cards SET note = 'n'; \
+             ALTER TABLE fixture.cards ENABLE TRIGGER USER;",
+            vec![lists(), Codec::json::<CardNote>(None), tags()],
+        )
+        .await;
+    world.pass().await;
+    world.pass().await;
+    let pending: i64 = world
+        .count("SELECT count(*) FROM sync.notes WHERE kind = 'refresh' AND done_at IS NULL")
+        .await;
+    assert_eq!(pending, 1, "under way");
+    world
+        .deploy(
+            "DROP VIEW fixture.shown_cards; ALTER TABLE fixture.cards DROP COLUMN shown",
+            vec![lists(), Codec::json::<CardNoteUnshown>(None), tags()],
+        )
+        .await;
+    world.settle().await;
+    world.check().await;
+}
+
+/// `shown` dropped, a note added.
+#[derive(sqlx::FromRow, Clone, Debug, serde::Serialize, serde::Deserialize, crate::Row)]
+#[row(
+    table = "cards",
+    schema = "fixture",
+    mirror = "catalog",
+    sync = "broadcast"
+)]
+struct CardNoteUnshown {
+    id: Uuid,
+    partition_id: Uuid,
+    list_id: Option<Uuid>,
+    title: String,
+    code: String,
+    note: Option<String>,
+}
+
+/// A row a replica holds in a version older than the row, and no plan to
+/// send it again — its change planned long ago left the replica its
+/// version — is compared as any: a refresh sends it as the row is now.
+#[sqlx::test(migrations = false)]
+async fn a_row_held_older_and_never_to_be_sent_again_is_refreshed(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    let partition = world.partitions[0];
+    let card: Uuid =
+        sqlx::query_scalar("SELECT id FROM fixture.cards WHERE partition_id = $1 AND code = '5'")
+            .bind(partition)
+            .fetch_one(&world.pool)
+            .await
+            .unwrap();
+    // The row changed, and its change done without a send: the replicas
+    // hold their version.
+    world
+        .exec(&format!(
+            "ALTER TABLE fixture.cards DISABLE TRIGGER USER; \
+             UPDATE fixture.cards SET title = 'changed' WHERE id = '{card}'; \
+             ALTER TABLE fixture.cards ENABLE TRIGGER USER; \
+             INSERT INTO sync.notes (kind, relation, row_key, done_at) \
+             VALUES ('row', 'cards', '{card}', now());"
+        ))
+        .await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.cards ADD COLUMN note TEXT",
+            vec![lists(), Codec::json::<CardNote>(None), tags()],
+        )
+        .await;
+    assert_eq!(
+        world.settle().await,
+        Sent {
+            upserts: 2,
+            ..Sent::default()
+        },
+        "the row as it is, to its two replicas"
     );
     world.check().await;
 }

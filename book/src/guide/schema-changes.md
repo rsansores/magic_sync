@@ -38,6 +38,7 @@ same bytes, nothing to send.
 | A rule — `sync`, `active`, the routing view, groups, references, `from` | The rows the rule now sends a replica that it lacks, and the rows it no longer sends it taken back; what stays stays. In a view read `from`, only the rows whose bytes change. | A rule that moves many rows, at a quiet hour. |
 | A table new to the audience | That table, whole — every row its rule sends each replica — and nothing else. | Alone in its deploy, if large. |
 | A table no longer held | Nothing. The server lets go of what it kept of it; each replica keeps its rows until its own migration drops the table. | — |
+| A table held again, after a deploy let go of it | Refused, unless allowed: its replicas may still hold rows of it the server deleted since, which only a snapshot sweeps. | A table dropped stays dropped; a new one under another name is new. |
 | A table's key — its columns, their types | Refused, unless allowed: see below. | Keys of a mirrored table never change. A new key is a new table: declare it, fill it, drop the old one once nothing reads it. |
 | The replicas' relation, what makes one live, the partition column | Refused, unless allowed. | A migration with a window. |
 
@@ -50,7 +51,9 @@ it a batch of keys at a time — [`Settings::refresh_batch`], 5 000 by default
 — in the transaction of an ordinary pass, beside the changes the pass plans:
 the next keys the audience's replicas hold of the table, each encoded once
 as this build encodes it, and compared with what each replica holding it
-was sent. A row that differs goes in the pass's messages, an ordinary row to
+was sent — a row a replica holds in a version older than the row, that
+no change is to send it again, as well. A row that differs goes in the
+pass's messages, an ordinary row to
 hold — the replica holds it already, and its parents with it — and is
 recorded with its new fingerprint; a row that does not is neither sent nor
 touched. A live edit waits behind one batch at most.
@@ -66,7 +69,9 @@ whoever holds it and set aside until a fix lets it through.
 
 A table that only dropped columns, with the same codec at the same version,
 is **rebased** instead: the same batches, nothing sent, the fingerprints
-taken again.
+taken again. A refresh still under way when the next deploy comes begins
+again, and stays a refresh whatever that deploy changed: the rows it had
+not gone past are still to be sent.
 
 A table whose rule changed is compared rule by rule: what its rules send
 each replica of each partition is compared with what it holds — every row
@@ -88,6 +93,8 @@ refuses to start — `Server::new` and `Server::install` fail with
 
 - **a table's key** that changes — its columns, their types, or the table
   it is of — unless the audience is declared with
+  `.allow_full_table("table")`;
+- **a table held again** that a deploy let go of, unless with
   `.allow_full_table("table")`;
 - **the replicas** — their relation, what makes one live, the partition
   column — unless with `.allow_reprovision()`;

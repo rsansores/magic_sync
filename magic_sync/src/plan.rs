@@ -331,6 +331,11 @@ pub(crate) struct Shape {
 pub(crate) struct Shapes {
     pub(crate) replicas: String,
     pub(crate) tables: BTreeMap<String, Shape>,
+    /// The tables the audience held once and no longer does: what the
+    /// engine kept of them is let go of, but its replicas may still hold
+    /// their rows, which only a snapshot sweeps.
+    #[serde(default)]
+    pub(crate) forgotten: BTreeSet<String>,
 }
 
 /// The digest the engine keeps of a declaration's text.
@@ -1365,7 +1370,10 @@ impl Engine {
             for plan in &planner.plans {
                 let relation = plan.relation.sql();
                 match kept.get(planner.name) {
-                    Some(shapes) if !shapes.tables.contains_key(plan.table) => {
+                    Some(shapes)
+                        if !shapes.tables.contains_key(plan.table)
+                            && !shapes.forgotten.contains(plan.table) =>
+                    {
                         new.insert(relation);
                     }
                     _ => {
@@ -2466,6 +2474,7 @@ impl Planner {
                 .into_iter()
                 .map(|(name, shape, _)| (name.to_owned(), shape))
                 .collect(),
+            forgotten: BTreeSet::new(),
         }
     }
 
@@ -2813,16 +2822,24 @@ impl Planner {
         ] {
             for table in tables {
                 // One under way begins again: what it went past was compared
-                // with what an earlier build wrote.
-                sqlx::query(
+                // with what an earlier build wrote. A refresh under way stays
+                // one — the rows it has not gone past are still to be sent —
+                // whatever this deploy changed.
+                let under_way: Vec<String> = sqlx::query_scalar(
                     "UPDATE sync.notes SET done_at = now() \
                       WHERE kind IN ('refresh', 'rebase') AND relation = $1 AND audience = $2 \
-                        AND replica_id IS NULL AND done_at IS NULL",
+                        AND replica_id IS NULL AND done_at IS NULL \
+                     RETURNING kind",
                 )
                 .bind(table)
                 .bind(self.name)
-                .execute(&mut *conn)
+                .fetch_all(&mut *conn)
                 .await?;
+                let kind = if under_way.iter().any(|k| k == "refresh") {
+                    "refresh"
+                } else {
+                    kind
+                };
                 sqlx::query(
                     "INSERT INTO sync.notes (kind, relation, audience) VALUES ($1, $2, $3)",
                 )
@@ -2888,6 +2905,18 @@ impl Planner {
         let Some((ran, parts)) = before else {
             return Ok(Some((now, shapes, None)));
         };
+        // The tables the audience held once and holds no more, as kept
+        // from deploy to deploy.
+        let mut shapes = shapes;
+        if let Some(parts) = &parts {
+            shapes.forgotten = parts
+                .forgotten
+                .iter()
+                .chain(parts.tables.keys())
+                .filter(|t| !shapes.tables.contains_key(*t))
+                .cloned()
+                .collect();
+        }
         if ran == now {
             // The same declaration — but for what its digest does not
             // cover, the columns' types — kept part by part as this build
@@ -3005,6 +3034,21 @@ impl Planner {
         tables.sort_by_key(|(_, shape)| shape.place);
         for (name, shape) in tables {
             let Some(old) = before.tables.get(name) else {
+                if before.forgotten.contains(name) {
+                    // Held once, and its replicas may hold rows of it the
+                    // server deleted since: only a snapshot sweeps them.
+                    reprovision(
+                        format!(
+                            "`{name}` was held before, and let go of: its replicas may still hold \
+                             rows of it the server no longer has, which only provisioning them \
+                             again sweeps — allow every row of it to be sent again \
+                             (`Audience::allow_full_table(\"{name}\")`, which provisions \
+                             every replica of the audience again)"
+                        ),
+                        self.allowed.tables.contains(&name.as_str()) || self.allowed.reprovision,
+                    );
+                    continue;
+                }
                 changes.reruled.push(name.clone());
                 continue;
             };
@@ -3014,7 +3058,8 @@ impl Planner {
                         "`{name}` is keyed otherwise — {:?} of {}, from {:?} of {} — which \
                          changes which row is which: declare it as a new table and drop the \
                          old one once nothing reads it, or allow every row of it to be sent \
-                         again (`Audience::allow_full_table(\"{name}\")`)",
+                         again (`Audience::allow_full_table(\"{name}\")`, which provisions \
+                         every replica of the audience again)",
                         shape.key, shape.relation, old.key, old.relation
                     ),
                     self.allowed.tables.contains(&name.as_str()) || self.allowed.reprovision,

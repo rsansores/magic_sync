@@ -152,7 +152,7 @@ pub(crate) const NEWEST: &str = "(SELECT max(n.id) FROM sync.notes n \
 /// version to a replica that holds it only as it plans a change of it. A
 /// row changed since it was sent and planned again none of these ways is
 /// not sent again, until it changes again.
-const PLANNED_AGAIN: &str = "(EXISTS (SELECT 1 FROM sync.notes n \
+pub(crate) const PLANNED_AGAIN: &str = "(EXISTS (SELECT 1 FROM sync.notes n \
                                 WHERE n.kind IN ('row', 'retry') AND n.relation = h.relation \
                                   AND n.row_key = h.row_key AND n.done_at IS NULL) \
                               OR EXISTS (SELECT 1 FROM sync.notes n \

@@ -114,8 +114,10 @@ contract 2 (unchanged: fields, a type and an answer added).
   it for that deploy (`Audience::allow_full_table`,
   `Audience::allow_reprovision`), which provisions its replicas again; so
   is a change that writes rows otherwise while the fingerprints of what was
-  sent are not all taken (`overview.baseline.done`), and a deploy that
-  changes a declaration the engine kept only as a digest. A table new to
+  sent are not all taken (`overview.baseline.done`), a deploy that
+  changes a declaration the engine kept only as a digest, and a table held
+  again after a deploy let go of it (its replicas may hold rows of it only
+  a snapshot sweeps). A table new to
   every audience that holds it, installed with rows, no longer provisions
   every replica: its rows are sent by its rule. The batch was measured
   (the book's "Changing the schema without resending"): at 5 000 keys the
