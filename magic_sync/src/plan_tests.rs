@@ -4325,6 +4325,39 @@ async fn a_declaration_kept_only_as_its_digest_sends_nothing_and_is_kept_in_part
     assert_eq!(after, before, "nothing sent");
 }
 
+/// An engine of one audience ran before there were audiences, and a
+/// replica of it moved partition since: the relay takes it as a replica
+/// that arrived, not as one of that engine's, and compares nothing with
+/// what that engine declared — so the server does not refuse to start on
+/// it either, whatever that engine declared.
+#[sqlx::test(migrations = false)]
+async fn a_replica_of_an_engine_from_before_audiences_that_moved_is_not_judged_by_it(
+    pool: crate::DbPool,
+) {
+    let mut world = world(pool).await;
+    world.settle().await;
+    sqlx::raw_sql(
+        "UPDATE sync.replicas SET audience = NULL, partition_id = gen_random_uuid(); \
+         DELETE FROM sync.audiences; \
+         UPDATE sync.version SET declared = 'what an engine of one audience ran with';",
+    )
+    .execute(&mut *world.conn)
+    .await
+    .expect("as before audiences, every replica moved since");
+    let codecs = codecs();
+    let tables: Vec<&Table> = codecs.iter().map(|c| &c.table).collect();
+    Engine::new_one(&mut world.conn, &tables, REPLICAS)
+        .await
+        .expect("not refused");
+    let mut tx = world.conn.begin().await.expect("a transaction");
+    world
+        .engine
+        .observe(&mut tx)
+        .await
+        .expect("nor refused by the relay");
+    tx.commit().await.expect("commit");
+}
+
 /// A replica holds a row in the version a parked change left it at, and
 /// that version points at a row since gone from the server: what that
 /// version points at stays with it, whether the change that let go of it

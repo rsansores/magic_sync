@@ -22,7 +22,9 @@ const SCHEMA: &str = "
 CREATE SCHEMA fixture;
 CREATE TABLE fixture.t_replicas (
     id UUID PRIMARY KEY, partition_id UUID NOT NULL, live BOOLEAN NOT NULL);
-CREATE TABLE fixture.lists (id UUID PRIMARY KEY, partition_id UUID NOT NULL, name TEXT NOT NULL);
+CREATE TABLE fixture.lists (
+    id UUID PRIMARY KEY, partition_id UUID NOT NULL, name TEXT NOT NULL,
+    stamped TIMESTAMPTZ NOT NULL DEFAULT '2026-12-19 10:00:00.5+00');
 CREATE TABLE fixture.cards (
     id UUID PRIMARY KEY, partition_id UUID NOT NULL, list_id UUID REFERENCES fixture.lists (id),
     title VARCHAR(50) NOT NULL, code TEXT NOT NULL, shown BOOLEAN NOT NULL DEFAULT true);
@@ -53,6 +55,7 @@ struct List {
     id: Uuid,
     partition_id: Uuid,
     name: String,
+    stamped: chrono::DateTime<chrono::Utc>,
 }
 
 /// The cards as the first deploy declares them.
@@ -395,7 +398,8 @@ async fn world(pool: crate::DbPool) -> World {
         let list = Uuid::now_v7();
         world
             .exec(&format!(
-                "INSERT INTO fixture.lists VALUES ('{list}', '{partition}', 'list {p}'); \
+                "INSERT INTO fixture.lists (id, partition_id, name) \
+                 VALUES ('{list}', '{partition}', 'list {p}'); \
                  INSERT INTO fixture.cards (id, partition_id, list_id, title, code) \
                  SELECT uuidv7(), '{partition}', '{list}', 'card ' || n, \
                         CASE WHEN n <= 2 THEN '00' || n ELSE n::text END \
@@ -975,6 +979,28 @@ async fn a_type_that_writes_some_values_otherwise_sends_those(pool: crate::DbPoo
     );
 }
 
+/// 7 (a precision). A time's precision lowered: the rows whose value it
+/// rounds travel — every list, stamped half a second past.
+#[sqlx::test(migrations = false)]
+async fn a_precision_changed_sends_the_rows_it_rounds(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.lists ALTER COLUMN stamped TYPE TIMESTAMPTZ(0)",
+            first(),
+        )
+        .await;
+    assert_eq!(
+        world.settle().await,
+        Sent {
+            upserts: 2 * 2,
+            ..Sent::default()
+        },
+        "a list in each partition, to its two replicas"
+    );
+    world.check().await;
+}
+
 /// 8. The version of a mapping raised, the mapping changing k rows: those
 /// k travel.
 #[sqlx::test(migrations = false)]
@@ -1282,7 +1308,7 @@ async fn a_live_change_waits_for_one_batch_at_most(pool: crate::DbPool) {
     let partition = world.partitions[1];
     world
         .exec(&format!(
-            "INSERT INTO fixture.lists VALUES ('{name}', '{partition}', 'new')"
+            "INSERT INTO fixture.lists (id, partition_id, name) VALUES ('{name}', '{partition}', 'new')"
         ))
         .await;
     world.pass().await;

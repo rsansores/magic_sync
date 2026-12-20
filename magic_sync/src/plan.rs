@@ -1270,8 +1270,10 @@ impl Engine {
     /// written as [`Engine::triggers`] does (and any of the engine's on a
     /// table no longer declared dropped), and every index missing created as
     /// [`Engine::indexes`] prints it. A table mirrored for the first time
-    /// that already has rows is sent whole: every live replica is provisioned
-    /// again. Idempotent.
+    /// that already has rows is sent whole: by its rule, when it is new to
+    /// every audience that holds it as the relay last kept their
+    /// declarations; otherwise — its trigger missing or disabled while it
+    /// was written — every live replica is provisioned again. Idempotent.
     ///
     /// For a host that has no migrations of its own. Run it before anything
     /// writes a mirrored table — a write before its trigger is never noted —
@@ -2392,12 +2394,13 @@ impl Planner {
                 &format!("the active rows of `{}`, `{}`", plan.table, plan.active),
             )
             .await?;
-            let columns = typed_columns(conn, &plan.read).await?;
+            let declared = declared_types(conn, &plan.read).await?;
             plan.types = plan
                 .columns
                 .iter()
-                .map(|c| type_of(&columns, c).unwrap_or_default())
+                .map(|c| type_of(&declared, c).unwrap_or_default())
                 .collect();
+            let columns = typed_columns(conn, &plan.read).await?;
             // The length of text and bytes is read off the stored value
             // without decompressing it; anything else, as its text.
             plan.size = plan
@@ -2842,8 +2845,11 @@ impl Planner {
     pub(crate) async fn check_declared(&self, conn: &mut Conn) -> Result<(), Error> {
         // Replicas recorded under no audience: an engine of one audience
         // ran, and the first audience to see them takes what it ran with.
+        // As the relay's look claims them: live in none, and live in this
+        // audience now in the partition it was recorded in.
         let legacy: bool = sqlx::query_scalar(&format!(
             "SELECT EXISTS (SELECT 1 FROM sync.replicas r JOIN {} ON s.id = r.replica_id \
+                               AND s.partition IS NOT DISTINCT FROM r.partition_id \
                              WHERE r.live AND r.audience IS NULL)",
             Self::replicas_of(self.replicas)
         ))
@@ -5284,6 +5290,19 @@ fn group_of(
 async fn typed_columns(conn: &mut Conn, relation: &str) -> Result<Vec<(String, String)>, Error> {
     Ok(sqlx::query_as(
         "SELECT a.attname::text, format_type(a.atttypid, NULL) FROM pg_attribute a \
+          WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped",
+    )
+    .bind(relation)
+    .fetch_all(&mut *conn)
+    .await?)
+}
+
+/// The columns of `relation` (as SQL names it), each with its type as
+/// declared, modifier and all — `numeric(10,2)`, `timestamp(0) with time
+/// zone`: a scale or a precision changed writes values otherwise.
+async fn declared_types(conn: &mut Conn, relation: &str) -> Result<Vec<(String, String)>, Error> {
+    Ok(sqlx::query_as(
+        "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a \
           WHERE a.attrelid = to_regclass($1) AND a.attnum > 0 AND NOT a.attisdropped",
     )
     .bind(relation)
