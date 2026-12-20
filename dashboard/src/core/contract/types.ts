@@ -10,6 +10,12 @@ export const CONTRACT = 2
 export type ReplicaState = "awaiting_fix" | "unreachable" | "silent" | "catching_up" | "synced";
 
 /**
+ * Where a replica is in its life on the server. Not how it is doing — that
+ * is its `ReplicaState`, shown beside.
+ */
+export type Lifecycle = "pending" | "provisioning" | "running" | "suspended" | "forgotten";
+
+/**
  * What one row is to one replica.
  */
 export type RowState = "holds" | "outdated" | "on_its_way" | "missing" | "leaving" | "quarantined";
@@ -114,6 +120,23 @@ audience: string,
  * Where it stands, in one word.
  */
 state: ReplicaState, 
+/**
+ * Where it is in its life on the server: sent to (`provisioning`,
+ * `running`), `suspended`, or `forgotten` while the host counts it
+ * live. [`Engine::retention`] says what one suspended retains.
+ */
+lifecycle: Lifecycle, 
+/**
+ * Since when it is in that state — for one sent to, since it was last
+ * made so: provisioned when it became live, or resumed.
+ */
+lifecycle_since: string, 
+/**
+ * When the mark it is suspended at was taken: it has been sent
+ * nothing since, and the changes after it are kept for it. `None` for
+ * one not suspended, or suspended before it confirmed a snapshot.
+ */
+marked_at: string | null, 
 /**
  * Changes noted and not yet planned that may concern it.
  */
@@ -860,3 +883,84 @@ offset: number,
  * The page.
  */
 wishes: Listed<WishEntry>, };
+
+/**
+ * One replica held or suspended, and what the engine keeps for it.
+ */
+export type Retained = { 
+/**
+ * The replica.
+ */
+replica: string, 
+/**
+ * The audience it is of.
+ */
+audience: string, 
+/**
+ * Its partition.
+ */
+partition: string | null, 
+/**
+ * `pending` or `suspended`.
+ */
+lifecycle: Lifecycle, 
+/**
+ * Since when it is.
+ */
+since: string, 
+/**
+ * The mark it is held or suspended at: `None` for one suspended before
+ * it confirmed a snapshot, which retains nothing — it is provisioned
+ * from scratch when it resumes.
+ */
+mark: number | null, 
+/**
+ * When that mark was taken.
+ */
+marked_at: string | null, 
+/**
+ * Notes kept for it: of its partition, or of none, written after the
+ * mark — and, of one suspended, those not sent it by then.
+ */
+notes: number, 
+/**
+ * What they take, as stored.
+ */
+bytes: number, 
+/**
+ * Of those, the notes written in the last day: how fast it grows.
+ */
+notes_last_day: number, 
+/**
+ * What those take.
+ */
+bytes_last_day: number, 
+/**
+ * It retains more than `alarm_bytes`: an alarm, for an operator to
+ * resume it or forget it — the engine does neither.
+ */
+alarm: boolean, };
+
+/**
+ * What `Engine::retention` answers: every replica of a scope held or
+ * suspended, and what the engine keeps for it.
+ */
+export type Retention = { 
+/**
+ * The contract this answer serializes as: `CONTRACT`.
+ */
+contract: number, 
+/**
+ * The server's time when the answer was read.
+ */
+now: string, 
+/**
+ * Bytes of notes past which a replica's retention is an alarm, as the
+ * relay last started with (`Settings::retention_alarm`): `None`, never.
+ */
+alarm_bytes: number | null, 
+/**
+ * Each replica of the scope that is pending or suspended, those that
+ * retain the most first.
+ */
+replicas: Array<Retained>, };

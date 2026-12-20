@@ -67,6 +67,21 @@ until `overview.baseline.done`. The rows counted in `overview.baseline.never`
 server, a row changed and not to be sent again — never will be, and do not
 hold it back.
 
+### Server schema 8: marks, and the life of a replica
+
+Step 8 adds the transaction of each note (`sync.notes.xact`, without
+rewriting the table: the notes before it take the first transaction id, as
+written before any mark), the marks (`sync.marks`), and each replica's
+lifecycle (`sync.replicas.lifecycle`, `mark`, `lifecycle_at`): a replica not
+live is `forgotten`, as it was, and every other is sent to as before. A host
+that grants the engine's role table by table grants it `SELECT`, `INSERT`,
+`UPDATE` and `DELETE` on `sync.marks`, and `USAGE` on its sequence, and
+`SELECT` and `UPDATE` on `sync.pruned` (how far the prunes went), as on the
+rest: a mark reads the notes' sequence with the `USAGE` its triggers already
+need. A change of lifecycle runs in a `READ COMMITTED` transaction, and
+waits for a pass under way to commit; so does a prune, now. The relay keeps
+its `prune_after` in `sync.settings`, where a hold reads it.
+
 ## Your declarations
 
 What decides which rows each replica holds is yours: per audience, the

@@ -289,9 +289,12 @@ impl World {
         let mut tx = self.pool.begin().await.expect("a transaction");
         relay.engine.observe(&mut tx).await.expect("observed");
         tx.commit().await.expect("commit");
-        let mut tx = self.pool.begin_with(SNAPSHOT).await.expect("a transaction");
+        let mut conn = self.pool.acquire().await.expect("a connection");
+        crate::lifecycle::passing(&mut conn).await.expect("passing");
+        let mut tx = conn.begin_with(SNAPSHOT).await.expect("a transaction");
         let outcome = relay.record(&mut tx).await.expect("recorded");
         tx.commit().await.expect("commit");
+        crate::lifecycle::passed(&mut conn).await.expect("passed");
         outcome
     }
 
@@ -2731,6 +2734,9 @@ mod wishes;
 
 #[path = "compare_tests.rs"]
 mod compare;
+
+#[path = "lifecycle_tests.rs"]
+mod lifecycle;
 
 /// Replicas are sent to side by side, as many at once as the relay says and
 /// no more, each its messages one after the other, in order.

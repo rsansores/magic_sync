@@ -90,6 +90,47 @@ pub async fn send_everything_again(pool: &PgPool, register: Uuid) -> Result<(), 
 }
 // ANCHOR_END: resync
 
+// ANCHOR: lifecycle
+/// An operator's "stop sending to this register", and back.
+pub async fn pause(engine: &Engine, pool: &PgPool, register: Uuid) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    engine
+        .suspend(&mut tx, Scope::Replicas(&[register]))
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn carry_on(engine: &Engine, pool: &PgPool, register: Uuid) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    engine.resume(&mut tx, Scope::Replicas(&[register])).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+/// What every register waiting keeps on the server.
+pub async fn waiting(engine: &Engine, pool: &PgPool) -> Result<(), Error> {
+    let mut conn = pool.acquire().await?;
+    for r in engine.retention(&mut conn, Scope::All).await?.replicas {
+        println!(
+            "{} {} since {}: {} changes kept ({} bytes, {} today){}",
+            r.replica,
+            r.lifecycle.as_str(),
+            r.since,
+            r.notes,
+            r.bytes,
+            r.notes_last_day,
+            if r.alarm {
+                " — resume it or forget it"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(())
+}
+// ANCHOR_END: lifecycle
+
 // ANCHOR: overview
 pub async fn overview(engine: &Engine, pool: &PgPool, customer: Uuid) -> Result<(), Error> {
     let mut conn = pool.acquire().await?;

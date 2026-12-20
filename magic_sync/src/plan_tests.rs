@@ -2559,6 +2559,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0x58d1_a267_ae4a_3c3c,
         0xb0ed_c0e6_c5eb_ddf3,
         0x608a_d287_6f11_952d,
+        0x829b_5572_d599_79c8,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -2738,6 +2739,83 @@ async fn a_schema_of_version_6_is_upgraded_keeping_its_replicas(pool: crate::DbP
         .await
         .expect("the digests waiting");
     assert_eq!(waiting, 0);
+}
+
+/// A database of version 7 is brought to 8 keeping its replicas and its
+/// notes: a live replica is sent to as before, one not live is forgotten,
+/// and every note written before counts as before any mark.
+#[sqlx::test(migrations = false)]
+async fn a_schema_of_version_7_is_upgraded_keeping_its_replicas_and_notes(pool: crate::DbPool) {
+    let mut conn = pool.acquire().await.expect("a connection");
+    sqlx::raw_sql("DROP SCHEMA IF EXISTS sync CASCADE")
+        .execute(&mut *conn)
+        .await
+        .expect("drop the schema");
+    for step in 1..=7 {
+        sqlx::raw_sql(&migration(step).expect("a released step"))
+            .execute(&mut *conn)
+            .await
+            .expect("the step");
+    }
+    let (live, gone) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(
+        "INSERT INTO sync.replicas (replica_id, live, partition_id) \
+         VALUES ($1, true, gen_random_uuid()), ($2, false, NULL)",
+    )
+    .bind(live)
+    .bind(gone)
+    .execute(&mut *conn)
+    .await
+    .expect("replicas of version 7");
+    sqlx::query("INSERT INTO sync.notes (kind, relation, row_key) VALUES ('row', 't', '1')")
+        .execute(&mut *conn)
+        .await
+        .expect("a note of version 7");
+    let mut tx = conn.begin().await.expect("a transaction");
+    migrate(&mut tx).await.expect("upgraded");
+    tx.commit().await.expect("upgraded");
+    assert_eq!(
+        version(&mut conn).await.unwrap(),
+        Some(crate::SERVER_SCHEMA_VERSION)
+    );
+    let lifecycles: Vec<(Uuid, String, Option<i64>)> =
+        sqlx::query_as("SELECT replica_id, lifecycle, mark FROM sync.replicas ORDER BY replica_id")
+            .fetch_all(&mut *conn)
+            .await
+            .expect("kept");
+    assert_eq!(
+        lifecycles,
+        [
+            (live, "active".to_owned(), None),
+            (gone, "forgotten".to_owned(), None)
+        ]
+    );
+    let mark: i64 = sqlx::query_scalar(
+        "INSERT INTO sync.marks (snapshot, noted) \
+         SELECT pg_current_snapshot(), last_value FROM sync.notes_id_seq RETURNING id",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .expect("a mark");
+    let after: bool = sqlx::query_scalar(&format!(
+        "SELECT {} FROM sync.notes n, sync.marks m WHERE m.id = $1",
+        crate::lifecycle::after("n", "m")
+    ))
+    .bind(mark)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("judged");
+    assert!(!after, "a note from before the step is before every mark");
+    sqlx::query("INSERT INTO sync.notes (kind, relation, row_key) VALUES ('row', 't', '2')")
+        .execute(&mut *conn)
+        .await
+        .expect("a note of version 8");
+    let xacts: i64 =
+        sqlx::query_scalar("SELECT count(DISTINCT xact) FROM sync.notes WHERE xact <> '3'")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("the notes' transactions");
+    assert_eq!(xacts, 1, "a note written since has its transaction");
 }
 
 #[sqlx::test(migrations = false)]
@@ -3781,6 +3859,16 @@ async fn a_database_moved_to_another_cluster_keeps_sending_what_changes(pool: cr
         .await
         .expect("a product");
     world.settle().await;
+    // A replica suspended before the move keeps what changes after it.
+    let suspended = live_in(&mut world.conn, world.partitions[1]).await[0];
+    world
+        .engine
+        .suspend(
+            &mut world.conn,
+            crate::status::Scope::Replicas(&[suspended]),
+        )
+        .await
+        .expect("suspended");
     let database: String = sqlx::query_scalar("SELECT current_database()")
         .fetch_one(&mut *world.conn)
         .await
@@ -3836,6 +3924,30 @@ async fn a_database_moved_to_another_cluster_keeps_sending_what_changes(pool: cr
         .execute(&mut *world.conn)
         .await
         .expect("a rename");
+    world.settle().await;
+    prune(&mut world.conn, Duration::ZERO, 1_000)
+        .await
+        .expect("pruned");
+    let kept = world
+        .engine
+        .retention(
+            &mut world.conn,
+            crate::status::Scope::Replicas(&[suspended]),
+        )
+        .await
+        .expect("the retention");
+    assert_eq!(
+        kept.replicas[0].notes, 1,
+        "the rename, after the mark whatever the transaction ids of the cluster it moved to"
+    );
+    world
+        .engine
+        .resume(
+            &mut world.conn,
+            crate::status::Scope::Replicas(&[suspended]),
+        )
+        .await
+        .expect("resumed");
     world.settle().await;
     world.assert_holdings(0, 0).await;
     drop(world);

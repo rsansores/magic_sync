@@ -188,6 +188,13 @@ pub struct Settings {
     /// server's pool as long, beside those of the passes and the filings;
     /// no longer than PostgreSQL bounds a statement by (24 days, and some).
     pub compare_timeout: Duration,
+    /// Bytes of notes one replica held or suspended may retain — the
+    /// changes it will be owed, kept for it however long it waits
+    /// ([`crate::lifecycle`]) — before a status says so and the watch logs
+    /// it: an alarm, for an operator to resume it or forget it, and nothing
+    /// else. The engine never forgets a replica by itself. `None`: no alarm.
+    /// Kept in the database with `behind_after`.
+    pub retention_alarm: Option<NonZeroU64>,
 }
 
 impl Default for Settings {
@@ -213,6 +220,7 @@ impl Default for Settings {
             behind_after: crate::BEHIND_AFTER,
             silent_after_keepalives: NonZeroU32::new(3).expect("not zero"),
             compare_timeout: Duration::from_secs(60),
+            retention_alarm: None,
         }
     }
 }
@@ -258,6 +266,12 @@ impl Settings {
                 .map_or(century, |d| d.min(century)),
             silent_after: i32::try_from(self.silent_after_keepalives.get()).unwrap_or(i32::MAX),
             started_at: None,
+            retention_alarm: self
+                .retention_alarm
+                .map(|b| i64::try_from(b.get()).unwrap_or(i64::MAX)),
+            prune_after: Some(
+                chrono::TimeDelta::from_std(self.prune_after).map_or(century, |d| d.min(century)),
+            ),
         }
     }
 }
@@ -728,15 +742,25 @@ impl<S: Senders, T: Transport> Server<S, T> {
         self.engine.observe(&mut tx).await?;
         tx.commit().await?;
         // One snapshot for the notes, the plan and the rows it loads, and
-        // what it records commits only while this process is the relay.
-        let mut tx = lock
-            .fenced(
-                "BEGIN ISOLATION LEVEL REPEATABLE READ",
-                self.settings.role.as_deref(),
-            )
-            .await?;
-        let outcome = relay.record(&mut tx).await?;
-        tx.commit().await?;
+        // what it records commits only while this process is the relay —
+        // taken after any change of a replica's lifecycle under way, and
+        // holding off the next until it committed.
+        crate::lifecycle::passing(&mut lock.conn).await?;
+        let recorded = async {
+            let mut tx = lock
+                .fenced(
+                    "BEGIN ISOLATION LEVEL REPEATABLE READ",
+                    self.settings.role.as_deref(),
+                )
+                .await?;
+            let outcome = relay.record(&mut tx).await?;
+            tx.commit().await?;
+            Ok::<_, Error>(outcome)
+        }
+        .await;
+        let released = crate::lifecycle::passed(&mut lock.conn).await;
+        let outcome = recorded?;
+        released?;
         for (note, why) in &outcome.parked {
             tracing::error!(
                 note,
@@ -1151,7 +1175,12 @@ impl<S: Senders, T: Transport> Server<S, T> {
         let pruned = async {
             let mut pruned = 0;
             loop {
-                let mut tx = self.begin().await?;
+                let mut tx = begin(
+                    &self.pool,
+                    "BEGIN ISOLATION LEVEL READ COMMITTED",
+                    self.settings.role.as_deref(),
+                )
+                .await?;
                 let now =
                     crate::plan::prune(&mut tx, self.settings.prune_after, PRUNED_AT_ONCE).await?;
                 tx.commit().await?;
@@ -1258,6 +1287,9 @@ impl<S: Senders, T: Transport> Server<S, T> {
                 "sync: a replica keeps failing to be reached — it waits, the others carry on"
             );
         }
+        if self.settings.retention_alarm.is_some() {
+            self.watch_retention().await;
+        }
         let (fell, more) = silenced.since(&silent);
         for replica in fell {
             tracing::warn!(
@@ -1272,6 +1304,41 @@ impl<S: Senders, T: Transport> Server<S, T> {
                 silent = silent.len(),
                 "sync: more replicas fell silent than are named"
             );
+        }
+    }
+}
+
+impl<S: Senders, T: Transport> Server<S, T> {
+    /// Logs every replica held or suspended that retains more than
+    /// `Settings::retention_alarm`: an alarm, and nothing else.
+    async fn watch_retention(&self) {
+        let read = async {
+            let mut tx = self.begin().await?;
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .execute(&mut *tx)
+                .await?;
+            let retention = self
+                .engine
+                .retention(&mut tx, crate::status::Scope::All)
+                .await?;
+            tx.commit().await?;
+            Ok::<_, Error>(retention)
+        }
+        .await;
+        match read {
+            Ok(retention) => {
+                for replica in retention.replicas.iter().filter(|r| r.alarm) {
+                    tracing::warn!(
+                        replica = %replica.replica,
+                        lifecycle = replica.lifecycle.as_str(),
+                        notes = replica.notes,
+                        bytes = replica.bytes,
+                        since = %replica.since,
+                        "sync ALARM: a replica held or suspended retains more than the alarm — resume it or forget it"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!("sync: what replicas retain could not be read: {e}"),
         }
     }
 }

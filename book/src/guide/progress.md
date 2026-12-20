@@ -50,6 +50,13 @@ Page::new(offset, limit))` lists them in the same order, in one state or in all.
 the server's, and how long ago one was is measured from it, never from the
 reader's clock.
 
+Beside its state, each replica's `lifecycle` says where it is in its life
+on the server ([Provisioning a replica](provisioning.md#holding-suspending-and-forgetting-a-replica)):
+`provisioning` until it confirms its snapshot, `running`, `suspended` — sent
+nothing since `marked_at` — or `forgotten` while you still count it live;
+with `lifecycle_since`, since when. One suspended or forgotten is catching
+up, never synced: what it lacks waits for it to resume.
+
 A replica is waiting for a fix (`AwaitingFix`) only for what is its own: a
 row set aside for it, an upload of its that waits in the inbox, a change of it
 alone (its provisioning, say) that the planner set aside. A change the planner set aside that
@@ -78,6 +85,21 @@ one — at most that many while it goes, exact once it went over them all;
 and `done`, once none is missing — the rows in `never` do not hold it back.
 A row its replica refused is counted nowhere: the engine sends it again
 whatever it was sent. It counts every replica's rows, whatever the scope.
+
+## What a replica waiting keeps
+
+A replica held at a mark, or suspended, is sent nothing, and every change of
+its partition after its mark — or, suspended, not sent it by then — is kept
+for it, however long it waits: the
+engine never forgets one by itself. `engine().retention(&mut conn, scope)`
+lists each one of the scope, those that keep the most first: its
+`lifecycle` (`pending` or `suspended`), `since` when, its `mark` and when it
+was taken, the changes kept for it (`notes`) and what they take (`bytes`),
+and how many came in the last day (`notes_last_day`, `bytes_last_day`) —
+how fast it grows. Past `Settings::retention_alarm` bytes, its `alarm` is
+set, and the server's runner logs it every few minutes: for an operator to
+resume it or forget it. The engine does neither. A pending replica is not
+live, so the overview does not list it; this does.
 
 ## How far along one replica is
 
