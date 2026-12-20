@@ -355,6 +355,10 @@ impl Engine {
         partition: Option<Uuid>,
         mark: Mark,
     ) -> Result<(), Error> {
+        // One transaction, nested in the caller's if any: the mark is locked
+        // from when it is read until the replica is held at it.
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        let conn: &mut Conn = &mut tx;
         let Some(a) = self.audience_of(conn, replica).await? else {
             return Err(Error::Misuse(format!(
                 "{replica} is a replica of no audience: only one is held"
@@ -425,6 +429,7 @@ impl Engine {
                 "{replica} is live: only a replica not live yet, or forgotten, is held"
             )));
         }
+        tx.commit().await?;
         Ok(())
     }
 

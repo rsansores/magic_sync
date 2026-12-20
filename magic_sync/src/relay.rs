@@ -717,14 +717,14 @@ impl<P: Sync + 'static> Relay<'_, P> {
         .bind(replica)
         .execute(&mut *conn)
         .await?;
-        let refusals: i32 = sqlx::query_scalar(
+        let refusals: Option<i32> = sqlx::query_scalar(
             "UPDATE sync.replicas SET \
                last_sent_at = CASE WHEN $2 THEN now() ELSE last_sent_at END, \
                failures = failures + 1, last_error = $3, \
                refusals = CASE WHEN $4 THEN refusals + 1 ELSE refusals END, \
                retry_after = now() + make_interval(secs => \
                  least($5 * power(2, least(failures, 32)), $6)) \
-             WHERE replica_id = $1 RETURNING refusals",
+             WHERE replica_id = $1 AND lifecycle <> 'forgotten' RETURNING refusals",
         )
         .bind(replica)
         .bind(sent > 0)
@@ -732,8 +732,13 @@ impl<P: Sync + 'static> Relay<'_, P> {
         .bind(permanent)
         .bind(self.backoff.first.as_secs_f64())
         .bind(self.backoff.max.as_secs_f64())
-        .fetch_one(&mut *conn)
+        .fetch_optional(&mut *conn)
         .await?;
+        // Forgotten while the send was under way: nothing is sent it any
+        // more, and how that went is not kept (`Engine::forget`).
+        let Some(refusals) = refusals else {
+            return Ok((sent, None));
+        };
         if refusals >= REFUSALS {
             let mut tx = sqlx::Connection::begin(&mut *conn).await?;
             sqlx::query("UPDATE sync.replicas SET refusals = 0 WHERE replica_id = $1")

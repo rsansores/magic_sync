@@ -1288,3 +1288,107 @@ async fn a_replica_forgotten_while_failing_is_not_failing(pool: crate::DbPool) {
         0
     );
 }
+
+/// A transport whose send to a replica is cut short by that replica being
+/// forgotten, and then fails, as a network would.
+struct ForgottenMidSend {
+    pool: crate::DbPool,
+    engine: Engine,
+    replica: Uuid,
+}
+
+impl Transport for ForgottenMidSend {
+    fn send(
+        &self,
+        _audience: &str,
+        replica: Uuid,
+        _message: Vec<u8>,
+        _id: &str,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
+        let pool = self.pool.clone();
+        let engine = self.engine.clone();
+        let forgotten = self.replica;
+        async move {
+            if replica == forgotten {
+                let mut conn = pool.acquire().await.unwrap();
+                engine
+                    .forget(&mut conn, Scope::Replicas(&[forgotten]))
+                    .await
+                    .unwrap();
+            }
+            Err(Error::transport(true, format!("{replica} unreachable")))
+        }
+    }
+}
+
+/// A send under way when its replica is forgotten, failing after, does
+/// not report the replica failing: nothing is sent it any more.
+#[sqlx::test(migrations = false)]
+async fn a_send_failing_after_its_replica_is_forgotten_is_not_kept(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    world.item("one").await;
+    let relay = world.relay();
+    world.record(&relay).await;
+    let wire = ForgottenMidSend {
+        pool: world.pool.clone(),
+        engine: world.engine.clone(),
+        replica: a,
+    };
+    let published = world.publish(&relay, &wire).await;
+    assert!(
+        published.failing.iter().all(|(r, _)| *r != a),
+        "{:?}",
+        published.failing
+    );
+    assert_eq!(world.lifecycle(a).await, Lifecycle::Forgotten);
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM sync.replicas WHERE replica_id = '{a}' \
+                  AND (failures > 0 OR retry_after IS NOT NULL OR last_error IS NOT NULL)"
+            ))
+            .await,
+        0
+    );
+}
+
+/// A hold outside any transaction keeps its mark locked until the replica
+/// is held at it: a prune in between lets go of no mark it holds at.
+#[sqlx::test(migrations = false)]
+async fn a_hold_outside_a_transaction_keeps_its_mark_from_a_prune(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let c = world.newcomer().await;
+    sqlx::query("INSERT INTO sync.replicas (replica_id) VALUES ($1)")
+        .bind(c)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let mark = world.mark().await;
+    // The replica's row locked: the hold waits at it, past its reading of
+    // the mark.
+    let mut row = world.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM sync.replicas WHERE replica_id = $1 FOR UPDATE")
+        .bind(c)
+        .execute(&mut *row)
+        .await
+        .unwrap();
+    let holding = {
+        let engine = world.engine.clone();
+        let pool = world.pool.clone();
+        let partition = world.partition;
+        tokio::spawn(async move {
+            let mut conn = pool.acquire().await.unwrap();
+            engine.hold(&mut conn, c, Some(partition), mark).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !holding.is_finished(),
+        "the hold waits at the replica's row"
+    );
+    world.prune_all().await;
+    row.commit().await.unwrap();
+    holding.await.unwrap().expect("held");
+    assert_eq!(world.retained(c).await.expect("held").mark, Some(mark.id()));
+}
