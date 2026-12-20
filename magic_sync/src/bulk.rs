@@ -94,8 +94,11 @@ impl Load {
     /// Says `replica`, of the load's partition, has what the load writes,
     /// besides what the engine sends it, in the caller's transaction, while
     /// the load is open. One not live — not yet, or no longer — is held at
-    /// the load's mark ([`Engine::hold`]): sent nothing, the notes of its
-    /// partition after the mark kept for it, until the host makes it live,
+    /// the load's mark ([`Engine::hold`]) however long ago the load began,
+    /// and whatever a prune went past since: the notes of its partition
+    /// after the mark are kept while the load is open. It is sent nothing,
+    /// the notes of its partition after the mark kept for it, until the
+    /// host makes it live,
     /// which provisions it — one held already, at a mark taken before the
     /// load's, keeps its mark. One sent to, or suspended, stays as it is: when
     /// the load is settled it is provisioned again with the rest — from
@@ -134,9 +137,12 @@ impl Load {
             // keeps that one, and every change after it.
             Some((false, lifecycle, Some(p), Some(m)))
                 if lifecycle == "pending" && p == partition && m <= mark => {}
+            // At the load's mark: the load, open while this transaction
+            // lasts, keeps every note of its partition after it from the
+            // prune, however long ago it began.
             _ => {
                 engine
-                    .hold(conn, replica, Some(partition), Mark::from_id(mark))
+                    .hold_at(conn, replica, Some(partition), Mark::from_id(mark), true)
                     .await?;
             }
         }

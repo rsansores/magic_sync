@@ -19,8 +19,10 @@ A **bulk load** writes one partition without a note per row:
 - **`load.held_by(engine, &mut tx, replica)`** says a replica of that
   partition has what the load writes, besides what the engine sends it — a
   register seeded from the same source, say. One not live yet is held at the
-  load's mark: sent nothing, and every change of its partition after the
-  mark is kept for it until you make it live.
+  load's mark, however long ago the load began — the changes of its
+  partition after the mark are kept while the load is open: sent nothing,
+  and every change of its partition after the mark is kept for it until you
+  make it live.
 - **`load.enlist(&mut tx)`**, in each transaction of the load — `READ
   COMMITTED`, in any process: of every table with the partition column —
   broadcast, routed, assigned, following another, or held only as what

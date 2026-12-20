@@ -1747,3 +1747,35 @@ async fn what_may_go_to_another_partition_is_planned_where_nobody_runs(pool: cra
     assert_eq!(json_rows(&models[&r3], "steps"), steps);
     assert_eq!(steps.len(), 1);
 }
+
+/// A load has no time limit: a replica is held by it however long ago it
+/// began — longer than `prune_after` — and whatever a prune went past since
+/// — a change of another partition — as the notes of its partition after
+/// its mark are kept for as long as it is open.
+#[sqlx::test(migrations = false)]
+async fn a_load_open_longer_than_the_prune_keeps_is_held_by_all_the_same(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let p = world.partition;
+    sqlx::query("UPDATE sync.settings SET prune_after = interval '1 hour'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    let load = world.begin_load(p, &[]).await;
+    sqlx::query("UPDATE sync.marks SET taken_at = now() - interval '2 hours'")
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world
+        .write_items(None, Uuid::now_v7(), &["elsewhere"])
+        .await;
+    world.round(&Wire::new(0), &mut BTreeMap::new()).await;
+    world.prune_all().await;
+    assert_eq!(world.item_notes().await, 0, "the prune went past the mark");
+    let r1 = world.replica_in(p, false).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    load.held_by(&world.engine, &mut tx, r1)
+        .await
+        .expect("held by the load");
+    tx.commit().await.unwrap();
+    assert_eq!(world.lifecycle(r1).await, Lifecycle::Pending);
+}
