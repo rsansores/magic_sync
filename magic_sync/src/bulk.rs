@@ -233,12 +233,21 @@ const LOCK_ALONE: &str = "SELECT pg_advisory_xact_lock(1396853835, ($1::int8 % 2
 /// taken now ([`Engine::mark`]): whoever holds it ([`Load::held_by`]) has
 /// the partition as of the mark, and what the load writes after. `why` is
 /// what an operator reads of it. While it is open, the changes of its
-/// partition after the mark are kept past the prune.
+/// partition after the mark are kept past the prune — and until the
+/// caller's transaction ends, no prune deletes a note: one under way is
+/// waited for, and one after prunes nothing, as for [`Engine::hold`].
 ///
 /// # Errors
 ///
 /// [`Error::Database`] when the database fails.
 pub async fn begin(conn: &mut Conn, partition: Uuid, why: &str) -> Result<Load, Error> {
+    // How far the prunes went, locked shared until the caller's transaction
+    // ends, as a hold locks it: a prune under way is waited for, before the
+    // mark is taken, and one after prunes nothing until the load is seen —
+    // the notes after its mark are kept from then on.
+    sqlx::query("SELECT 1 FROM sync.pruned FOR SHARE")
+        .execute(&mut *conn)
+        .await?;
     let id: i64 = sqlx::query_scalar(&format!(
         "WITH mark AS ({MARK}) \
          INSERT INTO sync.bulk_loads (partition_id, mark, why) \

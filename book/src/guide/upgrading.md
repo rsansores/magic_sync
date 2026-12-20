@@ -151,9 +151,10 @@ table by table grants every role that writes a mirrored table `SELECT` on
 `sync.bulk_loads`, which the triggers read, and `INSERT` on
 `sync.bulk_tables`, which they write; the one that runs loads `SELECT`,
 `INSERT` and `UPDATE` on `sync.bulk_loads` (and `USAGE` on its sequence),
-`INSERT` on `sync.bulk_holders`, and what a mark needs; the engine's role
-all four on the three, as on the rest. The relay now marks done, unplanned,
-the changes nobody is owed ([Bulk loads](bulk.md#changes-nobody-is-owed)).
+`INSERT` on `sync.bulk_holders`, and what a mark and a hold need (a load
+begins as a hold does, locking `sync.pruned` shared); the engine's role all
+four on the three, as on the rest. The relay now marks done, unplanned, the
+changes nobody is owed ([Bulk loads](bulk.md#changes-nobody-is-owed)).
 
 ## Your declarations
 

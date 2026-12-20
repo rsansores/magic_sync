@@ -1894,3 +1894,38 @@ async fn a_table_without_the_partition_column_keeps_its_trigger(pool: crate::DbP
         ]
     );
 }
+
+/// A prune while the transaction that begins a load has not committed — it
+/// cannot see the load yet — prunes nothing: a change in flight at the
+/// load's mark, committed and done meanwhile, is kept for a replica the
+/// load is held by later.
+#[sqlx::test(migrations = false)]
+async fn a_prune_while_a_load_begins_keeps_what_was_in_flight_at_its_mark(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let p = world.partition;
+    let wire = Wire::new(0);
+    world.round(&wire, &mut BTreeMap::new()).await;
+    let mut in_flight = world.pool.begin().await.unwrap();
+    sqlx::query("INSERT INTO fixture.items (id, partition_id, name) VALUES ($1, $2, 'in flight')")
+        .bind(Uuid::now_v7())
+        .bind(p)
+        .execute(&mut *in_flight)
+        .await
+        .unwrap();
+    let mut beginning = world.pool.begin().await.unwrap();
+    let load = bulk::begin(&mut beginning, p, "a seed").await.unwrap();
+    in_flight.commit().await.unwrap();
+    world.round(&wire, &mut BTreeMap::new()).await;
+    world.age_done().await;
+    let pruned = tokio::time::timeout(std::time::Duration::from_secs(5), world.prune_hour())
+        .await
+        .expect("the prune waits for no load");
+    assert_eq!(pruned, 0, "nothing pruned while a load begins");
+    beginning.commit().await.unwrap();
+    world.prune_hour().await;
+    let r1 = world.replica_in(p, false).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    load.held_by(&world.engine, &mut tx, r1).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(world.retained(r1).await.expect("held").notes, 1);
+}

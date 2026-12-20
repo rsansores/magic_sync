@@ -440,7 +440,10 @@ writes are noted. So a change another user makes during the load, or one a
 transaction still running at the load's mark commits after it, is a note
 after the mark, and what the load wrote is not: a replica that holds the
 load lacks only those. While the load is open, the prune keeps every note
-of its partition after its mark, as for a replica held there.
+of its partition after its mark, as for a replica held there; `begin` locks
+how far the prunes went (`sync.pruned`) shared until its transaction ends,
+as a hold does, so no prune deletes a change after the mark before the load
+is seen.
 
 `bulk::finish` takes the load's lock alone — waiting for every transaction
 that wrote unnoted — and sets `finished_at`. The relay settles a load in a
