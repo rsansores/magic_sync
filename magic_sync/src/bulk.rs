@@ -361,8 +361,8 @@ pub async fn loads(conn: &mut Conn, partition: Option<Uuid>) -> Result<Loads, Er
 /// its snapshot sees what each load wrote, as each finished only after every
 /// transaction that wrote in it unnoted ended: every replica of its
 /// partition sent to is provisioned again, and so is every one of another
-/// partition sent to that holds a row of a table bound to its partition now
-/// in the load's — one a row of its own points at, which the load may have
+/// partition sent to that holds a row of a partitioned table now in the
+/// load's — one a row of its own points at, which the load may have
 /// changed. One the load is held by, too, from scratch, until a
 /// provisioning by adoption from the load's mark takes its place; one held
 /// or suspended is left as it is, and provisioned when it is sent to.

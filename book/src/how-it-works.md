@@ -445,8 +445,9 @@ pass whose snapshot sees it finished, and so sees all it wrote: in that
 pass's transaction, before it reads its batch, every replica of the
 partition provisioning or running is noted for a provisioning from scratch,
 and so is every replica of another partition provisioning or running that
-holds a row of a bound table now in the load's partition — one a row of its
-own pointed at, which the load may have changed. A replica the load is held
+holds a row of a partitioned table now in the load's partition — one a row
+of its own pointed at, which the load may have changed; every partitioned
+table, as a deploy while the load was open may have bound one otherwise. A replica the load is held
 by is provisioned too, until a provisioning by adoption from the load's
 mark exists; a replica held (`held_by`, before it is live) or suspended is
 left as it is, and provisioned when it is sent to. Such an adoption must

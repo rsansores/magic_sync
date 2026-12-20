@@ -191,7 +191,8 @@ added).
   it finished provisions again every replica of the partition provisioning
   or running — those that hold the load too, from scratch until a
   provisioning by adoption exists — and every replica of another partition
-  provisioning or running that holds a row of a bound table now in it; one
+  provisioning or running that holds a row of a partitioned table now in
+  it; one
   held or suspended stays so, and is provisioned when it is sent to.
   `bulk::loads` lists the loads not settled, with who holds each
   (dashboard contract: `Loads`, `BulkLoad`). A load settled longer ago than

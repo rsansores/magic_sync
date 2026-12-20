@@ -988,3 +988,40 @@ async fn changes_done_unplanned_count_as_work(pool: crate::DbPool) {
     let outcome = world.pass(&Wire::new(0)).await;
     assert_eq!((outcome.done, outcome.unplanned), (0, 2));
 }
+
+/// What a load left out reaches a replica of another partition that holds
+/// a row of it, whatever the engine that settles the load says of which
+/// tables are bound to their partition: a deploy while it was open may
+/// have changed that.
+#[sqlx::test(migrations = false)]
+async fn a_load_settled_by_another_build_reaches_holders_elsewhere(pool: crate::DbPool) {
+    let mut world = crossing(pool).await;
+    let p = world.partition;
+    let q = Uuid::now_v7();
+    let r3 = world.replica_in(q, true).await;
+    let wire = Wire::new(0);
+    let mut models = BTreeMap::from([(r3, Model::default())]);
+    let pointed = world.write_items(None, p, &["pointed at"]).await[0];
+    sqlx::query("INSERT INTO fixture.picks VALUES (gen_random_uuid(), $1, $2)")
+        .bind(q)
+        .bind(pointed)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.round(&wire, &mut models).await;
+    let load = world.begin_load(p, &[]).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    load.enlist(&mut tx).await.unwrap();
+    sqlx::query("UPDATE fixture.items SET name = 'renamed by the load' WHERE id = $1")
+        .bind(pointed)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    world.finish_load(load).await;
+    // The build that settles it binds no table to its partition.
+    world.engine.bound.clear();
+    let rounds = world.round(&wire, &mut models).await;
+    assert!(rounds[&r3].snapshot);
+    assert_eq!(items_of(&models[&r3]), names_of(&["renamed by the load"]));
+}

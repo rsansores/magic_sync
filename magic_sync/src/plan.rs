@@ -2127,10 +2127,12 @@ impl Engine {
     }
 
     /// The replicas sent to, outside `partition`, that hold a row of a
-    /// table bound to its partition ([`Engine::partition_bound`]) that is in
-    /// `partition` now — one a row of theirs points at — with their
-    /// partitions: what a bulk load of `partition` changed of what they
-    /// hold has no notes.
+    /// partitioned table that is in `partition` now — one a row of theirs
+    /// points at, or one sent them as their own — with their partitions:
+    /// what a bulk load of `partition` changed of what they hold may have no
+    /// notes. Every partitioned table, bound to its partition or not
+    /// ([`Engine::partition_bound`]): which ones are bound follows the
+    /// declarations, which a deploy may change while a load is open.
     pub(crate) async fn holders_elsewhere(
         &self,
         conn: &mut Conn,
@@ -2143,7 +2145,10 @@ impl Engine {
                 continue;
             };
             for plan in &planner.plans {
-                if !self.bound.contains(&plan.table) || !seen.insert(plan.table) {
+                // Every table of the partition, not only those bound to it
+                // now: a deploy while the load was open may have bound one
+                // otherwise than its triggers were when the load wrote it.
+                if !plan.has_partition || !seen.insert(plan.table) {
                     continue;
                 }
                 let names: Vec<&str> = plan.key.iter().map(|c| c.name).collect();

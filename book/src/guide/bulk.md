@@ -54,8 +54,8 @@ A **bulk load** writes one partition without a note per row:
 > The first pass of the relay that sees the load finished provisions again
 > every replica of the partition it sends to — they have none of what the
 > load wrote, which has no notes — and every replica of another partition
-> that holds a row of a bound table now in the load's partition, which a
-> row of its own points at. A replica made live while the load goes on is
+> that holds a row of a partitioned table now in the load's partition —
+> bound or not, as a deploy may have changed that while the load was open. A replica made live while the load goes on is
 > provisioned when it arrives, and again then. One held stays held, and is
 > provisioned when you make it live; one suspended, when you resume it. For
 > now a replica that holds the load is provisioned from scratch as well; a
