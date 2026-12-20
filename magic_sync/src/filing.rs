@@ -946,10 +946,11 @@ async fn refuse(
                 return Ok(None);
             }
             // Held again, refused: a row the comparison did not count, and
-            // counts no more than before.
+            // counts no more than before — nor goes again for a version.
             let held = sqlx::query(
-                "INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence, refused) \
-                 VALUES ($1, $2, $3, $5, $4, $4) \
+                "INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence, refused, \
+                                        lagged) \
+                 VALUES ($1, $2, $3, $5, $4, $4, false) \
                  ON CONFLICT (replica_id, relation, row_key) DO NOTHING",
             )
             .bind(replica)

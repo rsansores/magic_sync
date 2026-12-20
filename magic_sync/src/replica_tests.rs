@@ -6257,3 +6257,60 @@ async fn a_replica_started_again_says_its_versions_at_once(pool: SqlitePool) {
         up.versions
     );
 }
+
+/// Versions that do not fit even a message carrying nothing but the last
+/// applied never will: the last applied is told without them, once, rather
+/// than said again and again.
+#[sqlx::test(migrations = false)]
+async fn versions_that_never_fit_do_not_hold_back_the_last_applied(pool: SqlitePool) {
+    // A label long enough that a message of the last applied and the
+    // versions is larger than the least limit a transport may have.
+    let long: &'static str = Box::leak("v".repeat(ENVELOPE_ROOM).into_boxed_str());
+    let codecs = || -> Vec<Codec<()>> { codecs().into_iter().map(|c| c.version(long)).collect() };
+    // The size of a message of the last applied and the versions.
+    let w = world_of(pool, TABLES, Settings::default(), codecs()).await;
+    w.receive(&down(
+        1,
+        "",
+        vec![upserts("items", vec![item(Uuid::now_v7(), "one")])],
+    ))
+    .await;
+    let whole = w.up(0, false).await.expect("what it applied").encoded_len();
+    drop(w);
+    for bytes in whole.saturating_sub(40)..whole + 40 {
+        let settings = Settings {
+            outbox: Outbox {
+                limits: Limits::new(500, bytes.max(ENVELOPE_ROOM + 1)).unwrap(),
+                ..Outbox::default()
+            },
+            ..Settings::default()
+        };
+        let file = std::env::temp_dir().join(format!("magic_sync_versions_{}.db", Uuid::now_v7()));
+        let pool = SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&file)
+                .create_if_missing(true),
+        )
+        .await
+        .expect("a database");
+        let w = world_of(pool, TABLES, settings, codecs()).await;
+        w.receive(&down(
+            1,
+            "",
+            vec![upserts("items", vec![item(Uuid::now_v7(), "one")])],
+        ))
+        .await;
+        let mut said = 0;
+        while let Some(up) = w.up(0, false).await {
+            if up.sequence > 0 {
+                said += 1;
+            }
+            assert!(
+                said <= 2,
+                "a limit of {bytes}: the last applied said again and again"
+            );
+        }
+        drop(w);
+        let _ = std::fs::remove_file(&file);
+    }
+}

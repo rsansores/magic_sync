@@ -343,6 +343,8 @@ struct World {
     sent: Sent,
     /// Keys of a table a refresh goes past per pass.
     batch: i64,
+    /// Whether the replicas keep a row the server lets go of.
+    keeps: fn(&str, &[u8]) -> bool,
 }
 
 async fn world(pool: crate::DbPool) -> World {
@@ -392,6 +394,7 @@ async fn world(pool: crate::DbPool) -> World {
         wire: Wire::new(0x5EED),
         sent: Sent::default(),
         batch: 3,
+        keeps: |_, _| false,
     };
     // Every partition: lists, and cards on them, with codes.
     for (p, partition) in partitions.into_iter().enumerate() {
@@ -546,7 +549,13 @@ impl World {
                     _ => {}
                 }
                 let model = self.replicas.get_mut(&replica).expect("modelled");
-                model.receive(&bytes, &Rules::ANY);
+                model.receive(
+                    &bytes,
+                    &Rules {
+                        keeps: self.keeps,
+                        ..Rules::ANY
+                    },
+                );
                 self.wire.acknowledge(replica);
             }
             let Some(up) = self.replicas[&replica].up() else {
@@ -2395,6 +2404,51 @@ async fn looking_at_versions_said_does_not_deadlock_with_a_filing(pool: crate::D
     let (looked, filed) = tokio::join!(relay, filed);
     assert!(looked.is_ok(), "the relay looked: {looked:?}");
     assert!(filed.is_ok(), "the upload was filed: {filed:?}");
+}
+
+/// A row a replica that read its snapshot otherwise refuses to let go of,
+/// after it caught up, is held refused — not lagged: nothing of it is to go
+/// again, and the replica is shown lagging in no table.
+#[sqlx::test(migrations = false)]
+async fn a_row_kept_after_catching_up_is_not_shown_lagging(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world
+        .deploy(
+            "ALTER TABLE fixture.tags ALTER COLUMN weight TYPE BIGINT",
+            vec![
+                lists(),
+                Codec::json::<Card>(None),
+                Codec::new::<WideTag, TagRow>(shouting_to_wire, wide_from_wire, None).version("2"),
+            ],
+        )
+        .await;
+    world.settle().await;
+    let partition = world.partitions[0];
+    let [replica, _] = world.of(partition).await[..] else {
+        panic!("two replicas")
+    };
+    // It read what it holds at a version it was sent at by no one.
+    world.says(replica, &[("tags", "1")]).await;
+    world.settle().await;
+    world.says(replica, &[("tags", "2")]).await;
+    world.settle().await;
+    assert_eq!(world.lagging().await[&replica], [], "caught up");
+    // It keeps a tag the server deletes.
+    world.keeps = |table, _| table == "tags";
+    world
+        .exec(&format!(
+            "DELETE FROM fixture.tags WHERE partition_id = '{partition}' AND name = 'tag 1'"
+        ))
+        .await;
+    world.settle().await;
+    let refused: i64 = world
+        .count(&format!(
+            "SELECT count(*) FROM sync.held WHERE replica_id = '{replica}' \
+               AND relation = 'tags' AND refused IS NOT NULL"
+        ))
+        .await;
+    assert_eq!(refused, 1, "held refused");
+    assert_eq!(world.lagging().await[&replica], [], "nothing to go again");
 }
 
 /// The server's side of the world, as a host builds it: a build of the

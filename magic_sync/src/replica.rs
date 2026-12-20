@@ -2973,19 +2973,7 @@ pub(crate) async fn outbox<P: Sync + 'static>(
                         reserved += said;
                         said_room += isize::try_from(said).unwrap_or(isize::MAX);
                     } else {
-                        // Unless a message of the last applied alone has no
-                        // room for them either: then it never will.
-                        let alone = Up {
-                            protocol: up.protocol,
-                            keepalive_ms: up.keepalive_ms,
-                            epoch: up.epoch.clone(),
-                            sequence: up.sequence,
-                            nonce: up.nonce,
-                            mac: up.mac.clone(),
-                            versions: versions.clone(),
-                            ..Up::default()
-                        };
-                        versions_untold = alone.encoded_len() <= limit;
+                        versions_untold = true;
                     }
                 }
             }
@@ -3007,6 +2995,10 @@ pub(crate) async fn outbox<P: Sync + 'static>(
     if say_versions {
         up.versions = versions;
     }
+    // Left out for what else the message carries, they go with the next;
+    // left out of one that carries nothing else, they never fit, and the
+    // last applied is told without them.
+    versions_untold &= !up.tables.is_empty() || !up.rejected.is_empty() || !up.digests.is_empty();
     let mut carried = 0;
     if !gathered.carried.is_empty() {
         // A random number, a fresh one on every send: no answer meant for
