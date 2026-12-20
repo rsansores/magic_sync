@@ -739,15 +739,25 @@ impl<S: Senders, T: Transport> Server<S, T> {
         self.engine.observe(&mut tx).await?;
         tx.commit().await?;
         // One snapshot for the notes, the plan and the rows it loads, and
-        // what it records commits only while this process is the relay.
-        let mut tx = lock
-            .fenced(
-                "BEGIN ISOLATION LEVEL REPEATABLE READ",
-                self.settings.role.as_deref(),
-            )
-            .await?;
-        let outcome = relay.record(&mut tx).await?;
-        tx.commit().await?;
+        // what it records commits only while this process is the relay —
+        // taken after any change of a replica's lifecycle under way, and
+        // holding off the next until it committed.
+        crate::lifecycle::passing(&mut lock.conn).await?;
+        let recorded = async {
+            let mut tx = lock
+                .fenced(
+                    "BEGIN ISOLATION LEVEL REPEATABLE READ",
+                    self.settings.role.as_deref(),
+                )
+                .await?;
+            let outcome = relay.record(&mut tx).await?;
+            tx.commit().await?;
+            Ok::<_, Error>(outcome)
+        }
+        .await;
+        let released = crate::lifecycle::passed(&mut lock.conn).await;
+        let outcome = recorded?;
+        released?;
         for (note, why) in &outcome.parked {
             tracing::error!(
                 note,

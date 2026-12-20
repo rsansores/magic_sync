@@ -2438,8 +2438,9 @@ impl Planner {
                           WHERE r.replica_id = s.replica_id AND r.audience IS NULL \
                             AND s.replica_id NOT IN (SELECT id FROM arrived) \
                           RETURNING r.replica_id), \
-             came AS (INSERT INTO sync.replicas AS r (replica_id, live, partition_id, audience) \
-                      SELECT id, true, partition, {name} FROM arrived \
+             came AS (INSERT INTO sync.replicas AS r \
+                        (replica_id, live, partition_id, audience, lifecycle) \
+                      SELECT id, true, partition, {name}, 'active' FROM arrived \
                       ON CONFLICT (replica_id) DO UPDATE SET live = true, \
                         partition_id = EXCLUDED.partition_id, audience = EXCLUDED.audience, \
                         lifecycle = 'active', mark = NULL, \

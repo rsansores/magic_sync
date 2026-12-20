@@ -82,7 +82,9 @@ contract 2 (unchanged: fields, a type and an answer added).
   nothing kept. `Engine::resume` provisions a suspended replica again, from
   scratch for now, as making a held one live does; `suspend`, `resume` and
   `forget` take a `Scope`, as the status reads do, in the caller's
-  transaction. A pending or suspended replica keeps every note of its
+  transaction — `READ COMMITTED`: a change of lifecycle waits for a pass
+  under way to commit, and the next pass for it (an advisory lock), so no
+  pass plans from a snapshot before it for a replica it let go of. A pending or suspended replica keeps every note of its
   partition — or of none — written after its mark past the prune, done or
   not, however long it waits: nothing has a time limit or a cap, and the
   engine never forgets a replica by itself. `Engine::retention` lists each
@@ -97,10 +99,12 @@ contract 2 (unchanged: fields, a type and an answer added).
   Server schema step 8: `sync.notes.xact` (the notes before it take the
   first transaction id: before any mark, with no rewrite of the table),
   `sync.marks`, `sync.replicas.{lifecycle, mark, lifecycle_at}` (a replica
-  not live is `forgotten`), `sync.settings.retention_alarm`; a host with
+  live is `active`, any other `forgotten`, as one recorded before the relay
+  sees it live is), `sync.settings.retention_alarm`; a host with
   migrations runs `plan::migration(8)` before the triggers' script, and one
   that grants the engine's role table by table grants it `sync.marks` and
-  its sequence, as the rest. API: `lifecycle::{Lifecycle, Mark, Retention,
+  its sequence, as the rest (a mark reads the notes' sequence, with the
+  `USAGE` its triggers need). API: `lifecycle::{Lifecycle, Mark, Retention,
   Retained}`, `plan::Engine::{mark, hold, suspend, resume, forget,
   retention}`, `run::server::Settings::retention_alarm`,
   `status::ReplicaOverview::{lifecycle, lifecycle_since, marked_at}`

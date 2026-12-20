@@ -166,11 +166,70 @@ pub(crate) fn lifecycle_sql(r: &str) -> String {
 /// The statement that takes a mark, `RETURNING id`: the snapshot, then the
 /// last number drawn for a note — read after the snapshot was taken, so a
 /// note numbered past it was written by a transaction the snapshot did not
-/// see committed.
-const MARK: &str = "INSERT INTO sync.marks (snapshot, noted, xact) \
-     SELECT pg_current_snapshot(), (SELECT last_value FROM sync.notes_id_seq), \
+/// see committed; 0 while none was drawn, so the first one is past it. Read
+/// with what drawing one needs (`USAGE` on the sequence).
+pub(crate) const MARK: &str = "INSERT INTO sync.marks (snapshot, noted, xact) \
+     SELECT pg_current_snapshot(), coalesce(pg_sequence_last_value('sync.notes_id_seq'), 0), \
             pg_current_xact_id_if_assigned() \
      RETURNING id";
+
+/// The advisory lock ("SYNCLIFE") that orders a change of lifecycle against
+/// a pass: a pass holds it shared from before its snapshot until it
+/// committed ([`passing`], [`passed`]); a change takes it alone, for its
+/// transaction ([`changing`]). So a pass never plans, against a snapshot
+/// from before a change, for a replica the change suspended or forgot —
+/// writing it messages, and recording rows held, after the change let go
+/// of them: the change waits for the pass under way, and the next pass for
+/// the change.
+const LOCK: i64 = 0x5359_4e43_4c49_4645;
+
+/// Takes [`LOCK`] shared for a pass, on the session: before the pass's
+/// transaction begins, so its snapshot follows any change that held it.
+pub(crate) async fn passing(conn: &mut Conn) -> Result<(), Error> {
+    sqlx::query("SELECT pg_advisory_lock_shared($1)")
+        .bind(LOCK)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Lets go of [`LOCK`] once the pass committed, or failed.
+pub(crate) async fn passed(conn: &mut Conn) -> Result<(), Error> {
+    sqlx::query("SELECT pg_advisory_unlock_shared($1)")
+        .bind(LOCK)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// A transaction of the caller's — or one of its own, outside one — for a
+/// change of lifecycle, holding [`LOCK`] alone until it ends: `READ
+/// COMMITTED`, so what the change reads after the lock follows every pass
+/// before it.
+async fn changing(conn: &mut Conn) -> Result<sqlx::Transaction<'_, crate::Db>, Error> {
+    use sqlx::{Connection as _, TransactionManager as _};
+    type Manager = <crate::Db as sqlx::Database>::TransactionManager;
+    let mut tx = if Manager::get_transaction_depth(conn) == 0 {
+        conn.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?
+    } else {
+        let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
+            .fetch_one(&mut *conn)
+            .await?;
+        if isolation != "read committed" {
+            return Err(Error::Misuse(format!(
+                "a replica's lifecycle changes in a READ COMMITTED transaction, and this one is \
+                 {isolation}: a pass may plan for it after the change, from a snapshot before"
+            )));
+        }
+        conn.begin().await?
+    };
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(LOCK)
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
 
 /// What [`Engine::retention`] answers: every replica of a scope held or
 /// suspended, and what the engine keeps for it.
@@ -238,7 +297,10 @@ impl Engine {
     /// replica held at it ([`Engine::hold`]) has every change committed
     /// before it, and is owed every change after. A transaction still
     /// running when it is taken changed after it; so does what the caller's
-    /// own transaction writes, before the mark or after it.
+    /// own transaction writes, before the mark or after it. Hold a replica
+    /// at it within `Settings::prune_after`: the changes after a mark no
+    /// replica is at are pruned as any other, and the mark with them —
+    /// a hold at it is then refused.
     ///
     /// # Errors
     ///
@@ -249,7 +311,7 @@ impl Engine {
     }
 
     /// Holds `replica`, of `partition`, at `mark`, in the caller's
-    /// transaction: it has the partition as of the mark, and is not live
+    /// transaction (as [`Engine::suspend`] takes it): it has the partition as of the mark, and is not live
     /// yet — written by a bulk load, say. It is sent nothing, and the
     /// notes of its partition written after the mark are kept for it, however
     /// long it waits, until the host makes it live, which provisions it,
@@ -260,8 +322,9 @@ impl Engine {
     ///
     /// [`Error::Misuse`] for a replica no audience's relation names, a
     /// partition given to replicas that have none or none given to ones that
-    /// do, a mark not taken, or a replica the engine sees live (one the host
-    /// makes live before the relay looks is provisioned all the same);
+    /// do, a mark not taken, a replica the engine sees live (one the host
+    /// makes live before the relay looks is provisioned all the same), or a
+    /// transaction as [`Engine::suspend`] refuses;
     /// [`Error::Database`] when the database fails.
     pub async fn hold(
         &self,
@@ -270,6 +333,8 @@ impl Engine {
         partition: Option<Uuid>,
         mark: Mark,
     ) -> Result<(), Error> {
+        let mut tx = changing(conn).await?;
+        let conn: &mut Conn = &mut tx;
         let Some(a) = self.audience_of(conn, replica).await? else {
             return Err(Error::Misuse(format!(
                 "{replica} is a replica of no audience: only one is held"
@@ -320,11 +385,14 @@ impl Engine {
                 "{replica} is live: only a replica not live yet, or forgotten, is held"
             )));
         }
+        tx.commit().await?;
         Ok(())
     }
 
     /// Suspends every replica of `scope` the engine sends to, in the
-    /// caller's transaction, at a mark taken now: nothing more is planned
+    /// caller's transaction — `READ COMMITTED`, waiting for a pass under
+    /// way to commit, and holding off the next until it ends — at a mark
+    /// taken now: nothing more is planned
     /// for it — what was written for it before goes on its way — while what
     /// it uploads is filed as ever, and what it holds, and the notes of its
     /// partition after the mark, are kept for it, however long, until
@@ -335,10 +403,13 @@ impl Engine {
     /// # Errors
     ///
     /// [`Error::Misuse`] for a [`Scope::Partition`] when no audience's
-    /// replicas have a partition, or a [`Scope::Audience`] the engine has
-    /// none of; [`Error::Database`] when the database fails.
+    /// replicas have a partition, a [`Scope::Audience`] the engine has
+    /// none of, or a transaction of the caller's that is not `READ
+    /// COMMITTED`; [`Error::Database`] when the database fails.
     pub async fn suspend(&self, conn: &mut Conn, scope: Scope<'_>) -> Result<Vec<Uuid>, Error> {
         let (all, partition, ids, audience) = self.scope(scope)?;
+        let mut tx = changing(conn).await?;
+        let conn: &mut Conn = &mut tx;
         let mark: i64 = sqlx::query_scalar(MARK).fetch_one(&mut *conn).await?;
         let suspended: Vec<Uuid> = sqlx::query_scalar(&format!(
             "UPDATE sync.replicas r SET lifecycle = 'suspended', lifecycle_at = now(), \
@@ -354,12 +425,14 @@ impl Engine {
         .bind(mark)
         .fetch_all(&mut *conn)
         .await?;
+        tx.commit().await?;
         Ok(sorted(suspended))
     }
 
     /// Resumes every replica of `scope` that is suspended, or forgotten
-    /// while the host still counts it live, in the caller's transaction: it
-    /// is provisioned again from scratch, and sent to from then on. Answers
+    /// while the host still counts it live, in the caller's transaction (as
+    /// [`Engine::suspend`] takes it): it is provisioned again from scratch,
+    /// and sent to from then on. Answers
     /// the replicas resumed. A replica the host no longer counts live is
     /// not resumed: it comes back when the host makes it live.
     ///
@@ -368,9 +441,14 @@ impl Engine {
     /// As [`Engine::suspend`].
     pub async fn resume(&self, conn: &mut Conn, scope: Scope<'_>) -> Result<Vec<Uuid>, Error> {
         let (all, partition, ids, audience) = self.scope(scope)?;
+        let mut tx = changing(conn).await?;
+        let conn: &mut Conn = &mut tx;
         // Where a provisioning by adoption — from the suspension's mark,
         // what did not change since as identities alone — takes the place of
-        // the one from scratch, once the protocol carries it.
+        // the one from scratch, once the protocol carries it. The mark is
+        // when it was suspended, not what it had by then: a change noted
+        // before it and not yet sent it is in none of the notes kept; what
+        // the replica holds (`sync.held`, its `noted`) says which it lacks.
         let resumed: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
             "UPDATE sync.replicas r SET lifecycle = 'active', mark = NULL, lifecycle_at = now() \
               WHERE r.live AND r.lifecycle IN ('suspended', 'forgotten') AND {IN_SCOPE} \
@@ -388,12 +466,14 @@ impl Engine {
             .bind(&partitions)
             .execute(&mut *conn)
             .await?;
+        tx.commit().await?;
         Ok(sorted(replicas))
     }
 
     /// Forgets every replica of `scope` that is pending, sent to or
-    /// suspended, in the caller's transaction: what the engine records it
-    /// holding, what waits in its outbox and every note kept for it are let
+    /// suspended, in the caller's transaction (as [`Engine::suspend`] takes
+    /// it): what the engine records it holding, what waits in its outbox and
+    /// every note kept for it are let
     /// go of, and it is sent nothing — what it uploads is filed as any
     /// replica's that holds nothing — until the host makes it live again,
     /// or, while the host still counts it live, [`Engine::resume`]: either
@@ -404,6 +484,8 @@ impl Engine {
     /// As [`Engine::suspend`].
     pub async fn forget(&self, conn: &mut Conn, scope: Scope<'_>) -> Result<Vec<Uuid>, Error> {
         let (all, partition, ids, audience) = self.scope(scope)?;
+        let mut tx = changing(conn).await?;
+        let conn: &mut Conn = &mut tx;
         let forgotten: Vec<Uuid> = sqlx::query_scalar(&format!(
             "WITH f AS (UPDATE sync.replicas r SET lifecycle = 'forgotten', mark = NULL, \
                                lifecycle_at = now(), \
@@ -422,6 +504,7 @@ impl Engine {
         .bind(audience)
         .fetch_all(&mut *conn)
         .await?;
+        tx.commit().await?;
         Ok(sorted(forgotten))
     }
 

@@ -45,15 +45,17 @@ COMMENT ON COLUMN sync.marks.xact IS
     'counts as after the mark. NULL: none yet.';
 
 ALTER TABLE sync.replicas
-    ADD COLUMN lifecycle    TEXT        NOT NULL DEFAULT 'active'
+    ADD COLUMN lifecycle    TEXT        NOT NULL DEFAULT 'forgotten'
         CHECK (lifecycle IN ('pending', 'active', 'suspended', 'forgotten')),
     ADD COLUMN mark         BIGINT      REFERENCES sync.marks (id),
     ADD COLUMN lifecycle_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     ADD CONSTRAINT replicas_pending_mark CHECK (lifecycle <> 'pending' OR mark IS NOT NULL),
     ADD CONSTRAINT replicas_forgotten_mark CHECK (lifecycle <> 'forgotten' OR mark IS NULL);
 
--- A replica not live was forgotten: what the engine kept of it is gone.
-UPDATE sync.replicas SET lifecycle = 'forgotten' WHERE NOT live;
+-- A replica live is sent to; one not live was forgotten — what the engine
+-- kept of it is gone — as is one the engine records before it sees it live
+-- (it uploaded, or was answered): the relay makes it active when it does.
+UPDATE sync.replicas SET lifecycle = 'active' WHERE live;
 
 -- Who retains notes, read by every prune.
 CREATE INDEX replicas_retaining ON sync.replicas (partition_id) WHERE mark IS NOT NULL;

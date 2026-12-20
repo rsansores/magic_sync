@@ -72,7 +72,10 @@ transaction of yours, by these and nothing else:
   count it live, `resume` it; either provisions it from scratch.
 
 Each takes a `Scope`, as the status reads do — some replicas, a partition,
-an audience, or all of them — and answers the replicas it changed. A replica
+an audience, or all of them — and answers the replicas it changed. Call them
+in a `READ COMMITTED` transaction (the default), or outside one: each waits
+for a pass under way to commit, and the next pass waits for it, so no pass
+plans from an earlier snapshot for a replica it let go of. A replica
 you stop counting live is forgotten, suspended or not; one you make live, or
 move to another partition, is provisioned, whatever it was.
 

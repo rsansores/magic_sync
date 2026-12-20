@@ -132,9 +132,9 @@ lifecycle: Lifecycle,
  */
 lifecycle_since: string, 
 /**
- * When the mark it is suspended at was taken: what changed after it
- * is what it lacks. `None` for one not suspended, or suspended before
- * it confirmed a snapshot.
+ * When the mark it is suspended at was taken: it has been sent
+ * nothing since, and the changes after it are kept for it. `None` for
+ * one not suspended, or suspended before it confirmed a snapshot.
  */
 marked_at: string | null, 
 /**

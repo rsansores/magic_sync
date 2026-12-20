@@ -404,9 +404,9 @@ pub struct ReplicaOverview {
     /// Since when it is in that state — for one sent to, since it was last
     /// made so: provisioned when it became live, or resumed.
     pub lifecycle_since: DateTime<Utc>,
-    /// When the mark it is suspended at was taken: what changed after it
-    /// is what it lacks. `None` for one not suspended, or suspended before
-    /// it confirmed a snapshot.
+    /// When the mark it is suspended at was taken: it has been sent
+    /// nothing since, and the changes after it are kept for it. `None` for
+    /// one not suspended, or suspended before it confirmed a snapshot.
     pub marked_at: Option<DateTime<Utc>>,
     /// Changes noted and not yet planned that may concern it.
     pub pending: i64,

@@ -665,3 +665,111 @@ async fn the_status_shows_each_replicas_lifecycle_and_what_it_retains(pool: crat
         ),
     );
 }
+
+/// A replica the engine records before it sees it live — it uploaded, say —
+/// is forgotten, not sent to, and may be held.
+#[sqlx::test(migrations = false)]
+async fn a_replica_recorded_before_it_is_live_may_be_held(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let c = world.newcomer().await;
+    world
+        .file(
+            c,
+            &envelope::Up {
+                protocol: envelope::PROTOCOL,
+                keepalive_ms: 60_000,
+                ..envelope::Up::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        world
+            .count("SELECT count(*) FROM sync.replicas WHERE NOT live")
+            .await,
+        1
+    );
+    assert_eq!(world.lifecycle(c).await, Lifecycle::Forgotten);
+    world.hold(c, world.mark().await).await;
+    assert_eq!(world.lifecycle(c).await, Lifecycle::Pending);
+}
+
+/// A replica forgotten while a pass is under way — its snapshot taken
+/// before — is not written to by that pass after it was let go of: the
+/// change waits for the pass, and lets go of what it wrote too.
+#[sqlx::test(migrations = false)]
+async fn a_replica_forgotten_during_a_pass_holds_nothing_after_it(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let wire = Fake::default();
+    world.item("one").await;
+    world.settle_all(&wire).await;
+    wire.delivered();
+    world.item("two").await;
+    let relay = world.relay();
+    let mut tx = world.pool.begin().await.unwrap();
+    relay.engine.observe(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let mut conn = world.pool.acquire().await.unwrap();
+    crate::lifecycle::passing(&mut conn).await.unwrap();
+    let mut pass = conn.begin_with(SNAPSHOT).await.unwrap();
+    sqlx::query("SELECT 1").execute(&mut *pass).await.unwrap();
+    let forgetting = {
+        let engine = world.engine.clone();
+        let pool = world.pool.clone();
+        tokio::spawn(async move {
+            let mut conn = pool.acquire().await.unwrap();
+            engine
+                .forget(&mut conn, Scope::Replicas(&[a]))
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!forgetting.is_finished(), "the change waits for the pass");
+    relay.record(&mut pass).await.unwrap();
+    pass.commit().await.unwrap();
+    crate::lifecycle::passed(&mut conn).await.unwrap();
+    assert_eq!(forgetting.await.unwrap(), [a]);
+    assert_eq!(world.held(a).await, 0);
+    assert_eq!(world.outbox(a).await, 0);
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM sync.chains WHERE replica_id = '{a}'"
+            ))
+            .await,
+        0
+    );
+    world.settle_all(&wire).await;
+    assert!(!wire.delivered().contains_key(&a), "nothing sent it");
+}
+
+/// On a server that never drew a note, a mark's number is 0: the first note
+/// is past it, whatever cluster it is written on.
+#[sqlx::test(migrations = false)]
+async fn a_mark_before_any_note_is_before_the_first(pool: crate::DbPool) {
+    let mut conn = pool.acquire().await.unwrap();
+    crate::plan::tests::install(&mut conn).await;
+    let mark: i64 = sqlx::query_scalar(crate::lifecycle::MARK)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    // Moved to a cluster far behind the one that took it.
+    sqlx::query("UPDATE sync.marks SET snapshot = '1000000000000:1000000000000:'")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sync.notes (kind, relation, row_key) VALUES ('row', 'items', '1')")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let after: bool = sqlx::query_scalar(&format!(
+        "SELECT {} FROM sync.notes n, sync.marks m WHERE m.id = $1",
+        crate::lifecycle::after("n", "m")
+    ))
+    .bind(mark)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert!(after);
+}
