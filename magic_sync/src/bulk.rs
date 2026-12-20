@@ -31,18 +31,26 @@
 //!   what the engine sends it: one not live yet is held at the load's mark
 //!   ([`Engine::hold`], `pending`), and the notes of its partition after the
 //!   mark are kept for it.
-//! - [`Load::enlist`] enlists the caller's transaction (`SET LOCAL
-//!   sync.bulk`): the triggers note no row of the transaction that is in
-//!   the load's partition before and after the write. A row of a table
-//!   without the partition column, a row that crosses into or out of the
-//!   partition, and whatever a transaction not enlisted writes — another
+//! - [`Load::enlist`] enlists the caller's transaction, `READ COMMITTED`
+//!   (`sync.bulk`, set for it): the triggers note none of its inserts and
+//!   updates of a row in the load's partition before and after, of a table
+//!   bound to its partition — broadcast in every audience that holds it,
+//!   copied from by none, read by no routing view: such a row goes to the
+//!   replicas of its partition, and to one that holds a row pointing at it.
+//!   A delete, a row of any other table — one that follows another, or that
+//!   a replica, a group or a view places, may go to a replica of another
+//!   partition — a row that crosses into or out of the partition, a group's
+//!   members, and whatever a transaction not enlisted writes — another
 //!   user's edit during the load — are noted as ever. A `sync.bulk` that
 //!   names no open load, or another transaction, enlists in nothing: every
 //!   write is noted, and PostgreSQL warns.
 //! - [`finish`] closes it, once every transaction enlisted in it ended. The
 //!   next pass of the relay settles it: every replica of the partition sent
-//!   to is provisioned again — it has none of what the load wrote — and
-//!   one held stays held, to be provisioned when the host makes it live.
+//!   to is provisioned again — it has none of what the load wrote — and so
+//!   is one of another partition that holds a row of it; one held stays
+//!   held, to be provisioned when the host makes it live. While a load is
+//!   open, the changes of its partition after its mark are kept past the
+//!   prune, for a replica it is held by later.
 //!
 //! A replica held, or one running that holds the load by other means, is
 //! provisioned from scratch for now, as [`Engine::resume`] does: once the
@@ -83,7 +91,8 @@ impl Load {
     /// the load is open. One not live yet — or forgotten — is held at the
     /// load's mark ([`Engine::hold`]): sent nothing, the notes of its
     /// partition after the mark kept for it, until the host makes it live,
-    /// which provisions it. One sent to, or suspended, stays as it is: when
+    /// which provisions it — one held already, at a mark taken before the
+    /// load's, keeps its mark. One sent to, or suspended, stays as it is: when
     /// the load is settled it is provisioned again with the rest — from
     /// scratch for now, by adoption once the protocol carries it.
     ///
@@ -101,22 +110,26 @@ impl Load {
         let mut tx = sqlx::Connection::begin(&mut *conn).await?;
         let conn: &mut Conn = &mut tx;
         let (partition, mark) = self.open(conn).await?;
-        let live: Option<Option<Uuid>> = sqlx::query_scalar(
-            "SELECT partition_id FROM sync.replicas \
-              WHERE replica_id = $1 AND live AND lifecycle IN ('active', 'suspended')",
+        let known: Option<(bool, String, Option<Uuid>, Option<i64>)> = sqlx::query_as(
+            "SELECT live, lifecycle, partition_id, mark FROM sync.replicas WHERE replica_id = $1",
         )
         .bind(replica)
         .fetch_optional(&mut *conn)
         .await?;
-        match live {
-            Some(p) if p == Some(partition) => {}
-            Some(_) => {
-                return Err(Error::Misuse(format!(
-                    "{replica} is live in another partition than load {}'s ({partition})",
-                    self.0
-                )))
+        match known {
+            Some((true, lifecycle, p, _)) if lifecycle == "active" || lifecycle == "suspended" => {
+                if p != Some(partition) {
+                    return Err(Error::Misuse(format!(
+                        "{replica} is live in another partition than load {}'s ({partition})",
+                        self.0
+                    )));
+                }
             }
-            None => {
+            // Held at a mark taken before the load's, in its partition: it
+            // keeps that one, and every change after it.
+            Some((false, lifecycle, Some(p), Some(m)))
+                if lifecycle == "pending" && p == partition && m <= mark => {}
+            _ => {
                 engine
                     .hold(conn, replica, Some(partition), Mark::from_id(mark))
                     .await?;
@@ -134,21 +147,34 @@ impl Load {
         Ok(())
     }
 
-    /// Enlists the caller's transaction in the load, until it ends: the
-    /// triggers note none of its writes of a row in the load's partition
-    /// before and after — the rows of a table without the partition column,
-    /// and those that cross into or out of it, are noted as ever. Holds the
-    /// load open until the transaction ends: [`finish`] waits for it.
+    /// Enlists the caller's transaction — `READ COMMITTED` — in the load,
+    /// until it ends: the triggers note none of its inserts and updates of
+    /// a row of a table bound to its partition (broadcast) in the load's
+    /// partition before and after. A delete, a row of any other table, and
+    /// a row that crosses into or out of the partition are noted as ever.
+    /// Holds the load open until the transaction ends: [`finish`] waits for
+    /// it.
     ///
     /// # Errors
     ///
-    /// [`Error::Misuse`] outside a transaction, or for a load finished or
-    /// never begun; [`Error::Database`] when the database fails.
+    /// [`Error::Misuse`] outside a transaction, in one that is not `READ
+    /// COMMITTED`, or for a load finished or never begun;
+    /// [`Error::Database`] when the database fails.
     pub async fn enlist(self, conn: &mut Conn) -> Result<(), Error> {
         type Manager = <crate::Db as sqlx::Database>::TransactionManager;
         if <Manager as sqlx::TransactionManager>::get_transaction_depth(conn) == 0 {
             return Err(Error::Misuse(format!(
                 "load {} is enlisted in a transaction, and this connection is in none",
+                self.0
+            )));
+        }
+        let isolation: String = sqlx::query_scalar("SHOW transaction_isolation")
+            .fetch_one(&mut *conn)
+            .await?;
+        if isolation != "read committed" {
+            return Err(Error::Misuse(format!(
+                "load {} is enlisted in a READ COMMITTED transaction, and this one is \
+                 {isolation}: it could write after the load is finished, unnoted",
                 self.0
             )));
         }
@@ -162,12 +188,16 @@ impl Load {
         Ok(())
     }
 
-    /// The load's partition and mark, locked against [`finish`] until the
-    /// caller's transaction ends: a load open.
+    /// The load's partition and mark, once its lock is taken shared until
+    /// the caller's transaction ends — as the triggers take it — which
+    /// [`finish`] takes alone: a load open, and kept open until then.
     async fn open(self, conn: &mut Conn) -> Result<(Uuid, i64), Error> {
+        sqlx::query(LOCK_SHARED)
+            .bind(self.0)
+            .execute(&mut *conn)
+            .await?;
         sqlx::query_as(
-            "SELECT partition_id, mark FROM sync.bulk_loads \
-              WHERE id = $1 AND finished_at IS NULL FOR SHARE",
+            "SELECT partition_id, mark FROM sync.bulk_loads WHERE id = $1 AND finished_at IS NULL",
         )
         .bind(self.0)
         .fetch_optional(&mut *conn)
@@ -176,11 +206,20 @@ impl Load {
     }
 }
 
+/// A load's advisory lock ("SBLK", and its number), shared for its
+/// transaction: what every transaction that writes in it unnoted holds — the
+/// triggers take it too (`sync.bulk_partition`) — and a finish takes alone.
+const LOCK_SHARED: &str =
+    "SELECT pg_advisory_xact_lock_shared(1396853835, ($1::int8 % 2147483647)::int4)";
+
+/// The same, alone, for a finish.
+const LOCK_ALONE: &str = "SELECT pg_advisory_xact_lock(1396853835, ($1::int8 % 2147483647)::int4)";
+
 /// Opens a bulk load of `partition`, in the caller's transaction, at a mark
 /// taken now ([`Engine::mark`]): whoever holds it ([`Load::held_by`]) has
 /// the partition as of the mark, and what the load writes after. `why` is
-/// what an operator reads of it. Hold its replicas within
-/// `Settings::prune_after` of it, as any mark.
+/// what an operator reads of it. While it is open, the changes of its
+/// partition after the mark are kept past the prune.
 ///
 /// # Errors
 ///
@@ -210,6 +249,10 @@ pub async fn begin(conn: &mut Conn, partition: Uuid, why: &str) -> Result<Load, 
 /// [`Error::Misuse`] for a load never begun; [`Error::Database`] when the
 /// database fails.
 pub async fn finish(conn: &mut Conn, load: Load) -> Result<(), Error> {
+    sqlx::query(LOCK_ALONE)
+        .bind(load.0)
+        .execute(&mut *conn)
+        .await?;
     let known: bool = sqlx::query_scalar(
         "WITH finished AS (UPDATE sync.bulk_loads SET finished_at = clock_timestamp() \
                             WHERE id = $1 AND finished_at IS NULL) \
@@ -315,23 +358,39 @@ pub async fn loads(conn: &mut Conn, partition: Option<Uuid>) -> Result<Loads, Er
 
 /// Settles every load finished and not settled yet, in the relay's pass —
 /// its snapshot sees what each load wrote, as each finished only after every
-/// transaction enlisted in it ended: every replica of its partition sent to
-/// is provisioned again. One the load is held by, too, from scratch, until
-/// a provisioning by adoption from the load's mark takes its place; one
-/// held or suspended is left as it is, and provisioned when it is sent to.
-pub(crate) async fn settle(conn: &mut Conn) -> Result<(), Error> {
-    sqlx::query(&format!(
-        "WITH settled AS (UPDATE sync.bulk_loads SET settled_at = now() \
-                           WHERE settled_at IS NULL AND finished_at IS NOT NULL \
-                           RETURNING partition_id) {}",
-        resync_sql(
-            "SELECT r.replica_id, r.partition_id FROM sync.replicas r \
-              WHERE r.live AND r.lifecycle = 'active' \
-                AND r.partition_id IN (SELECT partition_id FROM settled)"
-        )
-    ))
-    .execute(&mut *conn)
+/// transaction that wrote in it unnoted ended: every replica of its
+/// partition sent to is provisioned again, and so is every one of another
+/// partition sent to that holds a row of a table bound to its partition now
+/// in the load's — one a row of its own points at, which the load may have
+/// changed. One the load is held by, too, from scratch, until a
+/// provisioning by adoption from the load's mark takes its place; one held
+/// or suspended is left as it is, and provisioned when it is sent to.
+pub(crate) async fn settle(conn: &mut Conn, engine: &Engine) -> Result<(), Error> {
+    let settled: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE sync.bulk_loads SET settled_at = now() \
+          WHERE settled_at IS NULL AND finished_at IS NOT NULL RETURNING partition_id",
+    )
+    .fetch_all(&mut *conn)
     .await?;
+    for partition in settled {
+        sqlx::query(&resync_sql(
+            "SELECT r.replica_id, r.partition_id FROM sync.replicas r \
+              WHERE r.live AND r.lifecycle = 'active' AND r.partition_id = $1",
+        ))
+        .bind(partition)
+        .execute(&mut *conn)
+        .await?;
+        let (replicas, partitions): (Vec<Uuid>, Vec<Option<Uuid>>) = engine
+            .holders_elsewhere(conn, partition)
+            .await?
+            .into_iter()
+            .unzip();
+        sqlx::query(&resync_sql("SELECT * FROM unnest($1::uuid[], $2::uuid[])"))
+            .bind(&replicas)
+            .bind(&partitions)
+            .execute(&mut *conn)
+            .await?;
+    }
     Ok(())
 }
 

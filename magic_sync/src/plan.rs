@@ -529,6 +529,8 @@ pub struct Engine {
     pub(crate) audiences: Vec<Planner>,
     /// Every trigger the audiences need, one per table.
     triggers: Vec<Trigger>,
+    /// The tables bound to their partition ([`Engine::partition_bound`]).
+    pub(crate) bound: Vec<&'static str>,
     /// What it was built from, for [`Engine::built_from`].
     declared: Vec<Declaration>,
 }
@@ -1323,7 +1325,9 @@ impl Engine {
                 // Disabled, or firing for some writes only: what it let by
                 // was never noted.
                 unnoted |= !existing.plain;
-            } else if expected.function == "note_row" && !new.contains(&expected.on.sql()) {
+            } else if matches!(expected.function, "note_row" | "note_bound_row")
+                && !new.contains(&expected.on.sql())
+            {
                 let has_rows: bool = sqlx::query_scalar(&format!(
                     "SELECT EXISTS (SELECT 1 FROM {})",
                     expected.on.sql()
@@ -1548,8 +1552,10 @@ impl Engine {
         let mut engine = Engine {
             audiences: planners,
             triggers: Vec::new(),
+            bound: Vec::new(),
             declared: Declaration::of(audiences),
         };
+        engine.bound = engine.partition_bound();
         engine.triggers = engine.noted_rows()?;
         Ok(engine)
     }
@@ -1730,11 +1736,19 @@ impl Engine {
                 args.extend(columns.iter().cloned());
             }
             args.extend(noted.owned.iter().map(|c| (*c).to_owned()));
+            // A table bound to its partition leaves out what a bulk load
+            // writes of it there.
+            let function =
+                if !noted.partition.is_empty() && self.bound.contains(&noted.table.as_str()) {
+                    "note_bound_row"
+                } else {
+                    "note_row"
+                };
             out.push(Trigger {
                 on: on.clone(),
                 name: "sync_note_row",
                 kind: ROW | INSERT | UPDATE | DELETE,
-                function: "note_row",
+                function,
                 args,
                 old_table: false,
                 new_table: false,
@@ -2074,32 +2088,83 @@ impl Engine {
     }
 
     /// The name of every table whose rows go to no replica but those of
-    /// their own partition, or one a row that goes points at: broadcast in
-    /// every audience that holds it — each partitioned — copied from by
-    /// none, read by no view that routes a table. A change of one of its
-    /// rows matters to a replica of the row's partition, or to one that
-    /// holds the row; no other is owed it.
-    pub(crate) fn partition_bound(&self) -> Vec<&str> {
-        let mut out: Vec<&str> = self
+    /// their own partition, or one that holds a row pointing at them:
+    /// broadcast in every audience that holds it — each partitioned, by one
+    /// column — copied from by none, read by no view that routes a table.
+    /// A change of one of its rows matters to a replica of the row's
+    /// partition, or to one that holds the row; no other is owed it. What a
+    /// bulk load writes of one is not noted, and the changes of one in a
+    /// partition no replica is sent to in may be done unplanned
+    /// ([`crate::bulk`]).
+    pub(crate) fn partition_bound(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = self
             .audiences
             .iter()
             .flat_map(|a| a.plans.iter().map(|p| p.table))
             .filter(|table| {
-                self.audiences.iter().all(|a| {
-                    !a.depends_on(table)
-                        && a.index(table).is_none_or(|i| {
-                            let plan = &a.plans[i];
-                            matches!(plan.route, Route::Broadcast)
-                                && plan.has_partition
-                                && a.replicas.partition.is_some()
-                                && !a.routes_through(&plan.relation.sql())
-                        })
-                })
+                let mut columns = self
+                    .audiences
+                    .iter()
+                    .filter(|a| a.index(table).is_some())
+                    .map(|a| a.replicas.partition);
+                let first = columns.next().flatten();
+                first.is_some()
+                    && columns.all(|c| c == first)
+                    && self.audiences.iter().all(|a| {
+                        !a.depends_on(table)
+                            && a.index(table).is_none_or(|i| {
+                                let plan = &a.plans[i];
+                                matches!(plan.route, Route::Broadcast)
+                                    && plan.has_partition
+                                    && !a.routes_through(&plan.relation.sql())
+                            })
+                    })
             })
             .collect();
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// The replicas sent to, outside `partition`, that hold a row of a
+    /// table bound to its partition ([`Engine::partition_bound`]) that is in
+    /// `partition` now — one a row of theirs points at — with their
+    /// partitions: what a bulk load of `partition` changed of what they
+    /// hold has no notes.
+    pub(crate) async fn holders_elsewhere(
+        &self,
+        conn: &mut Conn,
+        partition: Uuid,
+    ) -> Result<Vec<(Uuid, Option<Uuid>)>, Error> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for planner in &self.audiences {
+            let Some(column) = planner.replicas.partition else {
+                continue;
+            };
+            for plan in &planner.plans {
+                if !self.bound.contains(&plan.table) || !seen.insert(plan.table) {
+                    continue;
+                }
+                let names: Vec<&str> = plan.key.iter().map(|c| c.name).collect();
+                let found: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(&format!(
+                    "SELECT DISTINCT h.replica_id, r.partition_id FROM {} t \
+                       JOIN sync.held h ON h.relation = $2 AND h.row_key = {} \
+                       JOIN sync.replicas r ON r.replica_id = h.replica_id \
+                      WHERE t.{} = $1 AND r.live AND r.lifecycle = 'active' \
+                        AND r.partition_id IS DISTINCT FROM $1",
+                    plan.relation.sql(),
+                    key_sql("t", &names),
+                    ident(column)
+                ))
+                .bind(partition)
+                .bind(plan.table)
+                .fetch_all(&mut *conn)
+                .await?;
+                out.extend(found);
+            }
+        }
+        Ok(out)
     }
 
     /// The name of every table some audience notes.
@@ -5305,8 +5370,10 @@ pub(crate) async fn mark_done(conn: &mut Conn, ids: &[i64]) -> Result<(), Error>
 
 /// Deletes the notes done longer ago than `age`, the oldest first, at most
 /// `limit` of them, but those of a row a replica holds a version of from
-/// before them, and those a replica held or suspended retains
-/// ([`crate::lifecycle`]); answers how many: a backlog of them is pruned a
+/// before them, those a replica held or suspended retains
+/// ([`crate::lifecycle`]), and those of its partition after the mark of a
+/// bulk load open ([`crate::bulk`]) — a replica it is held by later is held
+/// at that mark; answers how many: a backlog of them is pruned a
 /// statement — and a transaction — at a time, never in one. The marks no
 /// replica is at, taken longer ago than `age`, go with the first. In the
 /// caller's transaction, `READ COMMITTED`, or one of its own outside one.
@@ -5351,6 +5418,10 @@ pub(crate) async fn prune(
                                     AND g.noted < n.id) \
                  AND NOT EXISTS (SELECT 1 FROM sync.replicas r JOIN sync.marks m ON m.id = r.mark \
                                   WHERE r.mark IS NOT NULL AND {}) \
+                 AND NOT EXISTS (SELECT 1 FROM sync.bulk_loads b JOIN sync.marks m ON m.id = b.mark \
+                                  WHERE b.finished_at IS NULL AND n.kind NOT IN ('resync', 'retry') \
+                                    AND (n.partition_id IS NULL OR n.partition_id = b.partition_id) \
+                                    AND {}) \
                ORDER BY n.done_at LIMIT $2) \
                RETURNING id, xact), \
              here AS (SELECT pg_snapshot_xmax(pg_current_snapshot()) AS xmax), \
@@ -5362,7 +5433,8 @@ pub(crate) async fn prune(
                              pruner = pg_current_xact_id() \
                         FROM here WHERE EXISTS (SELECT 1 FROM gone)) \
              SELECT count(*) FROM gone",
-            crate::lifecycle::retains("n", "r", "m")
+            crate::lifecycle::retains("n", "r", "m"),
+            crate::lifecycle::after("n", "m")
         ))
         .bind(age.as_secs_f64())
         .bind(limit)

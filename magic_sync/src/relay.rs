@@ -236,8 +236,8 @@ impl<P: Sync + 'static> Relay<'_, P> {
         // The bulk loads finished provision their partitions again, and
         // what no replica is sent to in, nor holds, is done unplanned —
         // before the batch is read, which plans what they noted.
-        crate::bulk::settle(conn).await?;
-        crate::bulk::unplanned(conn, self.batch, &self.engine.partition_bound()).await?;
+        crate::bulk::settle(conn, self.engine).await?;
+        crate::bulk::unplanned(conn, self.batch, &self.engine.bound).await?;
         let notes = pending(conn, self.batch).await?;
         // Each audience's refresh, a batch of it, beside the notes: a live
         // change waits for one batch at most.

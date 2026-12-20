@@ -2562,7 +2562,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0x608a_d287_6f11_952d,
         0x829b_5572_d599_79c8,
         0x3bc9_ad49_0af0_8d39,
-        0x462d_3dcb_496b_c85d,
+        0xa12f_75b4_7c23_79e4,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -2869,17 +2869,18 @@ async fn a_schema_of_version_7_is_upgraded_keeping_its_replicas_and_notes(pool: 
     assert_eq!(xacts, 1, "a note written since has its transaction");
 }
 
-/// A database of version 8 is brought to 9 keeping its triggers: they note
-/// as before, now through the functions that leave out what a bulk load
-/// writes, and the engine starts on them as they are.
+/// A database of version 9 is brought to 10: its triggers note as before
+/// until they are written as the engine prints them now — a table bound to
+/// its partition by `sync.note_bound_row`, which leaves out what a bulk
+/// load writes there.
 #[sqlx::test(migrations = false)]
-async fn a_schema_of_version_8_is_upgraded_keeping_its_triggers(pool: crate::DbPool) {
+async fn a_schema_of_version_9_is_upgraded_and_its_bound_tables_noted_anew(pool: crate::DbPool) {
     let mut conn = pool.acquire().await.expect("a connection");
     sqlx::raw_sql("DROP SCHEMA IF EXISTS sync CASCADE")
         .execute(&mut *conn)
         .await
         .expect("drop the schema");
-    for step in 1..=8 {
+    for step in 1..=9 {
         sqlx::raw_sql(&migration(step).expect("a released step"))
             .execute(&mut *conn)
             .await
@@ -2897,41 +2898,42 @@ async fn a_schema_of_version_8_is_upgraded_keeping_its_triggers(pool: crate::DbP
     )
     .execute(&mut *conn)
     .await
-    .expect("a table noted by version 8");
-    let triggers = "SELECT array_agg(oid ORDER BY oid) FROM pg_trigger \
-                     WHERE tgrelid = 'fixture.items'::regclass";
-    let before: Vec<sqlx::postgres::types::Oid> = sqlx::query_scalar(triggers)
-        .fetch_one(&mut *conn)
-        .await
-        .expect("the triggers");
+    .expect("a table noted by version 9");
+    let function = "SELECT p.proname::text FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid \
+                    WHERE t.tgrelid = 'fixture.items'::regclass AND t.tgname = 'sync_note_row'";
     let codec: Codec<()> = Codec::new::<crate::testkit::Item, crate::testkit::ItemRow>(
         crate::testkit::to_wire,
         crate::testkit::from_wire,
         None,
     );
+    let replicas = Replicas::new("fixture.t_replicas", "t_replicas")
+        .live("live")
+        .partitioned_by("partition_id");
     let mut tx = conn.begin().await.expect("a transaction");
-    Engine::install_one(
-        &mut tx,
-        &[&codec.table],
-        Replicas::new("fixture.t_replicas", "t_replicas")
-            .live("live")
-            .partitioned_by("partition_id"),
-    )
-    .await
-    .expect("upgraded");
+    migrate(&mut tx).await.expect("upgraded");
     tx.commit().await.expect("upgraded");
     assert_eq!(
         version(&mut conn).await.unwrap(),
         Some(crate::SERVER_SCHEMA_VERSION)
     );
-    let after: Vec<sqlx::postgres::types::Oid> = sqlx::query_scalar(triggers)
+    // Until its triggers are written anew, a table notes every write, as
+    // before; and the engine says which trigger to write.
+    let refused = Engine::new_one(&mut conn, &[&codec.table], replicas).await;
+    assert!(
+        matches!(&refused, Err(Error::Misuse(m)) if m.contains("note_bound_row")),
+        "{:?}",
+        refused.err()
+    );
+    let mut tx = conn.begin().await.expect("a transaction");
+    Engine::install_one(&mut tx, &[&codec.table], replicas)
+        .await
+        .expect("installed");
+    tx.commit().await.expect("installed");
+    let written: String = sqlx::query_scalar(function)
         .fetch_one(&mut *conn)
         .await
-        .expect("the triggers");
-    assert_eq!(
-        before, after,
-        "the triggers of version 8 are the engine's, as they are"
-    );
+        .expect("the trigger");
+    assert_eq!(written, "note_bound_row");
     let partition = Uuid::now_v7();
     let mut tx = conn.begin().await.expect("a transaction");
     let load = crate::bulk::begin(&mut tx, partition, "after the upgrade")

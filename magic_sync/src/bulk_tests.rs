@@ -704,3 +704,239 @@ async fn a_loads_mark_is_kept_until_it_is_settled_and_pruned(pool: crate::DbPool
 fn names_of(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|n| (*n).to_owned()).collect()
 }
+
+/// A row assigned to a replica, partitioned: the replica named may be of
+/// another partition.
+#[derive(sqlx::FromRow, Clone, Debug, serde::Serialize, serde::Deserialize, crate::Row)]
+#[row(
+    table = "tags",
+    schema = "fixture",
+    mirror = "catalog",
+    sync = "assigned(replica_id)"
+)]
+struct Tag {
+    id: Uuid,
+    partition_id: Uuid,
+    replica_id: Uuid,
+    name: String,
+}
+
+/// A row of its partition that points at an item, of whatever partition:
+/// the item goes with it.
+#[derive(sqlx::FromRow, Clone, Debug, serde::Serialize, serde::Deserialize, crate::Row)]
+#[row(
+    table = "picks",
+    schema = "fixture",
+    mirror = "catalog",
+    sync = "broadcast"
+)]
+struct Pick {
+    id: Uuid,
+    partition_id: Uuid,
+    item_id: Uuid,
+}
+
+const CROSSING: &str = "
+CREATE TABLE fixture.tags (
+    id UUID PRIMARY KEY, partition_id UUID NOT NULL, replica_id UUID NOT NULL, name TEXT NOT NULL);
+CREATE TABLE fixture.picks (
+    id UUID PRIMARY KEY, partition_id UUID NOT NULL,
+    item_id UUID NOT NULL REFERENCES fixture.items (id));
+";
+
+/// The world, with rows that reach replicas of other partitions.
+async fn crossing(pool: crate::DbPool) -> World {
+    let (replicas, partition) = founded(&pool, CROSSING).await;
+    let codecs = vec![
+        Codec::new::<Item, ItemRow>(to_wire, from_wire, None),
+        Codec::json::<Tag>(None),
+        Codec::json::<Pick>(None),
+    ];
+    provisioned(pool, codecs, replicas, partition).await
+}
+
+/// What a load writes that may reach a replica of another partition is not
+/// left out: a row a replica of another partition is assigned is noted, and
+/// one of the load's partition that a replica of another holds — a row of
+/// its own points at it — reaches it once the load is settled, as that
+/// replica is provisioned again.
+#[sqlx::test(migrations = false)]
+async fn what_a_load_writes_for_another_partition_reaches_it(pool: crate::DbPool) {
+    let world = crossing(pool).await;
+    let p = world.partition;
+    let q = Uuid::now_v7();
+    let r3 = world.replica_in(q, true).await;
+    let wire = Wire::new(0);
+    let mut models = BTreeMap::from([(r3, Model::default())]);
+    let pointed = world.write_items(None, p, &["pointed at"]).await[0];
+    sqlx::query("INSERT INTO fixture.picks VALUES (gen_random_uuid(), $1, $2)")
+        .bind(q)
+        .bind(pointed)
+        .execute(&world.pool)
+        .await
+        .unwrap();
+    world.round(&wire, &mut models).await;
+    assert_eq!(items_of(&models[&r3]), names_of(&["pointed at"]));
+
+    let load = world.begin_load(p, &[]).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    load.enlist(&mut tx).await.unwrap();
+    sqlx::query("UPDATE fixture.items SET name = 'renamed by the load' WHERE id = $1")
+        .bind(pointed)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO fixture.tags VALUES (gen_random_uuid(), $1, $2, 'for r3')")
+        .bind(p)
+        .bind(r3)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    world.round(&wire, &mut models).await;
+    assert_eq!(
+        world
+            .count(&format!(
+                "SELECT count(*) FROM sync.held WHERE relation = 'tags' AND replica_id = '{r3}'"
+            ))
+            .await,
+        1,
+        "the row assigned to r3, noted"
+    );
+    world.finish_load(load).await;
+    let rounds = world.round(&wire, &mut models).await;
+    assert!(
+        rounds[&r3].snapshot,
+        "r3 holds a row of the load's partition"
+    );
+    assert_eq!(items_of(&models[&r3]), names_of(&["renamed by the load"]));
+}
+
+/// A group's members, and what a routing view reads, are noted whatever
+/// the load: a group may be given to a replica of another partition.
+#[sqlx::test(migrations = false)]
+async fn a_loads_group_and_routing_changes_are_noted(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let p = world.partition;
+    sqlx::raw_sql(
+        "CREATE TABLE fixture.members (id UUID PRIMARY KEY, partition_id UUID NOT NULL); \
+         CREATE TRIGGER sync_note_group AFTER INSERT OR UPDATE OR DELETE ON fixture.members \
+           FOR EACH ROW EXECUTE FUNCTION sync.note_group('members', 'id', 'members', 'partition_id'); \
+         CREATE TRIGGER sync_reroute_insert AFTER INSERT ON fixture.members \
+           REFERENCING NEW TABLE AS sync_new \
+           FOR EACH STATEMENT EXECUTE FUNCTION sync.note_reroute('\"fixture\".\"members\"', 'partition_id');",
+    )
+    .execute(&world.pool)
+    .await
+    .unwrap();
+    let load = world.begin_load(p, &[]).await;
+    let before = world.notes().await;
+    let mut tx = world.pool.begin().await.unwrap();
+    load.enlist(&mut tx).await.unwrap();
+    sqlx::query("INSERT INTO fixture.members VALUES (gen_random_uuid(), $1)")
+        .bind(p)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let kinds: Vec<String> =
+        sqlx::query_scalar("SELECT kind FROM sync.notes WHERE id > $1 ORDER BY kind")
+            .bind(before)
+            .fetch_all(&world.pool)
+            .await
+            .unwrap();
+    assert_eq!(kinds, ["members", "rerouted"]);
+}
+
+/// While a load is open, the changes of its partition after its mark are
+/// kept past the prune: a replica held by it later is held at that mark,
+/// and keeps them.
+#[sqlx::test(migrations = false)]
+async fn an_open_load_keeps_what_changed_after_its_mark(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let p = world.partition;
+    let wire = Wire::new(0);
+    let load = world.begin_load(p, &[]).await;
+    world.write_items(None, p, &["a user's"]).await;
+    world.round(&wire, &mut BTreeMap::new()).await;
+    world.prune_all().await;
+    assert_eq!(world.item_notes().await, 1, "kept for the load");
+    let r1 = world.replica_in(p, false).await;
+    let mut tx = world.pool.begin().await.unwrap();
+    load.held_by(&world.engine, &mut tx, r1).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(world.retained(r1).await.expect("r1 retains").notes, 1);
+    world.finish_load(load).await;
+    world.round(&wire, &mut BTreeMap::new()).await;
+    world.prune_all().await;
+    assert_eq!(world.item_notes().await, 1, "kept for r1");
+}
+
+/// A replica held already at a mark before the load's keeps its mark, and
+/// what changed after it.
+#[sqlx::test(migrations = false)]
+async fn a_replica_held_before_a_load_keeps_its_mark(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let p = world.partition;
+    let r1 = world.replica_in(p, false).await;
+    let earlier = world.mark().await;
+    world.hold(r1, earlier).await;
+    world.write_items(None, p, &["between"]).await;
+    let load = world.begin_load(p, &[r1]).await;
+    let kept = world.retained(r1).await.expect("r1 retains");
+    assert_eq!((kept.mark, kept.notes), (Some(earlier.id()), 1));
+    assert_eq!(
+        world.count("SELECT count(*) FROM sync.bulk_holders").await,
+        1
+    );
+    world.finish_load(load).await;
+}
+
+/// A transaction that sets `sync.bulk` by hand, as enlisting would, makes a
+/// finish wait for it all the same: what it writes unnoted is in the pass
+/// that settles the load. And a load is enlisted in by a `READ COMMITTED`
+/// transaction only.
+#[sqlx::test(migrations = false)]
+async fn a_load_set_by_hand_holds_its_finish_too(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [a, _] = world.replicas;
+    let p = world.partition;
+    let wire = Wire::new(0);
+    let mut models = BTreeMap::from([(a, world.follower(a))]);
+    let load = world.begin_load(p, &[]).await;
+    let mut page = world.pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('sync.bulk', $1::text || '/' || pg_current_xact_id(), true)")
+        .bind(load.id())
+        .execute(&mut *page)
+        .await
+        .unwrap();
+    let before = world.notes().await;
+    sqlx::query(
+        "INSERT INTO fixture.items (id, partition_id, name) VALUES (gen_random_uuid(), $1, 'by hand')",
+    )
+    .bind(p)
+    .execute(&mut *page)
+    .await
+    .unwrap();
+    let pool = world.pool.clone();
+    let finishing = tokio::spawn(async move {
+        let mut tx = pool.begin().await.unwrap();
+        bulk::finish(&mut tx, load).await.unwrap();
+        tx.commit().await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!finishing.is_finished(), "the finish waits for it");
+    page.commit().await.unwrap();
+    finishing.await.unwrap();
+    assert_eq!(world.notes().await, before, "unnoted");
+    world.round(&wire, &mut models).await;
+    assert_eq!(items_of(&models[&a]), names_of(&["by hand"]));
+
+    let other = world.begin_load(p, &[]).await;
+    let mut tx = world
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .unwrap();
+    assert!(matches!(other.enlist(&mut tx).await, Err(Error::Misuse(_))));
+}

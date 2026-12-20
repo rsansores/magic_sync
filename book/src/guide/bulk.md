@@ -21,12 +21,18 @@ A **bulk load** writes one partition without a note per row:
   register seeded from the same source, say. One not live yet is held at the
   load's mark: sent nothing, and every change of its partition after the
   mark is kept for it until you make it live.
-- **`load.enlist(&mut tx)`**, in each transaction of the load, in any
-  process: what that transaction writes of a row in the load's partition —
-  before and after the write — is not noted. A row of a table without the
-  partition column, and one that moves into or out of the partition, is
-  noted as ever, and so is everything a transaction not enlisted writes:
-  an edit a user makes while the load goes on travels as any other.
+- **`load.enlist(&mut tx)`**, in each transaction of the load — `READ
+  COMMITTED`, in any process: its inserts and updates of a row in the
+  load's partition — before and after the write — are not noted, for a
+  table bound to its partition: one broadcast in every audience that holds
+  it, copied from by none and read by no view that routes a table, whose
+  rows go to the replicas of their partition alone, and to one that holds a
+  row pointing at them. Everything else is noted as ever: a delete, a row
+  of another table — one that follows another, or that a replica, a group
+  or a view places, may go to a replica of another partition — a row that
+  moves into or out of the partition, a group's members, and everything a
+  transaction not enlisted writes: an edit a user makes while the load goes
+  on travels as any other.
 - **`bulk::finish(&mut tx, load)`** closes it, once every transaction
   enlisted in it ended — it waits for one under way. Finishing it again is
   harmless; a load is never closed by the engine.
@@ -35,26 +41,32 @@ A **bulk load** writes one partition without a note per row:
   operator's panel shows.
 
 > **What happens:** enlisting sets `sync.bulk` for the transaction, naming
-> the load and the transaction itself, and the engine's triggers skip a row
-> whose partition is the load's before and after. A `sync.bulk` that names a
-> load unknown or finished, or another transaction — set by hand, or left on
-> the session — enlists in nothing: every write is noted, and PostgreSQL
-> warns once a transaction.
+> the load and the transaction itself, and takes the load's advisory lock
+> shared; the trigger of a table bound to its partition
+> (`sync.note_bound_row`) takes it too, and skips the row. A finish takes it
+> alone, so it waits for every transaction that wrote unnoted, and one after
+> it is not enlisted. A `sync.bulk` that names a load unknown or finished,
+> or another transaction — set by hand, or left on the session — or one in
+> a transaction that is not `READ COMMITTED`, enlists in nothing: every
+> write is noted, and PostgreSQL warns once a transaction.
 >
 > The first pass of the relay that sees the load finished provisions again
-> every replica of the partition it sends to: they have none of what the
-> load wrote, which has no notes. A replica made live while the load goes
-> on is provisioned when it arrives, and again then. One held stays held,
-> and is provisioned when you make it live; one suspended, when you resume
-> it. For now a replica that holds the load is provisioned from scratch as
-> well; a later release sends it, of what did not change since the load's
-> mark, only what names each row.
+> every replica of the partition it sends to — they have none of what the
+> load wrote, which has no notes — and every replica of another partition
+> that holds a row of a bound table now in the load's partition, which a
+> row of its own points at. A replica made live while the load goes on is
+> provisioned when it arrives, and again then. One held stays held, and is
+> provisioned when you make it live; one suspended, when you resume it. For
+> now a replica that holds the load is provisioned from scratch as well; a
+> later release sends it, of what did not change since the load's mark,
+> only what names each row. While a load is open, every change of its
+> partition after its mark is kept past the prune, for a replica you say
+> holds it later; one held already at an earlier mark keeps that one.
 >
-> The roles: the one that writes the load needs `SELECT` and `UPDATE` on
-> `sync.bulk_loads` (enlisting locks the load's row, so that a finish waits
-> for the transaction), and the one that writes `held_by` `INSERT` on
-> `sync.bulk_holders`; every role that writes a mirrored table needs
-> `SELECT` on `sync.bulk_loads`, which the triggers read.
+> The roles: every role that writes a mirrored table needs `SELECT` on
+> `sync.bulk_loads`, which the triggers read; the one that runs loads
+> `SELECT`, `INSERT` and `UPDATE` on it, `USAGE` on its sequence, `INSERT`
+> on `sync.bulk_holders`, and what a mark and a hold need.
 
 ## Changes nobody is owed
 

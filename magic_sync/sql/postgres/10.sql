@@ -2,10 +2,11 @@
 --
 -- A bulk load writes a partition wholesale — a seed, an import — without a
 -- note per row: a transaction enlisted in a load (`bulk::Load::enlist`)
--- notes nothing of a row that is in the load's partition before and after
+-- notes no insert or update of a row of a table bound to its partition
+-- (`sync.note_bound_row`) that is in the load's partition before and after
 -- the write. Who already has what the load wrote says so (`held_by`); every
--- other replica of the partition sent to is provisioned again once the
--- relay sees the load finished.
+-- other replica sent to that the load may have changed rows of is
+-- provisioned again once the relay sees the load finished.
 
 CREATE TABLE sync.bulk_loads (
     id           BIGSERIAL   PRIMARY KEY,
@@ -32,10 +33,12 @@ COMMENT ON COLUMN sync.bulk_loads.why IS
     'What the host said the load is, for an operator.';
 COMMENT ON COLUMN sync.bulk_loads.finished_at IS
     'When it was finished: no transaction is enlisted in it since, and none enlisted in it was '
-    'still running. NULL: open.';
+    'still running. NULL: open, and the notes of its partition written after its mark are '
+    'kept.';
 COMMENT ON COLUMN sync.bulk_loads.settled_at IS
-    'When the relay provisioned again the replicas of its partition sent to that do not hold '
-    'it, in a pass that saw it finished. NULL: not yet.';
+    'When the relay provisioned again the replicas sent to that may lack what it wrote — those '
+    'of its partition, and those of another holding a row of it — in a pass that saw it '
+    'finished. NULL: not yet.';
 
 CREATE TABLE sync.bulk_holders (
     load_id    BIGINT NOT NULL REFERENCES sync.bulk_loads (id) ON DELETE CASCADE,
@@ -48,40 +51,50 @@ COMMENT ON TABLE sync.bulk_holders IS
     'held at its mark when they were not live yet.';
 
 -- The partition of the open load this transaction is enlisted in, or NULL.
--- Enlisted: sync.bulk names the load and this transaction, as enlisting set
--- it, and the load is open. Any other value — a load unknown or finished, a
--- setting left by another transaction or written by hand — enlists in
--- nothing: every write is noted, and a warning says so, once a transaction.
+-- Enlisted: a READ COMMITTED transaction whose sync.bulk names the load and
+-- the transaction itself, as enlisting set it, while the load is open —
+-- read after taking the load's advisory lock shared, which a finish takes
+-- alone: a finish waits for every transaction that wrote unnoted, and one
+-- that comes after it is not enlisted. Any other value — a load unknown or
+-- finished, a setting left by another transaction or written by hand, a
+-- transaction of another isolation — enlists in nothing: every write is
+-- noted, and a warning says so, once a transaction.
 CREATE FUNCTION sync.bulk_partition() RETURNS UUID LANGUAGE plpgsql AS $$
 DECLARE
     v_bulk      TEXT := current_setting('sync.bulk', true);
+    v_load      BIGINT;
     v_partition UUID;
 BEGIN
     IF v_bulk IS NULL OR v_bulk = '' THEN
         RETURN NULL;
     END IF;
     IF v_bulk ~ '^[0-9]{1,18}/[0-9]{1,20}$'
-       AND split_part(v_bulk, '/', 2) = pg_current_xact_id()::TEXT THEN
+       AND split_part(v_bulk, '/', 2) = pg_current_xact_id()::TEXT
+       AND current_setting('transaction_isolation') = 'read committed' THEN
+        v_load := split_part(v_bulk, '/', 1)::BIGINT;
+        PERFORM pg_advisory_xact_lock_shared(1396853835, (v_load % 2147483647)::INTEGER);
         SELECT partition_id INTO v_partition FROM sync.bulk_loads
-         WHERE id = split_part(v_bulk, '/', 1)::BIGINT AND finished_at IS NULL;
+         WHERE id = v_load AND finished_at IS NULL;
         IF FOUND THEN
             RETURN v_partition;
         END IF;
     END IF;
     IF current_setting('sync.bulk_refused', true) IS DISTINCT FROM v_bulk THEN
         RAISE WARNING 'sync.bulk is %, which enlists this transaction in no open bulk load: its writes are noted', v_bulk
-            USING HINT = 'Enlist a transaction with bulk::Load::enlist, in it, while the load is open.';
+            USING HINT = 'Enlist a READ COMMITTED transaction with bulk::Load::enlist, in it, while the load is open.';
         PERFORM set_config('sync.bulk_refused', v_bulk, true);
     END IF;
     RETURN NULL;
 END;
 $$;
 
--- As in version 1, but a row in the partition of the load the transaction
--- is enlisted in, before and after the write, is not noted, nor what it
--- pointed at. A row of a table without the partition column, or that
--- crosses into or out of the partition, is noted as ever.
-CREATE OR REPLACE FUNCTION sync.note_row() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+-- `sync.note_row`, for a table whose rows go to no replica but those of
+-- their partition, or one that holds a row pointing at them (as
+-- `Engine::triggers` prints it): an insert or an update of a row in the
+-- partition of the load the transaction is enlisted in, before and after,
+-- is not noted. A delete, and a row that crosses into or out of the
+-- partition, are noted as ever. Same arguments.
+CREATE FUNCTION sync.note_bound_row() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE
     v_keys    INTEGER := TG_ARGV[2]::INTEGER;
     v_key     TEXT[]  := TG_ARGV[3:2 + v_keys];
@@ -99,6 +112,15 @@ DECLARE
     v_parts   INTEGER;
     v_bulk    UUID;
 BEGIN
+    -- Written by a bulk load, in its partition before and after.
+    IF TG_OP <> 'DELETE' AND TG_ARGV[1] <> '' THEN
+        v_bulk := sync.bulk_partition();
+        IF v_bulk IS NOT NULL
+           AND (TG_OP = 'INSERT' OR (to_jsonb(OLD) ->> TG_ARGV[1])::UUID = v_bulk)
+           AND (to_jsonb(NEW) ->> TG_ARGV[1])::UUID = v_bulk THEN
+            RETURN NULL;
+        END IF;
+    END IF;
     FOR i IN 1..v_refs LOOP
         v_at := v_at + 2 + TG_ARGV[v_at + 1]::INTEGER;
     END LOOP;
@@ -110,25 +132,12 @@ BEGIN
     END IF;
     IF TG_OP <> 'INSERT' THEN
         v_old := to_jsonb(OLD);
-        -- As text: a number written at another scale (1.0, 1.00) is equal
-        -- as jsonb, and reads otherwise on a replica.
         IF TG_OP = 'UPDATE' AND (v_old - v_owned)::text = (v_new - v_owned)::text THEN
             RETURN NULL;
         END IF;
         SELECT string_agg(v_old ->> k, '|' ORDER BY n) INTO v_old_key
           FROM unnest(v_key) WITH ORDINALITY AS a(k, n);
     END IF;
-    -- Written by a bulk load, in its partition before and after.
-    v_bulk := sync.bulk_partition();
-    IF v_bulk IS NOT NULL AND TG_ARGV[1] <> ''
-       AND (v_old IS NULL OR (v_old ->> TG_ARGV[1])::UUID = v_bulk)
-       AND (v_new IS NULL OR (v_new ->> TG_ARGV[1])::UUID = v_bulk) THEN
-        RETURN NULL;
-    END IF;
-    -- A row deleted, whose key changed, or that moved to another partition
-    -- is gone from where it was: noted there first — a plan that reads only
-    -- this note takes the row back before it sends it anywhere — and that
-    -- first note keeps what it pointed at.
     IF v_old_key IS NOT NULL AND (v_old_key IS DISTINCT FROM v_new_key OR (TG_ARGV[1] <> ''
        AND v_old ->> TG_ARGV[1] IS DISTINCT FROM v_new ->> TG_ARGV[1])) THEN
         INSERT INTO sync.notes (kind, relation, row_key, partition_id)
@@ -143,7 +152,6 @@ BEGIN
         RETURNING id INTO v_newest;
         v_note := coalesce(v_note, v_newest);
     END IF;
-    -- What the version before pointed at, with the note of its key.
     v_at := 4 + v_keys;
     FOR i IN 1..CASE WHEN v_old IS NULL THEN 0 ELSE v_refs END LOOP
         v_columns := TG_ARGV[v_at + 1]::INTEGER;
@@ -155,68 +163,6 @@ BEGIN
         END IF;
         v_at := v_at + 2 + v_columns;
     END LOOP;
-    RETURN NULL;
-END;
-$$;
-
--- As in version 1, but a group row in the partition of the load the
--- transaction is enlisted in, before and after the write, is not noted.
-CREATE OR REPLACE FUNCTION sync.note_group() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-DECLARE
-    v_bulk UUID := sync.bulk_partition();
-BEGIN
-    IF v_bulk IS NOT NULL AND TG_ARGV[3] <> ''
-       AND (TG_OP = 'INSERT' OR (to_jsonb(OLD) ->> TG_ARGV[3])::UUID = v_bulk)
-       AND (TG_OP = 'DELETE' OR (to_jsonb(NEW) ->> TG_ARGV[3])::UUID = v_bulk) THEN
-        RETURN NULL;
-    END IF;
-    INSERT INTO sync.notes (kind, relation, row_key, replica_id, partition_id, previous)
-    SELECT TG_ARGV[2], TG_ARGV[0], r ->> TG_ARGV[1],
-           CASE WHEN TG_ARGV[2] = 'assigned' THEN (r ->> TG_ARGV[1])::UUID END,
-           CASE WHEN TG_ARGV[3] = '' THEN NULL ELSE (r ->> TG_ARGV[3])::UUID END,
-           CASE WHEN TG_ARGV[2] = 'members' THEN r END
-      FROM (SELECT DISTINCT r
-              FROM unnest(ARRAY[
-                       CASE WHEN TG_OP = 'DELETE' THEN NULL ELSE to_jsonb(NEW) END,
-                       CASE WHEN TG_OP = 'INSERT' THEN NULL ELSE to_jsonb(OLD) END]) AS r
-             WHERE r IS NOT NULL) AS versions;
-    RETURN NULL;
-END;
-$$;
-
--- As in version 4, but the partition of the load the transaction is
--- enlisted in is not noted: every other partition the statement touched is,
--- and so a row moved into or out of the load's partition is noted on the
--- other side.
-CREATE OR REPLACE FUNCTION sync.note_reroute() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-DECLARE
-    v_read TEXT;
-    v_rows TEXT;
-    v_bulk UUID;
-BEGIN
-    IF TG_OP = 'TRUNCATE' THEN
-        INSERT INTO sync.notes (kind, relation) VALUES ('rerouted', TG_ARGV[0]);
-        RETURN NULL;
-    END IF;
-    IF TG_ARGV[1] <> '' THEN
-        v_bulk := sync.bulk_partition();
-    END IF;
-    SELECT CASE WHEN TG_ARGV[1] = '' THEN 'NULL::uuid' ELSE format('%I', TG_ARGV[1]) END
-           || ' AS sync_partition'
-           || coalesce(string_agg(format(', %I::text', c), '' ORDER BY n), '')
-      INTO v_read
-      FROM unnest(TG_ARGV[2:]) WITH ORDINALITY AS a(c, n);
-    v_rows := CASE TG_OP
-        WHEN 'INSERT' THEN format('SELECT %s FROM sync_new', v_read)
-        WHEN 'DELETE' THEN format('SELECT %s FROM sync_old', v_read)
-        ELSE format('(SELECT %1$s FROM sync_old EXCEPT ALL SELECT %1$s FROM sync_new) '
-                    'UNION ALL (SELECT %1$s FROM sync_new EXCEPT ALL SELECT %1$s FROM sync_old)',
-                    v_read)
-    END;
-    EXECUTE format('INSERT INTO sync.notes (kind, relation, partition_id) '
-                   'SELECT DISTINCT ''rerouted'', $1, r.sync_partition FROM (%s) AS r '
-                   'WHERE $2::uuid IS NULL OR r.sync_partition IS DISTINCT FROM $2', v_rows)
-        USING TG_ARGV[0], v_bulk;
     RETURN NULL;
 END;
 $$;
