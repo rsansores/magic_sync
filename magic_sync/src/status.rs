@@ -1154,9 +1154,12 @@ pub struct Listing {
 }
 
 // The engine's own words for what failed — a driver's error, a row's
-// refusal, a comparison's failure — name tables, columns and hosts a
-// stranger reading an answer should not see. A server that keeps them in
-// its log answers without them.
+// refusal, a comparison's failure, a panic a replica caught — name tables,
+// columns and hosts a stranger reading an answer should not see. A server
+// that keeps them in its log answers without them: every answer that can
+// hold them has `redacted()` — `Overview`, `Listing` (and `Health` and
+// `ReplicaOverview` within them) and `WishListing`. `States`, `Progress`,
+// `RowProgress`, `Loads` and `Retention` hold none.
 //
 // Every type an answer holds is taken apart field by field below, with no
 // `..`: a field added to any of them does not build until it is said here
@@ -1186,6 +1189,19 @@ impl Listing {
 impl Health {
     /// What the engine waits on, without its words for what failed: every
     /// `last_error` is `None`, every `reason` empty.
+    #[must_use]
+    pub fn redacted(self) -> Self {
+        self.redact()
+    }
+}
+
+impl WishListing {
+    /// The page without the words a replica's engine added to its own
+    /// reasons: a reason that is the engine's and carried a database's
+    /// error or a panic's message keeps the engine's part alone (`this
+    /// replica's database refuses it`, `its handler panicked`). Every other
+    /// reason — the engine's own sentences, and a handler's, which are the
+    /// host's words — stays as it is, as does the host's `note`.
     #[must_use]
     pub fn redacted(self) -> Self {
         self.redact()
@@ -1248,6 +1264,50 @@ impl Redact for Overview {
             replicas: replicas.redact(),
             tables: tables.redact(),
             baseline: baseline.redact(),
+        }
+    }
+}
+
+impl Redact for WishListing {
+    fn redact(self) -> Self {
+        let WishListing {
+            contract,
+            now,
+            state,
+            offset,
+            wishes,
+        } = self;
+        WishListing {
+            contract,
+            now,
+            state,
+            offset,
+            wishes: wishes.redact(),
+        }
+    }
+}
+
+impl Redact for WishEntry {
+    fn redact(self) -> Self {
+        let WishEntry {
+            replica,
+            table,
+            key,
+            state,
+            reason,
+            note,
+            wished_at,
+            answered_at,
+        } = self;
+        WishEntry {
+            replica,
+            table,
+            key,
+            state,
+            reason: reason.map(crate::wish::undetailed),
+            note,
+            wished_at,
+            answered_at,
         }
     }
 }
@@ -2193,7 +2253,9 @@ impl Engine {
     /// The wishes of the settings of `scope`'s replicas in `state` (every
     /// one, when `None`): the `page` of them asked for, those that need
     /// attention first — refused, superseded, waiting, pending, then the
-    /// ones carried out — each the latest wished first.
+    /// ones carried out — each the latest wished first. A reason may hold a
+    /// replica's database error or a panic's message:
+    /// [`WishListing::redacted`] answers without them.
     ///
     /// # Errors
     ///

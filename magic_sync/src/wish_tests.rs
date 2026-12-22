@@ -6,7 +6,7 @@ pub(super) use crate::conformance::Screen;
 use crate::envelope::{Key as WireKey, Table as WireTable, Up, Wish};
 use crate::model;
 use crate::row::Row as _;
-use crate::status::WishState;
+use crate::status::{WishListing, WishState};
 use crate::wish::{WishRow, TABLE};
 
 const SCREENS: &str = "
@@ -578,16 +578,20 @@ async fn a_replica_with_a_wish_unanswered_is_catching_up(pool: crate::DbPool) {
     );
     let held = held_wishes(&at_a);
     let noted = |note: &str| held.iter().find(|w| w.note == note).unwrap();
-    for (wish, outcome) in [
-        (noted("night"), "refused"),
-        (noted(""), "applied"),
-        (noted("module"), "waiting"),
-        (noted("stale"), "superseded"),
+    // The engine's reasons that carry a database's error or a panic's
+    // message, as a replica sends them, beside a handler's own.
+    let refused = "this replica's database refuses it: CHECK constraint failed: settings.value";
+    let panicked = "its handler panicked: the module is gone";
+    for (wish, outcome, why) in [
+        (noted("night"), "refused", refused),
+        (noted(""), "applied", "why"),
+        (noted("module"), "waiting", panicked),
+        (noted("stale"), "superseded", "why"),
     ] {
         crate::fixtures::file(
             &world.pool,
             &world.codecs,
-            &answer(wish, outcome, "why"),
+            &answer(wish, outcome, why),
             a,
             &(),
         )
@@ -632,6 +636,48 @@ async fn a_replica_with_a_wish_unanswered_is_catching_up(pool: crate::DbPool) {
         ]
     );
     assert_eq!(listing.wishes.total, 5);
+
+    // Redacted, the engine's reasons keep the engine's part alone; a
+    // handler's reason, the host's note and every other field stay.
+    let reasons = |listing: &WishListing| -> Vec<Option<String>> {
+        listing
+            .wishes
+            .first
+            .iter()
+            .map(|w| w.reason.clone())
+            .collect()
+    };
+    let redacted = listing.clone().redacted();
+    assert_eq!(
+        reasons(&listing),
+        [
+            Some(refused.to_owned()),
+            Some("why".to_owned()),
+            Some(panicked.to_owned()),
+            None,
+            Some("why".to_owned()),
+        ]
+    );
+    assert_eq!(
+        reasons(&redacted),
+        [
+            Some("this replica's database refuses it".to_owned()),
+            Some("why".to_owned()),
+            Some("its handler panicked".to_owned()),
+            None,
+            Some("why".to_owned()),
+        ]
+    );
+    let mut unredacted = serde_json::to_value(&redacted).unwrap();
+    for (entry, reason) in unredacted["wishes"]["first"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(reasons(&listing))
+    {
+        entry["reason"] = serde_json::to_value(reason).unwrap();
+    }
+    assert_eq!(unredacted, serde_json::to_value(&listing).unwrap());
     let only_b = world
         .engine
         .wishes(&mut conn, Scope::Replicas(&[b]), None, Page::new(0, 10))
@@ -1231,4 +1277,31 @@ async fn the_test_kit_reads_a_wish_and_answers_it_as_a_replica_does(pool: crate:
             .await
             .unwrap()
     );
+}
+
+/// Only the engine's own detailed reasons lose what follows them: the same
+/// words without the `: `, or within a handler's own reason, stay.
+#[test]
+fn a_redacted_reason_keeps_the_engines_part_and_every_other_whole() {
+    use crate::wish::undetailed;
+    for (said, kept) in [
+        (
+            "this replica's database refuses it: UNIQUE constraint failed: settings.id",
+            "this replica's database refuses it",
+        ),
+        (
+            "its handler panicked: at src/main.rs:3",
+            "its handler panicked",
+        ),
+        ("its handler panicked", "its handler panicked"),
+        ("its handler panicked twice", "its handler panicked twice"),
+        (
+            "the module said: its handler panicked: no",
+            "the module said: its handler panicked: no",
+        ),
+        ("its handler was cancelled", "its handler was cancelled"),
+        ("unreachable", "unreachable"),
+    ] {
+        assert_eq!(undetailed(said.to_owned()), kept, "{said}");
+    }
 }

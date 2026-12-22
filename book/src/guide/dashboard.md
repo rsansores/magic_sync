@@ -27,11 +27,17 @@ dashboard of the same version reads them — an answer of another contract
 version it refuses, saying so, rather than draw it wrong.
 
 The engine's words for what failed — a driver's error, why a row was
-refused, why comparing a replica's digests failed — name tables, columns
-and hosts. A server that keeps them in its log answers
-`overview.redacted()` and `listing.redacted()`: every `last_error` and
-`compare_failure` none and every `reason` empty, how many failed and when
-(`compare_failed_at`) kept.
+refused, why comparing a replica's digests failed, a replica's database
+refusing a wish or a handler panicking — name tables, columns and hosts. A
+server that keeps them in its log answers every answer that can hold them
+redacted: `overview.redacted()` and `listing.redacted()` — every
+`last_error` and `compare_failure` none and every `reason` empty, how many
+failed and when (`compare_failed_at`) kept — and `wishes.redacted()`, whose
+reasons keep the engine's part alone (`this replica's database refuses
+it`) and a handler's own reasons, which are yours, whole. The other
+answers (`states`, `progress`, `rows`, `loads`, `retention`) hold none. A
+replica's own `ReplicaStatus` keeps its words, for a screen on the
+replica.
 With the `utoipa` feature, every answer has its schema for your OpenAPI
 ([Set up a project](setup.md#what-a-host-may-add)).
 

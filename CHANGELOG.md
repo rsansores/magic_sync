@@ -19,7 +19,12 @@ Dashboard contract 2 (unchanged: descriptions only).
   `replica` (`ReplicaStatus`, `Receiving`, `Refused`, `SetAside`,
   `HeldWishes`, `Evicted`) (feature `utoipa`).
 - **Answers without the engine's words for what failed.** `redacted()` on
-  `Overview`, `Listing`, `Health` and `ReplicaOverview` sets every
+  every answer that can hold them. `WishListing::redacted` cuts the words a
+  replica's engine adds to its own reasons (a database's error, a panic's
+  message), keeping `this replica's database refuses it` or `its handler
+  panicked`, and keeps every other reason — a handler's own, the host's —
+  whole. `redacted()` on `Overview`, `Listing`, `Health` and
+  `ReplicaOverview` sets every
   `last_error` and `compare_failure` to `None` and every `reason` empty — a
   driver's error, a row's refusal or a failed comparison names tables,
   columns and hosts — and keeps how many failed, and when
@@ -27,8 +32,8 @@ Dashboard contract 2 (unchanged: descriptions only).
   its log. Each field of every type an answer holds is said to carry such
   words or not, with no field left unsaid: one added fails to build until
   it is.
-  API: `status::{Overview, Listing, Health, ReplicaOverview}::redacted`
-  (server).
+  API: `status::{Overview, Listing, Health, ReplicaOverview,
+  WishListing}::redacted` (server).
 - **A testkit** (feature `testkit`, either side). `testkit::messages` are
   the protocol's messages; `testkit::Replica` is a replica written from the
   protocol, in memory, that applies what it is sent and says what it holds

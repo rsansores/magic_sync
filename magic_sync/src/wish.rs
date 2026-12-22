@@ -30,6 +30,34 @@ pub(crate) const TABLE: &str = "sync_wishes";
 /// table may begin so.
 pub(crate) const RESERVED: &str = "sync_";
 
+/// The engine's own reasons a replica answers a wish with that it follows,
+/// after a `: `, with words that are not its own: the database's error, a
+/// panic's message. Those name tables, columns and the host's code, and a
+/// redacted answer keeps the engine's part alone.
+#[cfg(feature = "postgres")]
+pub(crate) const DETAILED: [&str; 2] = [REFUSED_BY_DATABASE, HANDLER_PANICKED];
+
+/// A replica's database refused the row a wish wanted.
+pub(crate) const REFUSED_BY_DATABASE: &str = "this replica's database refuses it";
+
+/// The handler that carries out a wish panicked.
+pub(crate) const HANDLER_PANICKED: &str = "its handler panicked";
+
+/// `reason` without what follows one of the engine's [`DETAILED`] reasons:
+/// every other reason — the engine's that carry no such words, and a
+/// handler's own, which are the host's — as it is.
+#[cfg(feature = "postgres")]
+pub(crate) fn undetailed(reason: String) -> String {
+    match DETAILED.iter().find(|engine| {
+        reason
+            .strip_prefix(**engine)
+            .is_some_and(|rest| rest.starts_with(": "))
+    }) {
+        Some(engine) => (*engine).to_owned(),
+        None => reason,
+    }
+}
+
 /// A row of `sync_wishes`. The server keeps the row a wish wants as the
 /// setting's table writes it as JSON, and builds the bytes that carry it
 /// when it sends it, with the codec of the day; a replica keeps those bytes.
@@ -656,7 +684,7 @@ pub use replica::*;
 
 #[cfg(feature = "sqlite")]
 mod replica {
-    use super::{WishRow, TABLE};
+    use super::{WishRow, HANDLER_PANICKED, REFUSED_BY_DATABASE, TABLE};
     use crate::row::{KeyPart, Setting};
     use crate::wire::Codec;
     use crate::{Conn, Error};
@@ -1101,8 +1129,8 @@ mod replica {
                         .map(|said| (*said).to_owned())
                         .or_else(|| panic.downcast_ref::<String>().cloned());
                     Outcome::Later(said.map_or_else(
-                        || "its handler panicked".to_owned(),
-                        |said| format!("its handler panicked: {said}"),
+                        || HANDLER_PANICKED.to_owned(),
+                        |said| format!("{HANDLER_PANICKED}: {said}"),
                     ))
                 }
                 Ok(Err(_)) => Outcome::Later("its handler was cancelled".to_owned()),
@@ -1155,7 +1183,7 @@ mod replica {
                     crate::row::savepoint(&mut tx).await?;
                     let written = crate::row::overwrite_except(&mut tx, vec![row], &[]).await;
                     if let Err(e) = crate::row::released(&mut tx, written).await? {
-                        let why = format!("this replica's database refuses it: {e}");
+                        let why = format!("{REFUSED_BY_DATABASE}: {e}");
                         let wrote = answer(&mut tx, wish, "refused", Some(&why)).await?;
                         tx.commit().await?;
                         return Ok(Offered {
