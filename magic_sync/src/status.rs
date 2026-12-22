@@ -582,12 +582,29 @@ pub struct UpTable {
     pub waits: bool,
 }
 
-impl UpTable {
-    /// The table as said, judged against `since`: rows written before it
-    /// wait.
-    fn judged(progress: UpProgress, since: Option<DateTime<Utc>>) -> Self {
-        let waits = progress.waits(since);
-        UpTable { progress, waits }
+impl Backlog {
+    /// What a replica said at `at` it holds unsent, each table judged as
+    /// the server judges it `now`: one whose rows were written longer than
+    /// `behind_after` ago waits. The one way a status and [`backlog_of`]
+    /// read a backlog.
+    fn judged(
+        tables: Vec<crate::filing::Said>,
+        at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        judging: &Judging,
+    ) -> Self {
+        let since = now.checked_sub_signed(judging.behind_after);
+        Backlog {
+            tables: tables
+                .into_iter()
+                .map(|t| {
+                    let progress = t.progress(at);
+                    let waits = progress.waits(since);
+                    UpTable { progress, waits }
+                })
+                .collect(),
+            at,
+        }
     }
 }
 
@@ -617,15 +634,7 @@ pub async fn backlog_of(conn: &mut Conn, replica: Uuid) -> Result<Option<Backlog
     let Some((Some(tables), Some(at), now)) = said else {
         return Ok(None);
     };
-    let since = now.checked_sub_signed(judging.behind_after);
-    Ok(Some(Backlog {
-        tables: tables
-            .0
-            .into_iter()
-            .map(|t| UpTable::judged(t.progress(at), since))
-            .collect(),
-        at,
-    }))
+    Ok(Some(Backlog::judged(tables.0, at, now, &judging)))
 }
 
 /// When the server last filed a row of one table from a replica: a table
@@ -1145,38 +1154,32 @@ pub struct Listing {
 }
 
 // The engine's own words for what failed — a driver's error, a row's
-// refusal — name tables, columns and hosts a stranger reading an answer
-// should not see. A server that keeps them in its log answers without them.
+// refusal, a comparison's failure — name tables, columns and hosts a
+// stranger reading an answer should not see. A server that keeps them in
+// its log answers without them.
+//
+// Every type an answer holds is taken apart field by field below, with no
+// `..`: a field added to any of them does not build until it is said here
+// whether it carries such words. The names of tables, keys, audiences and
+// versions are the answer's own, not the engine's words, and stay.
 
 impl Overview {
     /// The answer without the engine's words for what failed: every
-    /// `last_error` is `None`, every `reason` empty. How many failed, and
-    /// when, stay.
+    /// `last_error` and `compare_failure` is `None`, every `reason` empty.
+    /// How many failed, and when, stay.
     #[must_use]
-    pub fn redacted(mut self) -> Self {
-        self.health = self.health.redacted();
-        self.replicas.first = self
-            .replicas
-            .first
-            .into_iter()
-            .map(ReplicaOverview::redacted)
-            .collect();
-        self
+    pub fn redacted(self) -> Self {
+        self.redact()
     }
 }
 
 impl Listing {
     /// The page without the engine's words for what failed: each replica's
-    /// `last_error` is `None`.
+    /// `last_error` and `compare_failure` are `None`. How many failed, and
+    /// when, stay.
     #[must_use]
-    pub fn redacted(mut self) -> Self {
-        self.replicas.first = self
-            .replicas
-            .first
-            .into_iter()
-            .map(ReplicaOverview::redacted)
-            .collect();
-        self
+    pub fn redacted(self) -> Self {
+        self.redact()
     }
 }
 
@@ -1184,30 +1187,446 @@ impl Health {
     /// What the engine waits on, without its words for what failed: every
     /// `last_error` is `None`, every `reason` empty.
     #[must_use]
-    pub fn redacted(mut self) -> Self {
-        for parked in &mut self.parked.first {
-            parked.last_error = None;
-        }
-        for quarantined in &mut self.quarantine.first {
-            quarantined.reason = String::new();
-        }
-        for unfiled in &mut self.inbox.first {
-            unfiled.reason = String::new();
-        }
-        for failing in &mut self.failing.first {
-            failing.last_error = None;
-        }
-        self
+    pub fn redacted(self) -> Self {
+        self.redact()
     }
 }
 
 impl ReplicaOverview {
     /// The replica without the engine's words for what failed:
-    /// `last_error` is `None`.
+    /// `last_error` and `compare_failure` are `None`; `compare_failed_at`
+    /// stays.
     #[must_use]
-    pub fn redacted(mut self) -> Self {
-        self.last_error = None;
-        self
+    pub fn redacted(self) -> Self {
+        self.redact()
+    }
+}
+
+/// A part of an answer, without the engine's words for what failed.
+trait Redact {
+    fn redact(self) -> Self;
+}
+
+impl<T: Redact> Redact for Vec<T> {
+    fn redact(self) -> Self {
+        self.into_iter().map(Redact::redact).collect()
+    }
+}
+
+impl<T: Redact> Redact for Option<T> {
+    fn redact(self) -> Self {
+        self.map(Redact::redact)
+    }
+}
+
+impl<T: Redact> Redact for Listed<T> {
+    fn redact(self) -> Self {
+        let Listed { total, first } = self;
+        Listed {
+            total,
+            first: first.redact(),
+        }
+    }
+}
+
+impl Redact for Overview {
+    fn redact(self) -> Self {
+        let Overview {
+            contract,
+            now,
+            health,
+            states,
+            replicas,
+            tables,
+            baseline,
+        } = self;
+        Overview {
+            contract,
+            now,
+            health: health.redact(),
+            states: states.redact(),
+            replicas: replicas.redact(),
+            tables: tables.redact(),
+            baseline: baseline.redact(),
+        }
+    }
+}
+
+impl Redact for Listing {
+    fn redact(self) -> Self {
+        let Listing {
+            contract,
+            now,
+            state,
+            offset,
+            replicas,
+        } = self;
+        Listing {
+            contract,
+            now,
+            state,
+            offset,
+            replicas: replicas.redact(),
+        }
+    }
+}
+
+impl Redact for Health {
+    fn redact(self) -> Self {
+        let Health {
+            healthy,
+            pending,
+            oldest,
+            parked,
+            quarantine,
+            inbox,
+            failing,
+            silent,
+        } = self;
+        Health {
+            healthy,
+            pending,
+            oldest,
+            parked: parked.redact(),
+            quarantine: quarantine.redact(),
+            inbox: inbox.redact(),
+            failing: failing.redact(),
+            silent: silent.redact(),
+        }
+    }
+}
+
+impl Redact for ReplicaOverview {
+    fn redact(self) -> Self {
+        let ReplicaOverview {
+            replica,
+            audience,
+            state,
+            lifecycle,
+            lifecycle_since,
+            marked_at,
+            pending,
+            owed,
+            parked,
+            unconfirmed,
+            quarantined,
+            unfiled,
+            awaiting_fix,
+            failures,
+            last_error: _,
+            retry_at,
+            sent_at,
+            applied_at,
+            waiting_since,
+            last_heard_at,
+            compare_failure: _,
+            compare_failed_at,
+            digests_dropped,
+            digests_dropped_at,
+            backlog,
+            filed,
+            wishes,
+            lagging,
+        } = self;
+        ReplicaOverview {
+            replica,
+            audience,
+            state,
+            lifecycle,
+            lifecycle_since,
+            marked_at,
+            pending,
+            owed,
+            parked,
+            unconfirmed,
+            quarantined,
+            unfiled,
+            awaiting_fix,
+            failures,
+            last_error: None,
+            retry_at,
+            sent_at,
+            applied_at,
+            waiting_since,
+            last_heard_at,
+            compare_failure: None,
+            compare_failed_at,
+            digests_dropped,
+            digests_dropped_at,
+            backlog: backlog.redact(),
+            filed: filed.redact(),
+            wishes: wishes.redact(),
+            lagging: lagging.redact(),
+        }
+    }
+}
+
+impl Redact for Parked {
+    fn redact(self) -> Self {
+        let Parked {
+            id,
+            kind,
+            table,
+            key,
+            replica,
+            attempts,
+            last_error: _,
+            parked_at,
+        } = self;
+        Parked {
+            id,
+            kind,
+            table,
+            key,
+            replica,
+            attempts,
+            last_error: None,
+            parked_at,
+        }
+    }
+}
+
+impl Redact for Quarantined {
+    fn redact(self) -> Self {
+        let Quarantined {
+            replica,
+            table,
+            key,
+            reason: _,
+            first_at,
+            last_at,
+            attempts,
+        } = self;
+        Quarantined {
+            replica,
+            table,
+            key,
+            reason: String::new(),
+            first_at,
+            last_at,
+            attempts,
+        }
+    }
+}
+
+impl Redact for Unfiled {
+    fn redact(self) -> Self {
+        let Unfiled {
+            id,
+            replica,
+            table,
+            reason: _,
+            first_at,
+            last_at,
+            attempts,
+        } = self;
+        Unfiled {
+            id,
+            replica,
+            table,
+            reason: String::new(),
+            first_at,
+            last_at,
+            attempts,
+        }
+    }
+}
+
+impl Redact for Failing {
+    fn redact(self) -> Self {
+        let Failing {
+            replica,
+            failures,
+            last_error: _,
+            retry_at,
+        } = self;
+        Failing {
+            replica,
+            failures,
+            last_error: None,
+            retry_at,
+        }
+    }
+}
+
+impl Redact for Silent {
+    fn redact(self) -> Self {
+        let Silent {
+            replica,
+            last_heard_at,
+        } = self;
+        Silent {
+            replica,
+            last_heard_at,
+        }
+    }
+}
+
+impl Redact for ReplicaCounts {
+    fn redact(self) -> Self {
+        let ReplicaCounts {
+            awaiting_fix,
+            unreachable,
+            silent,
+            catching_up,
+            synced,
+        } = self;
+        ReplicaCounts {
+            awaiting_fix,
+            unreachable,
+            silent,
+            catching_up,
+            synced,
+        }
+    }
+}
+
+impl Redact for TableOverview {
+    fn redact(self) -> Self {
+        let TableOverview {
+            table,
+            audience,
+            synced,
+            pending,
+            parked,
+            in_flight,
+            quarantined,
+            unfiled,
+            replicas,
+        } = self;
+        TableOverview {
+            table,
+            audience,
+            synced,
+            pending,
+            parked,
+            in_flight,
+            quarantined,
+            unfiled,
+            replicas,
+        }
+    }
+}
+
+impl Redact for Baseline {
+    fn redact(self) -> Self {
+        let Baseline {
+            done,
+            hashed,
+            missing,
+            never,
+            finishes_at,
+        } = self;
+        Baseline {
+            done,
+            hashed,
+            missing,
+            never: never.redact(),
+            finishes_at,
+        }
+    }
+}
+
+impl Redact for Unhashable {
+    fn redact(self) -> Self {
+        let Unhashable {
+            no_audience,
+            unparsable_key,
+            gone,
+            stale,
+        } = self;
+        Unhashable {
+            no_audience,
+            unparsable_key,
+            gone,
+            stale,
+        }
+    }
+}
+
+impl Redact for Backlog {
+    fn redact(self) -> Self {
+        let Backlog { tables, at } = self;
+        Backlog {
+            tables: tables.redact(),
+            at,
+        }
+    }
+}
+
+impl Redact for UpTable {
+    fn redact(self) -> Self {
+        let UpTable { progress, waits } = self;
+        UpTable {
+            progress: progress.redact(),
+            waits,
+        }
+    }
+}
+
+impl Redact for UpProgress {
+    fn redact(self) -> Self {
+        let UpProgress {
+            table,
+            unsent,
+            unfiled,
+            set_aside,
+            oldest_at,
+        } = self;
+        UpProgress {
+            table,
+            unsent,
+            unfiled,
+            set_aside,
+            oldest_at,
+        }
+    }
+}
+
+impl Redact for TableFiled {
+    fn redact(self) -> Self {
+        let TableFiled {
+            table,
+            last_filed_at,
+        } = self;
+        TableFiled {
+            table,
+            last_filed_at,
+        }
+    }
+}
+
+impl Redact for WishCounts {
+    fn redact(self) -> Self {
+        let WishCounts {
+            pending,
+            waiting,
+            refused,
+            superseded,
+        } = self;
+        WishCounts {
+            pending,
+            waiting,
+            refused,
+            superseded,
+        }
+    }
+}
+
+impl Redact for TableLagging {
+    fn redact(self) -> Self {
+        let TableLagging {
+            table,
+            declared,
+            said,
+            lagged,
+        } = self;
+        TableLagging {
+            table,
+            declared,
+            said,
+            lagged,
+        }
     }
 }
 
@@ -2221,15 +2640,10 @@ impl Engine {
             .map(|r| {
                 let notes = concern.of(scoped, r.replica);
                 let failures = r.failures.unwrap_or(0);
-                let since = now.checked_sub_signed(judging.behind_after);
-                let backlog = r.backlog.zip(r.backlog_at).map(|(tables, at)| Backlog {
-                    tables: tables
-                        .0
-                        .into_iter()
-                        .map(|t| UpTable::judged(t.progress(at), since))
-                        .collect(),
-                    at,
-                });
+                let backlog = r
+                    .backlog
+                    .zip(r.backlog_at)
+                    .map(|(tables, at)| Backlog::judged(tables.0, at, now, &judging));
                 let behind = backlog
                     .as_ref()
                     .is_some_and(|b| b.tables.iter().any(|t| t.waits));
@@ -2669,7 +3083,3 @@ pub(crate) mod tests {
         }
     }
 }
-
-#[cfg(all(test, feature = "utoipa"))]
-#[path = "schema_tests.rs"]
-mod schema_tests;

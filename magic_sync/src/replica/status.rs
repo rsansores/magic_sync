@@ -16,10 +16,18 @@ use uuid::Uuid;
 /// Everything a replica records about how its sync stands. Read it with
 /// [`status`]; judge it with [`ReplicaStatus::standing`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "utoipa",
+    schema(
+        description = "Everything a replica records about how its sync stands, read from its own database alone."
+    )
+)]
 #[non_exhaustive]
 pub struct ReplicaStatus {
     /// Which replica this is; `None` until it first runs knowing, and
     /// nothing goes up until then.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub replica: Option<Uuid>,
     /// What it wrote that has not reached the server, per table with
     /// something on its way.
@@ -27,17 +35,22 @@ pub struct ReplicaStatus {
     /// When the transport first took the oldest upload the server has not
     /// filed: a resend does not move it, so it is how long the server has
     /// kept the replica waiting.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub unfiled_since: Option<DateTime<Utc>>,
     /// When the transport last took a message of the replica's, on any
     /// lane.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub spoken_at: Option<DateTime<Utc>>,
     /// When the replica last received a message from the server it could
     /// read, whatever it said. A server with nothing to send sends nothing,
     /// so a time long past is no fault by itself.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub heard_at: Option<DateTime<Utc>>,
     /// When it last applied rows the server sent, or the end of a snapshot.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub applied_at: Option<DateTime<Utc>>,
     /// When the server last said it filed an upload of the replica's.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub filed_at: Option<DateTime<Utc>>,
     /// Where it stands in what the server sends it.
     pub receiving: Receiving,
@@ -56,13 +69,14 @@ pub struct ReplicaStatus {
     pub wishes: Vec<HeldWishes>,
     /// What the replica forgot of its own history, per table its evictions
     /// swept: rows the server filed, rows it had not (lost), and rows over
-    /// a cap its policy keeps ([`Evictions`](super::Evictions)). The rows
+    /// a cap its policy keeps (its `Evictions`). The rows
     /// forgotten are in no count of `up`.
     pub evicted: Vec<super::Evicted>,
 }
 
 /// Where a replica stands in what the server sends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Receiving {
@@ -79,6 +93,7 @@ pub enum Receiving {
 
 /// Rows of one table the replica could not take.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct Refused {
     /// The table.
@@ -96,6 +111,7 @@ pub struct Refused {
 /// Rows of one table the replica wrote that wait for a build that can send
 /// them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct SetAside {
     /// The table.
@@ -108,6 +124,7 @@ pub struct SetAside {
 
 /// The wishes of one table's settings that stand at one answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct HeldWishes {
     /// The settings' table.
@@ -117,6 +134,7 @@ pub struct HeldWishes {
     /// How many.
     pub rows: i64,
     /// Why, as the latest of their answers that gives a reason says.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub reason: Option<String>,
 }
 

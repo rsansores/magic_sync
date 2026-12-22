@@ -2,6 +2,11 @@
 //! without naming its tables: the declarations an earlier build left, the
 //! digests waiting to be compared, the backlog a replica said, the wishes
 //! and their answers, and the tables a role is granted on.
+//!
+//! **For tests only.** What sets the state writes it behind the engine's
+//! back: on a live server, `declare_as` makes the next deploy think a
+//! mapping changed or did not, `answer_wish` settles a wish no replica
+//! carried out, and `says_backlog` hides what a replica holds unsent.
 
 use super::messages;
 use crate::status::WishState;

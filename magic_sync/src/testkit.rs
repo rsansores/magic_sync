@@ -23,6 +23,17 @@
 //! filed, writes made as the engine applies or forgets, the last sweep and
 //! the schema's version.
 //!
+//! **For tests only.** What sets the engine's state writes it behind the
+//! engine's back: on a live database it loses writes, hides them, or makes
+//! the engine read a past it never had (`local` names how). Enable the
+//! `testkit` feature under `[dev-dependencies]` only, never in a build that
+//! ships.
+//!
+//! The [`messages`] are the protocol's own structs, not marked
+//! non-exhaustive: a field the protocol adds breaks a struct literal that
+//! names every field, in any release. Build them with
+//! `..Default::default()`.
+//!
 //! ```
 //! # #[cfg(feature = "postgres")]
 //! # async fn shop(server: &magic_sync::run::server::Server<magic_sync::run::server::Anyone, magic_sync::testkit::Capture>, capture: &magic_sync::testkit::Capture) -> Result<(), magic_sync::Error> {

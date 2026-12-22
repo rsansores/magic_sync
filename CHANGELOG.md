@@ -13,13 +13,20 @@ Dashboard contract 2 (unchanged: descriptions only).
   as they are, with every type and field described and every field
   required — an absent value is `null`, never left out. A test holds the
   answers the dashboard's fixtures are made of to the schemas.
+  A replica's own `ReplicaStatus` and `Evicted`, with every type they
+  hold, derive it too, for a host that serves a replica's status.
   API: `ToSchema` on the answers of `status`, `lifecycle`, `bulk` and
-  `replica` (feature `utoipa`).
+  `replica` (`ReplicaStatus`, `Receiving`, `Refused`, `SetAside`,
+  `HeldWishes`, `Evicted`) (feature `utoipa`).
 - **Answers without the engine's words for what failed.** `redacted()` on
   `Overview`, `Listing`, `Health` and `ReplicaOverview` sets every
-  `last_error` to `None` and every `reason` empty — a driver's error or a
-  row's refusal names tables, columns and hosts — and keeps how many
-  failed, and when: for a server that keeps those words in its log.
+  `last_error` and `compare_failure` to `None` and every `reason` empty — a
+  driver's error, a row's refusal or a failed comparison names tables,
+  columns and hosts — and keeps how many failed, and when
+  (`compare_failed_at` included): for a server that keeps those words in
+  its log. Each field of every type an answer holds is said to carry such
+  words or not, with no field left unsaid: one added fails to build until
+  it is.
   API: `status::{Overview, Listing, Health, ReplicaOverview}::redacted`
   (server).
 - **A testkit** (feature `testkit`, either side). `testkit::messages` are
@@ -41,7 +48,11 @@ Dashboard contract 2 (unchanged: descriptions only).
   `filed`), writes made as the engine applies or forgets them (`applying`,
   `forgetting`), the last sweep (`swept_at`) and the schema a build left
   (`schema_version`, `claim_schema_version`). The engine's own tests
-  hold it to the protocol's golden messages. It builds with `postgres` —
+  hold it to the protocol's golden messages. For tests only: what sets the
+  engine's state loses or hides writes on a live database — enable it under
+  `[dev-dependencies]`. `testkit::messages` are the protocol's structs, not
+  non-exhaustive: a field the protocol adds breaks a literal naming every
+  field (`..Default::default()` does not break). It builds with `postgres` —
   a server's tests need no replica's build. `Codec::declared_version` is
   the version of its mapping a codec declares, for a test replica to say
   what its audience declares.
@@ -64,7 +75,8 @@ Dashboard contract 2 (unchanged: descriptions only).
   host's server counted them over every replica. A tile and a cluster carry
   a host's `payload`, and `clustersFrom` makes clusters of places the host's
   server placed, in its order. Every function option takes a getter, as
-  before: `translate: () => t`.
+  before: `translate: () => t`; `translate` and `standings` refuse a bare
+  value where it is written, and take a getter or a ref.
   Dashboard API: `translate`, `formats`, `standings`, `counts` options;
   `Formats`, `Standings`, `Placed`, `clustersFrom`; `payload` on `Tile`,
   `Cluster` and `tilesOf`'s options.

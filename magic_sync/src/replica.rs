@@ -1654,19 +1654,9 @@ async fn deleted<P: Sync + 'static>(
         return Ok(HashSet::new());
     }
     let keys: Vec<Key> = keys.iter().flatten().cloned().collect();
-    let noted: HashSet<String> = sqlx::query_scalar(
-        "SELECT row_key FROM sync_notes WHERE relation = $1 \
-           AND row_key IN (SELECT value FROM json_each($2))",
-    )
-    .bind(codec.table.name)
-    .bind(json(&keys.iter().map(key_text).collect::<Vec<_>>()))
-    .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .collect();
-    let noted: Vec<Key> = keys
+    let noted: Vec<Key> = noted(conn, codec.table.name, &keys)
+        .await?
         .into_iter()
-        .filter(|key| noted.contains(&key_text(key)))
         .collect();
     let held: HashSet<Key> = codec.present(conn, &noted).await?.into_iter().collect();
     Ok(noted
@@ -2442,12 +2432,19 @@ pub async fn oldest_waiting(
 /// [`Error::Database`] when the database fails.
 #[cfg(feature = "sqlite")]
 pub async fn unfiled<R: crate::Row>(conn: &mut Conn, keys: &[Key]) -> Result<HashSet<Key>, Error> {
+    noted(conn, R::TABLE, keys).await
+}
+
+/// The rows of `keys`, of `table`, the replica keeps a note of: written or
+/// deleted here and not yet filed by the server.
+#[cfg(feature = "sqlite")]
+async fn noted(conn: &mut Conn, table: &str, keys: &[Key]) -> Result<HashSet<Key>, Error> {
     let texts: Vec<String> = keys.iter().map(key_text).collect();
     let noted: HashSet<String> = sqlx::query_scalar(
         "SELECT row_key FROM sync_notes WHERE relation = $1 \
            AND row_key IN (SELECT value FROM json_each($2))",
     )
-    .bind(R::TABLE)
+    .bind(table)
     .bind(json(&texts))
     .fetch_all(&mut *conn)
     .await?

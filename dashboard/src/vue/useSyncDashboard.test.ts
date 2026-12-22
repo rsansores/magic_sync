@@ -1,4 +1,4 @@
-import { effectScope } from 'vue'
+import { effectScope, ref } from 'vue'
 import { describe, expect, it } from 'vitest'
 import overview from '../core/contract/fixtures/overview.js'
 import states from '../core/contract/fixtures/states.js'
@@ -36,15 +36,13 @@ const awaitingFix: Standing = { state: 'awaiting_fix', tone: 'attention', label:
 describe('standings the host’s server judged', () => {
   it('place a replica where the server says, and the rest where the engine says', () => {
     const engine = dashboard({})
-    const judged = dashboard({ standings: { [id(4)]: offline } })
+    const judged = dashboard({ standings: () => ({ [id(4)]: offline }) })
     const tile = (tiles: typeof engine.tiles, n: number) => tiles.find((t) => t.replica === id(n))!.standing
     expect(tile(judged.tiles, 4)).toEqual(offline)
     expect(tile(engine.tiles, 4)).not.toEqual(offline)
     for (const n of [1, 2, 5, 6]) expect(tile(judged.tiles, n)).toEqual(tile(engine.tiles, n))
   })
 
-  // A function option is passed as a getter of it, as every one here: a
-  // bare function would be read as the getter.
   it('are asked of a function too, which may answer nothing', () => {
     const asked: string[] = []
     const judged = dashboard({
@@ -60,7 +58,7 @@ describe('standings the host’s server judged', () => {
 
   it('come ahead of the host’s own combination of the engine’s state', () => {
     const judged = dashboard({
-      standings: { [id(4)]: offline },
+      standings: () => ({ [id(4)]: offline }),
       combine: () => (): Standing => ({ state: 'combined', tone: 'moving', label: 'Combined' }),
     })
     expect(judged.tiles.find((t) => t.replica === id(4))!.standing).toEqual(offline)
@@ -119,5 +117,17 @@ describe('the host’s translator and formatters', () => {
     const places = inScope(() => useRowPlaces({ places: rows[0]!, translate: () => translate }).rows.value)
     expect(places.length).toBeGreaterThan(0)
     expect(places.every((p) => p.label.startsWith('«'))).toBe(true)
+  })
+
+  it('are refused bare, which would be called as a getter', () => {
+    const bare: SyncDashboardOptions = {
+      overview,
+      // @ts-expect-error A translator is passed as a getter or a ref.
+      translate,
+      // @ts-expect-error Standings are passed as a getter or a ref.
+      standings: (): Standing | null => null,
+    }
+    const reffed: SyncDashboardOptions = { overview, translate: ref(translate), standings: ref({}) }
+    expect([bare, reffed]).toHaveLength(2)
   })
 })

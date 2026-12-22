@@ -24,8 +24,10 @@ sqlite = ["sqlx/sqlite"]
 utoipa = ["dep:utoipa"]
 # What a host's tests drive the engine with: the protocol's messages, a
 # replica that speaks the protocol in memory, the uploads a replica sends
-# and, on the server, a transport that keeps what it is handed. Builds with
-# either side.
+# and, on the server, a transport that keeps what it is handed, and what
+# reads and sets the engine's own state. Builds with either side. For tests
+# only: what it sets loses or hides writes on a live database. Enable it
+# under [dev-dependencies], never in a build that ships.
 testkit = ["dep:rand"]
 
 [dependencies]

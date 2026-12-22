@@ -3,6 +3,7 @@
 // ready-made list over it.
 
 import { computed, toValue, type MaybeRefOrGetter } from 'vue'
+import type { RefOrGetter } from './options.js'
 import type { WishEntry, WishListing } from '../core/contract/types.js'
 import { nameOf } from '../core/derive.js'
 import { describeWish, mismatchOf } from '../core/describe.js'
@@ -22,8 +23,8 @@ export interface WishesOptions {
   messages?: MaybeRefOrGetter<Messages | undefined>
   /** The host's translator, saying every message in place of the
    * dashboard's own: given its keys and their parameters, raw. A getter of
-   * it (`() => t`): a bare function is read as one. */
-  translate?: MaybeRefOrGetter<Translate | undefined>
+   * it (`() => t`), or a ref: a bare function is refused. */
+  translate?: RefOrGetter<Translate>
 }
 
 export function useWishes(options: WishesOptions) {

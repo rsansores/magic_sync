@@ -7,6 +7,7 @@
 // own handlers, behind its own auth) and passes them in.
 
 import { computed, toValue, type MaybeRefOrGetter } from 'vue'
+import type { RefOrGetter } from './options.js'
 import type { Listing, Overview, Progress, ReplicaState, States } from '../core/contract/types.js'
 import {
   bannerOf,
@@ -69,8 +70,8 @@ export interface SyncDashboardOptions {
   /** The host's translator, saying every message in place of the
    * dashboard's own: given its keys and their parameters, raw — a count as
    * a number, for the host to write and pick the plural of. A getter of it
-   * (`() => t`), as of every function here: a bare function is read as one. */
-  translate?: MaybeRefOrGetter<Translate | undefined>
+   * (`() => t`), or a ref: a bare function is refused. */
+  translate?: RefOrGetter<Translate>
   /** The host's ways of saying a time, in place of the dashboard's `Intl`. */
   formats?: MaybeRefOrGetter<Formats | undefined>
   /** How long a replica may leave what it was sent unconfirmed before it is
@@ -101,8 +102,9 @@ export interface SyncDashboardOptions {
   /** Where each replica stands, as the host's server judged it — weighing
    * what only it knows, over every replica, not the page's — ahead of
    * `combine` and the engine's state. A replica it does not answer for
-   * stands where those say. A function is passed as a getter of it. */
-  standings?: MaybeRefOrGetter<Standings | undefined>
+   * stands where those say. A getter of them, or a ref: a bare function is
+   * refused. */
+  standings?: RefOrGetter<Standings>
   /** How many replicas stand in each state, as the host's server counted
    * them over every replica: the counters, in place of what the page can
    * count. */

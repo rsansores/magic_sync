@@ -27,9 +27,11 @@ dashboard of the same version reads them — an answer of another contract
 version it refuses, saying so, rather than draw it wrong.
 
 The engine's words for what failed — a driver's error, why a row was
-refused — name tables, columns and hosts. A server that keeps them in its
-log answers `overview.redacted()` and `listing.redacted()`: every
-`last_error` none and every `reason` empty, how many failed and when kept.
+refused, why comparing a replica's digests failed — name tables, columns
+and hosts. A server that keeps them in its log answers
+`overview.redacted()` and `listing.redacted()`: every `last_error` and
+`compare_failure` none and every `reason` empty, how many failed and when
+(`compare_failed_at`) kept.
 With the `utoipa` feature, every answer has its schema for your OpenAPI
 ([Set up a project](setup.md#what-a-host-may-add)).
 

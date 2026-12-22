@@ -3,6 +3,7 @@
 // listing. `RowPlaces` is the ready-made list over it.
 
 import { computed, toValue, type MaybeRefOrGetter } from 'vue'
+import type { RefOrGetter } from './options.js'
 import type { RowProgress } from '../core/contract/types.js'
 import { nameOf } from '../core/derive.js'
 import { describePlace, mismatchOf } from '../core/describe.js'
@@ -20,8 +21,8 @@ export interface RowPlacesOptions {
   messages?: MaybeRefOrGetter<Messages | undefined>
   /** The host's translator, saying every message in place of the
    * dashboard's own: given its keys and their parameters, raw. A getter of
-   * it (`() => t`): a bare function is read as one. */
-  translate?: MaybeRefOrGetter<Translate | undefined>
+   * it (`() => t`), or a ref: a bare function is refused. */
+  translate?: RefOrGetter<Translate>
 }
 
 export function useRowPlaces(options: RowPlacesOptions) {

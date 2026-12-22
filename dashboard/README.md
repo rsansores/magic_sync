@@ -203,8 +203,8 @@ no copy of it. A
 — is what your design system colours a state by.
 
 A server that judges its replicas itself passes its judgement as it is:
-`standings`, where each replica stands (`{ [replica]: { state, tone, label
-} }`, or a getter of a function answering one), ahead of `combine` and the
+`standings`, where each replica stands (a getter of `{ [replica]: { state,
+tone, label } }`, or of a function answering one), ahead of `combine` and the
 engine — a replica it does not answer for stands where those say — and
 `counts`, the counters it counted over every replica (`[{ state, tone,
 label, n }]`), in place of what the page can count. A server that places
@@ -215,6 +215,8 @@ cluster carry a `payload` of yours: whether a person may open it, say.
 
 A function you pass a composable is passed as a getter of it (`translate:
 () => t`), as every option is: a bare function would be read as the getter.
+`translate` and `standings` take only a getter or a ref, and refuse a bare
+function where it is written.
 
 `useSyncDashboard` keeps the server's time moving while it is called in a
 component's `setup` or an effect scope; called anywhere else it has nothing to

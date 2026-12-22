@@ -1,12 +1,12 @@
 //! The schemas of the answers (feature `utoipa`) held to what a stranger
 //! reading a host's OpenAPI document is owed — every type and property
 //! described, in words and not in code — and to what the engine answers:
-//! each fixture the dashboard reads validates against its schema, every
-//! property it has is declared, and every property declared is required,
-//! since every answer carries each of its fields, `null` where it has none.
+//! each answer validates against its schema, every property it has is
+//! declared, and every property declared is required, since every answer
+//! carries each of its fields, `null` where it has none. The server's
+//! answers are held to the dashboard's fixtures, a replica's status to one
+//! of each of its parts.
 
-use super::*;
-use crate::bulk::{BulkLoad, Loads};
 use serde_json::{Map, Value};
 use utoipa::openapi::{schema::Schema, RefOr};
 use utoipa::ToSchema;
@@ -18,21 +18,33 @@ fn schemas() -> Map<String, Value> {
         all.push((T::name().into_owned(), T::schema()));
         T::schemas(all);
     }
-    add::<Overview>(&mut all);
-    add::<Listing>(&mut all);
-    add::<States>(&mut all);
-    add::<Progress>(&mut all);
-    add::<RowProgress>(&mut all);
-    add::<WishListing>(&mut all);
-    add::<Loads>(&mut all);
-    add::<BulkLoad>(&mut all);
-    add::<Retention>(&mut all);
-    add::<Health>(&mut all);
-    add::<Baseline>(&mut all);
-    // A list's entries are inlined in it; a host that answers one alone
-    // names it.
-    add::<ReplicaOverview>(&mut all);
-    add::<WishEntry>(&mut all);
+    #[cfg(feature = "postgres")]
+    {
+        use crate::bulk::{BulkLoad, Loads};
+        use crate::status::*;
+        add::<Overview>(&mut all);
+        add::<Listing>(&mut all);
+        add::<States>(&mut all);
+        add::<Progress>(&mut all);
+        add::<RowProgress>(&mut all);
+        add::<WishListing>(&mut all);
+        add::<Loads>(&mut all);
+        add::<BulkLoad>(&mut all);
+        add::<Retention>(&mut all);
+        add::<Health>(&mut all);
+        add::<Baseline>(&mut all);
+        // A list's entries are inlined in it; a host that answers one alone
+        // names it.
+        add::<ReplicaOverview>(&mut all);
+        add::<WishEntry>(&mut all);
+    }
+    #[cfg(feature = "sqlite")]
+    {
+        use crate::replica::{Evicted, ReplicaStatus};
+        add::<ReplicaStatus>(&mut all);
+        // An entry a host answers alone.
+        add::<Evicted>(&mut all);
+    }
     all.into_iter()
         .map(|(name, schema)| (name, serde_json::to_value(schema).unwrap()))
         .collect()
@@ -212,6 +224,7 @@ fn validate(
     Ok(())
 }
 
+#[cfg(feature = "postgres")]
 /// The JSON of the dashboard's fixture `file`.
 fn fixture(file: &str) -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -226,6 +239,7 @@ fn fixture(file: &str) -> Value {
     serde_json::from_str(json).unwrap()
 }
 
+#[cfg(feature = "postgres")]
 /// Each answer the dashboard's fixtures hold — every state a replica or a
 /// row can be in, every kind of problem, as the engine answered them — is
 /// what its schema says.
@@ -254,6 +268,7 @@ fn every_answer_the_engine_gives_is_what_its_schema_says() {
     }
 }
 
+#[cfg(feature = "postgres")]
 /// A field the schema says is a time is an RFC 3339 one, a replica's id a
 /// uuid, a state one of the engine's words: what a client generated from
 /// the document reads.
@@ -281,4 +296,96 @@ fn times_ids_and_states_are_typed() {
             "synced"
         ]
     );
+}
+
+/// A replica's status with something in each of its parts, and one with
+/// nothing yet, are what its schema says: what a screen on the replica
+/// reads from a host's document.
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_replica_status_is_what_its_schema_says() {
+    use crate::replica::{
+        Evicted, HeldWishes, Receiving, Refused, ReplicaStatus, SetAside, UpProgress,
+    };
+    use crate::wish::WishState;
+    let at = chrono::DateTime::from_timestamp_millis(1_700_000_000_000).unwrap();
+    let full = ReplicaStatus {
+        replica: Some(uuid::Uuid::nil()),
+        up: vec![UpProgress {
+            table: "receipts".into(),
+            unsent: 2,
+            unfiled: 1,
+            set_aside: 1,
+            oldest_at: Some(at),
+        }],
+        unfiled_since: Some(at),
+        spoken_at: Some(at),
+        heard_at: Some(at),
+        applied_at: Some(at),
+        filed_at: Some(at),
+        receiving: Receiving::Following,
+        unconfirmed: true,
+        refused: vec![Refused {
+            table: "items".into(),
+            rows: 1,
+            reason: "a check this build has".into(),
+            since: at,
+            reported: false,
+        }],
+        set_aside: vec![SetAside {
+            table: "receipts".into(),
+            rows: 1,
+            reason: "a column the server does not know".into(),
+        }],
+        wishes: vec![HeldWishes {
+            table: "settings".into(),
+            state: WishState::Refused,
+            rows: 1,
+            reason: Some("out of range".into()),
+        }],
+        evicted: vec![Evicted {
+            table: "fixes".into(),
+            filed: 10,
+            unfiled: 1,
+            unreported: 1,
+            over: 0,
+            swept_at: Some(at),
+        }],
+    };
+    let empty = ReplicaStatus {
+        replica: None,
+        up: Vec::new(),
+        unfiled_since: None,
+        spoken_at: None,
+        heard_at: None,
+        applied_at: None,
+        filed_at: None,
+        receiving: Receiving::Unprovisioned,
+        unconfirmed: false,
+        refused: Vec::new(),
+        set_aside: Vec::new(),
+        wishes: vec![HeldWishes {
+            table: "settings".into(),
+            state: WishState::Pending,
+            rows: 1,
+            reason: None,
+        }],
+        evicted: vec![Evicted {
+            table: "fixes".into(),
+            filed: 0,
+            unfiled: 0,
+            unreported: 0,
+            over: 1,
+            swept_at: None,
+        }],
+    };
+    let schemas = schemas();
+    for status in [full, empty] {
+        let value = serde_json::to_value(&status).unwrap();
+        validate(&schemas, "ReplicaStatus", &schemas["ReplicaStatus"], &value)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+    let evicted = &schemas["Evicted"]["properties"];
+    assert_eq!(evicted["swept_at"]["format"], "date-time", "{evicted}");
+    assert_eq!(types(&evicted["swept_at"]), ["string", "null"]);
 }

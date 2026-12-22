@@ -983,7 +983,9 @@ async fn the_json_a_dashboard_reads_is_the_contract(pool: crate::DbPool) {
     .await;
     sqlx::query(
         "UPDATE sync.replicas SET last_heard_at = now() - interval '10 minutes', \
-                filed = jsonb_build_object('receipts', now() - interval '10 minutes') \
+                filed = jsonb_build_object('receipts', now() - interval '10 minutes'), \
+                compare_failure = 'canceling statement due to statement timeout', \
+                compare_failed_at = now() - interval '9 minutes' \
           WHERE replica_id = $1",
     )
     .bind(quiet)
@@ -1038,7 +1040,8 @@ async fn the_json_a_dashboard_reads_is_the_contract(pool: crate::DbPool) {
     let states = world.engine.states(&mut conn, Scope::All).await.unwrap();
 
     // Redacted, an answer is the same but for the engine's words for what
-    // failed, which this one has of every kind.
+    // failed, which this one has of every kind: every other field is kept,
+    // which `redact` says of each, field by field.
     fn blanked(value: serde_json::Value, words: &mut usize) -> serde_json::Value {
         use serde_json::Value;
         match value {
@@ -1046,7 +1049,8 @@ async fn the_json_a_dashboard_reads_is_the_contract(pool: crate::DbPool) {
                 fields
                     .into_iter()
                     .map(|(name, value)| match (name.as_str(), value) {
-                        ("last_error", Value::String(_)) | ("reason", Value::String(_)) => {
+                        ("last_error" | "compare_failure", Value::String(_))
+                        | ("reason", Value::String(_)) => {
                             *words += 1;
                             let blank = if name == "reason" {
                                 Value::from("")
@@ -1120,10 +1124,19 @@ async fn the_json_a_dashboard_reads_is_the_contract(pool: crate::DbPool) {
                 .filter(|r| r.last_error.is_some())
                 .count(),
         ),
+        (
+            "comparisons",
+            overview
+                .replicas
+                .first
+                .iter()
+                .filter(|r| r.compare_failure.is_some())
+                .count(),
+        ),
     ] {
         assert!(list > 0, "the overview has words for what failed in {what}");
     }
-    assert!(words >= 5);
+    assert!(words >= 6);
     let mut words = 0;
     assert_eq!(
         serde_json::to_value(listing.clone().redacted()).unwrap(),

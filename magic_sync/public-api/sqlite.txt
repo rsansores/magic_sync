@@ -103,6 +103,11 @@ impl core::marker::Copy for magic_sync::replica::Receiving
 impl core::marker::StructuralPartialEq for magic_sync::replica::Receiving
 impl serde_core::ser::Serialize for magic_sync::replica::Receiving
 pub fn magic_sync::replica::Receiving::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::Receiving
+pub fn magic_sync::replica::Receiving::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::Receiving::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::Receiving
+pub fn magic_sync::replica::Receiving::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl core::marker::Freeze for magic_sync::replica::Receiving
 impl core::marker::Send for magic_sync::replica::Receiving
 impl core::marker::Sync for magic_sync::replica::Receiving
@@ -268,6 +273,11 @@ pub fn magic_sync::replica::Evicted::fmt(&self, &mut core::fmt::Formatter<'_>) -
 impl core::marker::StructuralPartialEq for magic_sync::replica::Evicted
 impl serde_core::ser::Serialize for magic_sync::replica::Evicted
 pub fn magic_sync::replica::Evicted::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::Evicted
+pub fn magic_sync::replica::Evicted::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::Evicted::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::Evicted
+pub fn magic_sync::replica::Evicted::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl core::marker::Freeze for magic_sync::replica::Evicted
 impl core::marker::Send for magic_sync::replica::Evicted
 impl core::marker::Sync for magic_sync::replica::Evicted
@@ -308,6 +318,11 @@ pub fn magic_sync::replica::HeldWishes::fmt(&self, &mut core::fmt::Formatter<'_>
 impl core::marker::StructuralPartialEq for magic_sync::replica::HeldWishes
 impl serde_core::ser::Serialize for magic_sync::replica::HeldWishes
 pub fn magic_sync::replica::HeldWishes::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::HeldWishes
+pub fn magic_sync::replica::HeldWishes::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::HeldWishes::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::HeldWishes
+pub fn magic_sync::replica::HeldWishes::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl core::marker::Freeze for magic_sync::replica::HeldWishes
 impl core::marker::Send for magic_sync::replica::HeldWishes
 impl core::marker::Sync for magic_sync::replica::HeldWishes
@@ -385,6 +400,11 @@ pub fn magic_sync::replica::Refused::fmt(&self, &mut core::fmt::Formatter<'_>) -
 impl core::marker::StructuralPartialEq for magic_sync::replica::Refused
 impl serde_core::ser::Serialize for magic_sync::replica::Refused
 pub fn magic_sync::replica::Refused::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::Refused
+pub fn magic_sync::replica::Refused::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::Refused::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::Refused
+pub fn magic_sync::replica::Refused::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl core::marker::Freeze for magic_sync::replica::Refused
 impl core::marker::Send for magic_sync::replica::Refused
 impl core::marker::Sync for magic_sync::replica::Refused
@@ -418,6 +438,11 @@ pub fn magic_sync::replica::ReplicaStatus::fmt(&self, &mut core::fmt::Formatter<
 impl core::marker::StructuralPartialEq for magic_sync::replica::ReplicaStatus
 impl serde_core::ser::Serialize for magic_sync::replica::ReplicaStatus
 pub fn magic_sync::replica::ReplicaStatus::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::ReplicaStatus
+pub fn magic_sync::replica::ReplicaStatus::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::ReplicaStatus::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::ReplicaStatus
+pub fn magic_sync::replica::ReplicaStatus::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl core::marker::Freeze for magic_sync::replica::ReplicaStatus
 impl core::marker::Send for magic_sync::replica::ReplicaStatus
 impl core::marker::Sync for magic_sync::replica::ReplicaStatus
@@ -439,6 +464,11 @@ pub fn magic_sync::replica::SetAside::fmt(&self, &mut core::fmt::Formatter<'_>) 
 impl core::marker::StructuralPartialEq for magic_sync::replica::SetAside
 impl serde_core::ser::Serialize for magic_sync::replica::SetAside
 pub fn magic_sync::replica::SetAside::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::SetAside
+pub fn magic_sync::replica::SetAside::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::SetAside::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::SetAside
+pub fn magic_sync::replica::SetAside::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl core::marker::Freeze for magic_sync::replica::SetAside
 impl core::marker::Send for magic_sync::replica::SetAside
 impl core::marker::Sync for magic_sync::replica::SetAside

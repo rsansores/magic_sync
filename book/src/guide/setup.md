@@ -76,10 +76,10 @@ A replica that is not written in Rust needs none of this: it follows
 
 Two features add to either side, and build with it:
 
-- **`utoipa`** — the answers of `status`, `lifecycle` and `bulk` derive
-  `utoipa::ToSchema`, so a server serving them as they are lists them in
-  its OpenAPI: every type and field described, every field required (an
-  absent value is `null`).
+- **`utoipa`** — the answers of `status`, `lifecycle` and `bulk`, and a
+  replica's own `ReplicaStatus`, derive `utoipa::ToSchema`, so a host
+  serving them as they are lists them in its OpenAPI: every type and field
+  described, every field required (an absent value is `null`).
 - **`testkit`** — what a host's tests drive the engine with:
   `testkit::messages`, the protocol's messages; `testkit::Replica`, a
   replica written from [the protocol](../protocol.md), in memory; and, on
@@ -89,8 +89,10 @@ Two features add to either side, and build with it:
   left, the digests waiting, the wishes and their answers, on a replica
   what waits to go up and the last sweep — never through the engine's
   tables, which are the engine's to change. A server's tests need no
-  replica's build:
-  turn it on in its `[dev-dependencies]`.
+  replica's build. It is for tests only: what sets the engine's state
+  writes behind its back, and on a live database loses writes or hides
+  them from the server. Turn it on in `[dev-dependencies]`, never in a
+  build that ships.
 
 ## Outside this repository
 

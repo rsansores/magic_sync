@@ -297,6 +297,7 @@ pub struct Swept {
 
 /// What a replica forgot of one table since it was first swept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct Evicted {
     /// The table.
@@ -311,6 +312,7 @@ pub struct Evicted {
     /// policy: it grows past what the host declared.
     pub over: i64,
     /// When it was last swept.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub swept_at: Option<DateTime<Utc>>,
 }
 

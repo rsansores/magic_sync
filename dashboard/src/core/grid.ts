@@ -107,6 +107,18 @@ export interface GridOptions {
 
 const zeros = () => Object.fromEntries(tones.map((tone) => [tone, 0])) as Record<Tone, number>
 
+/** How many of `tiles` are not settled, and the worst tone of them: what a
+ * cluster says of its tiles, however they were placed. */
+function standingOf(tiles: Tile[]): Pick<Cluster, 'trouble' | 'worst'> {
+  let worst: Tone = 'ok'
+  let trouble = 0
+  for (const tile of tiles) {
+    if (tile.standing.tone !== 'ok') trouble += 1
+    if (rankOf(tile.standing.tone) < rankOf(worst)) worst = tile.standing.tone
+  }
+  return { trouble, worst }
+}
+
 const worstFirst = (order: Intl.Collator) => (a: Tile, b: Tile) =>
   rankOf(a.standing.tone) - rankOf(b.standing.tone) || order.compare(a.name, b.name)
 
@@ -126,30 +138,26 @@ export function gridOf<P = unknown>(tiles: Tile<P>[], options: GridOptions = {})
   )
 
   const counts = zeros()
-  const clusters = new Map<string, Cluster<P>>()
+  const placed = new Map<string, Pick<Cluster<P>, 'key' | 'label' | 'tiles'>>()
   for (const tile of shown) {
     counts[tile.standing.tone] += 1
     const where = level == null ? null : place(tile.replica, level)
     const key = level == null ? '*' : (where?.key ?? '')
-    let cluster = clusters.get(key)
+    let cluster = placed.get(key)
     if (!cluster) {
-      cluster = {
-        key,
-        label: where?.label ?? (level == null ? '' : (options.nowhere ?? '')),
-        tiles: [],
-        trouble: 0,
-        worst: 'ok',
-      }
-      clusters.set(key, cluster)
+      cluster = { key, label: where?.label ?? (level == null ? '' : (options.nowhere ?? '')), tiles: [] }
+      placed.set(key, cluster)
     }
     cluster.tiles.push(tile)
-    if (tile.standing.tone !== 'ok') cluster.trouble += 1
-    if (rankOf(tile.standing.tone) < rankOf(cluster.worst)) cluster.worst = tile.standing.tone
   }
 
   const order = collator(options.locale ?? 'en')
-  for (const cluster of clusters.values()) cluster.tiles.sort(worstFirst(order))
-  const sorted = [...clusters.values()].sort(
+  const clusters: Cluster<P>[] = [...placed.values()].map((cluster) => ({
+    ...cluster,
+    tiles: cluster.tiles.sort(worstFirst(order)),
+    ...standingOf(cluster.tiles),
+  }))
+  const sorted = clusters.sort(
     (a, b) =>
       // The replicas placed nowhere last, whatever they hold.
       Number(a.key === '') - Number(b.key === '') ||
@@ -178,18 +186,11 @@ export function clustersFrom<P = unknown, C = unknown>(
   options: { nowhere?: string } = {},
 ): Cluster<P, C>[] {
   return placed.map((place) => {
-    let worst: Tone = 'ok'
-    let trouble = 0
-    for (const tile of place.tiles) {
-      if (tile.standing.tone !== 'ok') trouble += 1
-      if (rankOf(tile.standing.tone) < rankOf(worst)) worst = tile.standing.tone
-    }
     const cluster: Cluster<P, C> = {
       key: place.key ?? '',
       label: place.label ?? options.nowhere ?? '',
       tiles: place.tiles,
-      trouble,
-      worst,
+      ...standingOf(place.tiles),
     }
     return place.payload === undefined ? cluster : { ...cluster, payload: place.payload }
   })

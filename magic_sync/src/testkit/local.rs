@@ -5,8 +5,17 @@
 //! test cannot wait or travel for.
 //!
 //! Each function takes the replica's connection, inside the caller's
-//! transaction when it is one, and writes nothing a running replica would
-//! not: the engine reads what it finds as it would have written it.
+//! transaction when it is one.
+//!
+//! **For tests only.** These write the engine's state behind its back, and
+//! on a live replica they lose writes or hide them from the server:
+//! [`filed`] deletes the notes of rows that were never sent, so they never
+//! go up; [`applying`] or [`forgetting`] left behind — a drop or a panic
+//! outside a transaction — lets the replica's later writes go unnoted, so
+//! they never go up either; [`claim_schema_version`] records a version no
+//! build wrote, and the next build migrates from the wrong one. Enable the
+//! `testkit` feature under `[dev-dependencies]` only, never in a build that
+//! ships.
 
 use crate::row::{key_text, Key};
 use crate::{Conn, Error};

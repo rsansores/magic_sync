@@ -80,6 +80,8 @@ mod replica;
 pub mod replica;
 pub mod row;
 pub mod run;
+#[cfg(all(test, feature = "utoipa"))]
+mod schema_tests;
 #[cfg(feature = "postgres")]
 pub mod status;
 #[cfg(feature = "testkit")]
