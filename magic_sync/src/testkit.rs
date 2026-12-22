@@ -395,15 +395,84 @@ pub struct Sent {
 }
 
 #[cfg(feature = "postgres")]
-pub use server::Capture;
+pub use server::{notes, Capture, Note};
 
 #[cfg(feature = "postgres")]
 mod server {
     use super::{Replica, Sent};
     use crate::run::server::{Senders, Server, Transport};
     use crate::Error;
+    use chrono::{DateTime, Utc};
     use std::sync::{Arc, Mutex, PoisonError};
     use uuid::Uuid;
+
+    /// A change the server's engine noted, as a test reads it: what a write
+    /// to a table that travels, or a replica to provision again, leaves for
+    /// the relay to plan.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub struct Note {
+        /// What changed, in the engine's word: `row` for a row of `table`,
+        /// `resync` for a replica to provision again, and the others the
+        /// engine notes (`members`, `assigned`, `retry`…).
+        pub kind: String,
+        /// The table of the row, for a note of one.
+        pub table: Option<String>,
+        /// The row's key as the engine writes it — a key of one part, that
+        /// part — for a note of one.
+        pub key: Option<String>,
+        /// The replica it is about, for a note of one.
+        pub replica: Option<Uuid>,
+        /// The partition it is about, for a note of one.
+        pub partition: Option<Uuid>,
+        /// When it was noted, by the server's clock.
+        pub noted_at: DateTime<Utc>,
+        /// The relay planned it: it is done.
+        pub done: bool,
+        /// The relay set it aside until a fix.
+        pub parked: bool,
+    }
+
+    /// Every note the engine keeps, in the order it wrote them: those not
+    /// planned yet, and those done the prune has not removed yet.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Database`] when the database fails.
+    pub async fn notes(conn: &mut crate::Conn) -> Result<Vec<Note>, Error> {
+        type Read = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<Uuid>,
+            Option<Uuid>,
+            DateTime<Utc>,
+            bool,
+            bool,
+        );
+        let rows: Vec<Read> = sqlx::query_as(
+            "SELECT kind::text, relation, row_key, replica_id, partition_id, noted_at, \
+                    done_at IS NOT NULL, parked_at IS NOT NULL \
+               FROM sync.notes ORDER BY id",
+        )
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(kind, table, key, replica, partition, noted_at, done, parked)| Note {
+                    kind,
+                    table,
+                    key,
+                    replica,
+                    partition,
+                    noted_at,
+                    done,
+                    parked,
+                },
+            )
+            .collect())
+    }
 
     /// A transport that keeps every message it is handed, in order, until a
     /// test takes them. Clones share what they keep: one is the server's,

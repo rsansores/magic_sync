@@ -30,7 +30,8 @@ Dashboard contract 2 (unchanged: descriptions only).
   uploads, rows and backlog; `carried` says what a run of messages carried.
   On the server, `testkit::Capture` is a transport that keeps what it is
   handed, and `Replica::sync` runs the server's passes until it has nothing
-  more to send, each message applied and confirmed. The engine's own tests
+  more to send, each message applied and confirmed; `testkit::notes`, the
+  changes the engine noted, planned or not. The engine's own tests
   hold it to the protocol's golden messages. It builds with `postgres` —
   a server's tests need no replica's build. `Codec::declared_version` is
   the version of its mapping a codec declares, for a test replica to say

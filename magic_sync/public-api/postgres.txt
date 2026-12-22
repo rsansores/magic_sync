@@ -2165,6 +2165,30 @@ impl core::marker::Unpin for magic_sync::testkit::Carried
 impl core::marker::UnsafeUnpin for magic_sync::testkit::Carried
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::Carried
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::Carried
+#[non_exhaustive] pub struct magic_sync::testkit::Note
+pub magic_sync::testkit::Note::done: bool
+pub magic_sync::testkit::Note::key: core::option::Option<alloc::string::String>
+pub magic_sync::testkit::Note::kind: alloc::string::String
+pub magic_sync::testkit::Note::noted_at: chrono::datetime::DateTime<chrono::offset::utc::Utc>
+pub magic_sync::testkit::Note::parked: bool
+pub magic_sync::testkit::Note::partition: core::option::Option<uuid::Uuid>
+pub magic_sync::testkit::Note::replica: core::option::Option<uuid::Uuid>
+pub magic_sync::testkit::Note::table: core::option::Option<alloc::string::String>
+impl core::clone::Clone for magic_sync::testkit::Note
+pub fn magic_sync::testkit::Note::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::Note
+impl core::cmp::PartialEq for magic_sync::testkit::Note
+pub fn magic_sync::testkit::Note::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::testkit::Note
+pub fn magic_sync::testkit::Note::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::testkit::Note
+impl core::marker::Freeze for magic_sync::testkit::Note
+impl core::marker::Send for magic_sync::testkit::Note
+impl core::marker::Sync for magic_sync::testkit::Note
+impl core::marker::Unpin for magic_sync::testkit::Note
+impl core::marker::UnsafeUnpin for magic_sync::testkit::Note
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::Note
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::Note
 pub struct magic_sync::testkit::Replica
 impl magic_sync::testkit::Replica
 pub fn magic_sync::testkit::Replica::adopting(uuid::Uuid) -> Self
@@ -2236,6 +2260,7 @@ impl core::marker::UnsafeUnpin for magic_sync::testkit::Upload
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::Upload
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::Upload
 pub fn magic_sync::testkit::carried<'a>(impl core::iter::traits::collect::IntoIterator<Item = &'a magic_sync::testkit::Sent>) -> magic_sync::testkit::Carried
+pub async fn magic_sync::testkit::notes(&mut magic_sync::Conn) -> core::result::Result<alloc::vec::Vec<magic_sync::testkit::Note>, magic_sync::Error>
 pub mod magic_sync::wire
 #[non_exhaustive] pub enum magic_sync::wire::Identity
 pub magic_sync::wire::Identity::Columns(alloc::vec::Vec<u8>)

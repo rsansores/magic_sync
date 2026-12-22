@@ -6,7 +6,7 @@ use super::*;
 use crate::fixtures::records::ReadingRow;
 use crate::row::KeyPart;
 use crate::status::{Page, Scope};
-use crate::testkit::{carried, Capture, Replica, Upload};
+use crate::testkit::{carried, notes, Capture, Replica, Upload};
 
 async fn server(pool: &PgPool, capture: &Capture) -> Server<Anyone, Capture> {
     Server::new(
@@ -61,7 +61,24 @@ async fn a_replica_of_the_test_kit_is_provisioned_and_follows_each_change(pool: 
         .execute(&pool)
         .await
         .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let noted: Vec<_> = notes(&mut conn)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.kind == "row" && !n.done)
+        .map(|n| (n.table, n.key, n.parked))
+        .collect();
+    assert_eq!(
+        noted,
+        [(Some("items".to_owned()), Some(one.to_string()), false)],
+        "the change, noted and not planned yet"
+    );
     let sent = replica.sync(&server, &capture).await.unwrap();
+    assert!(
+        notes(&mut conn).await.unwrap().iter().all(|n| n.done),
+        "every note planned"
+    );
     let change = carried(&sent);
     assert!(!change.snapshot, "a change, not a snapshot");
     assert_eq!(change.upserts, [("items".to_owned(), one.to_string())]);
