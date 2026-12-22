@@ -4,10 +4,10 @@
 
 use super::*;
 use crate::envelope::{self, Body, Table as WireTable, ToReplica};
+use crate::fixtures::records::{reading_from_wire, reading_to_wire, Reading, ReadingRow};
+use crate::fixtures::{from_wire, to_wire, Item, ItemRow, BUGGY};
 use crate::plan::Replicas;
 use crate::row::Table;
-use crate::testkit::records::{reading_from_wire, reading_to_wire, Reading, ReadingRow};
-use crate::testkit::{from_wire, to_wire, Item, ItemRow, BUGGY};
 use crate::wire::MapError;
 use chrono::{DateTime, Utc};
 use prost::Message as _;
@@ -696,7 +696,7 @@ async fn what_was_set_aside_goes_once_a_fixed_build_runs_the_relay(pool: PgPool)
             .await
             .unwrap();
     for (replica, last) in sent {
-        let ack = crate::testkit::confirmation(&pool, replica, last as u64).await;
+        let ack = crate::fixtures::confirmation(&pool, replica, last as u64).await;
         fixed.receive(replica, &ack.encode_to_vec()).await.unwrap();
     }
     assert_eq!(quarantined().await, 0);
@@ -996,7 +996,7 @@ async fn an_upload_the_server_cannot_file_at_all_is_kept_whole_and_answered(pool
             upload(number, "readings", vec![reading(replica, "kept")]).as_slice(),
         )
         .unwrap();
-        let said = crate::testkit::confirmation(&pool, replica, last as u64).await;
+        let said = crate::fixtures::confirmation(&pool, replica, last as u64).await;
         (up.epoch, up.sequence, up.nonce, up.mac) =
             (said.epoch, said.sequence, said.nonce, said.mac);
         let filed = server
@@ -1217,9 +1217,9 @@ async fn whatever_a_replica_sends_up_the_server_never_stops_on_it(pool: PgPool) 
         .await
         .unwrap();
 
-    let mut walk = crate::testkit::Walk(0x0BAD_5EED);
+    let mut walk = crate::fixtures::Walk(0x0BAD_5EED);
     let pick =
-        |walk: &mut crate::testkit::Walk, from: &[String]| from[walk.below(from.len())].clone();
+        |walk: &mut crate::fixtures::Walk, from: &[String]| from[walk.below(from.len())].clone();
     let mut parts: Vec<String> = items.iter().map(Uuid::to_string).collect();
     parts.extend(items.iter().map(|i| i.to_string().to_uppercase()));
     parts.extend(items.iter().map(|i| i.simple().to_string()));
@@ -1249,7 +1249,7 @@ async fn whatever_a_replica_sends_up_the_server_never_stops_on_it(pool: PgPool) 
     );
     // Text past what a btree entry takes, that does not compress: what a
     // sender may say is bounded only by the message.
-    let long = |walk: &mut crate::testkit::Walk, len: usize| -> String {
+    let long = |walk: &mut crate::fixtures::Walk, len: usize| -> String {
         (0..len / 16)
             .map(|_| format!("{:016x}", walk.next()))
             .collect()
@@ -1289,12 +1289,12 @@ async fn whatever_a_replica_sends_up_the_server_never_stops_on_it(pool: PgPool) 
         let bytes = if step % 10 == 0 {
             (0..walk.below(64)).map(|_| walk.below(256) as u8).collect()
         } else {
-            let key = |walk: &mut crate::testkit::Walk| Key {
+            let key = |walk: &mut crate::fixtures::Walk| Key {
                 parts: (0..[1, 1, 0, 2][walk.below(4)])
                     .map(|_| pick(walk, &parts))
                     .collect(),
             };
-            let row = |walk: &mut crate::testkit::Walk| -> Vec<u8> {
+            let row = |walk: &mut crate::fixtures::Walk| -> Vec<u8> {
                 match walk.below(5) {
                     0 => reading(sender, "fine"),
                     1 => reading(sender, "poison"),
@@ -2059,3 +2059,7 @@ async fn an_engine_refuses_other_audiences(pool: PgPool) {
         "{other:?}"
     );
 }
+
+#[cfg(feature = "testkit")]
+#[path = "testkit_tests.rs"]
+mod testkit_tests;

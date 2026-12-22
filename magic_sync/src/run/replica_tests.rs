@@ -5,7 +5,7 @@
 use super::*;
 use crate::conformance::{codecs, settled, Uplinked};
 use crate::envelope::{self, Body, Down, Key as WireKey, Table};
-use crate::testkit::ItemRow;
+use crate::fixtures::ItemRow;
 use prost::Message as _;
 use tokio::time::Instant;
 

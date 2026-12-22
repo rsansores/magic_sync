@@ -4,9 +4,9 @@
 
 use super::*;
 use crate::envelope::{Body, ToReplica};
+use crate::fixtures::{from_wire, to_wire, Item, ItemRow};
 use crate::plan::Replicas;
 use crate::run::server::{Anyone, Server, Settings, Transport};
-use crate::testkit::{from_wire, to_wire, Item, ItemRow};
 use prost::Message as _;
 use std::sync::{Arc, Mutex};
 

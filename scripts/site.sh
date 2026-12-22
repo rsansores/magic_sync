@@ -12,7 +12,7 @@ for side in server:postgres replica:sqlite; do
   name=${side%%:*}
   feature=${side#*:}
   rm -rf target/doc
-  RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p magic_sync --features "$feature"
+  RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps -p magic_sync --features "$feature,utoipa,testkit"
   mkdir -p "$out/api/$name"
   cp -r target/doc/. "$out/api/$name/"
 done

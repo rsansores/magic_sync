@@ -300,6 +300,7 @@ pub async fn finish(conn: &mut Conn, load: Load) -> Result<(), Error> {
 /// What [`loads`] answers: every bulk load not settled yet.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct Loads {
     /// The contract this answer serializes as: `CONTRACT`.
@@ -314,9 +315,10 @@ pub struct Loads {
 /// One bulk load not settled yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct BulkLoad {
-    /// Its number, as `Load::id` answers it.
+    /// Its number, as the load's `id` answers it.
     pub id: i64,
     /// The partition it writes.
     pub partition: Uuid,
@@ -328,6 +330,7 @@ pub struct BulkLoad {
     pub began_at: DateTime<Utc>,
     /// When it was finished: the relay's next pass settles it. `None`: open,
     /// for as long as the host leaves it so.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub finished_at: Option<DateTime<Utc>>,
     /// The replicas the host said have what it writes.
     pub held_by: Vec<Uuid>,

@@ -565,7 +565,7 @@ impl World {
             let Some(up) = self.replicas[&replica].up() else {
                 continue;
             };
-            crate::testkit::file(&self.pool, &self.codecs, &up, replica, &()).await;
+            crate::fixtures::file(&self.pool, &self.codecs, &up, replica, &()).await;
             self.replicas
                 .get_mut(&replica)
                 .expect("modelled")
@@ -1739,7 +1739,7 @@ async fn whatever_a_deploy_changes_only_what_changed_travels(pool: crate::DbPool
         .and_then(|s| s.split(',').next().and_then(|s| s.trim().parse().ok()))
         .unwrap_or(8);
     println!("schema walk seed {seed}");
-    let mut walk = crate::testkit::Walk(seed);
+    let mut walk = crate::fixtures::Walk(seed);
     let mut world = world(pool).await;
     // The declaration as the walk goes: a note column, the rule, the
     // tags' mapping and its version.
@@ -1882,7 +1882,7 @@ impl World {
                 .fetch_one(&self.pool)
                 .await
                 .expect("its chain");
-        let mut up = crate::testkit::confirmation(
+        let mut up = crate::fixtures::confirmation(
             &self.pool,
             replica,
             u64::try_from(last).expect("a sequence"),
@@ -1895,7 +1895,7 @@ impl World {
                 version: (*version).to_owned(),
             })
             .collect();
-        crate::testkit::file(&self.pool, &self.codecs, &up, replica, &()).await;
+        crate::fixtures::file(&self.pool, &self.codecs, &up, replica, &()).await;
     }
 
     /// Every replica says it maps `table` at `version`.
@@ -2707,13 +2707,13 @@ async fn versions_said_under_a_seal_not_the_servers_are_not_taken(pool: crate::D
             .await
             .unwrap();
     let mut up =
-        crate::testkit::confirmation(&world.pool, replica, u64::try_from(last).unwrap()).await;
+        crate::fixtures::confirmation(&world.pool, replica, u64::try_from(last).unwrap()).await;
     up.mac = vec![0; 16];
     up.versions = vec![crate::envelope::TableVersion {
         table: "tags".to_owned(),
         version: "2".to_owned(),
     }];
-    crate::testkit::file(&world.pool, &world.codecs, &up, replica, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &up, replica, &()).await;
     assert_eq!(
         world.count("SELECT count(*) FROM sync.accepted").await,
         0,

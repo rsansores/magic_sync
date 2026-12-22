@@ -1,307 +1,669 @@
-//! A table for the engine's own tests: one row type, its message, and a codec
-//! whose encoding has a bug that refuses one value, on either backend.
+//! What a host's tests drive the engine with (feature `testkit`): the
+//! protocol's messages, a replica that speaks the protocol in memory, the
+//! uploads a replica sends and, on the server, a transport that keeps what
+//! it is handed.
+//!
+//! The [`Replica`] here is written from
+//! [the replica protocol](https://rsansores.github.io/magic_sync/protocol.html),
+//! not from the engine's own replica (the other side's build): it holds
+//! each row as the bytes that carried it, by table and key, and does what a
+//! replica must do to be sent the next change. A server's test drives it
+//! with the server's own build — what a replica in another language, or a
+//! system the engine provisions by adoption, would hold — and reads what
+//! it holds rather than what the server meant to send. The engine's own
+//! tests hold it to the protocol's golden messages.
+//!
+//! ```
+//! # #[cfg(feature = "postgres")]
+//! # async fn shop(server: &magic_sync::run::server::Server<magic_sync::run::server::Anyone, magic_sync::testkit::Capture>, capture: &magic_sync::testkit::Capture) -> Result<(), magic_sync::Error> {
+//! use magic_sync::testkit::{carried, Replica};
+//!
+//! let mut register = Replica::new(uuid::Uuid::now_v7());
+//! // The server's passes, each message applied and confirmed, until it
+//! // has nothing more to send the register.
+//! let sent = register.sync(server, capture).await?;
+//! assert!(carried(&sent).snapshot, "a register is provisioned first");
+//! let products = register.held("products");
+//! # let _ = products;
+//! # Ok(())
+//! # }
+//! ```
 
-use crate::wire::MapError;
-use std::cell::Cell;
+use crate::envelope::{Digest, TableVersion, ToReplica, Up};
+use crate::model::{self, Model, Rules};
+use prost::Message as _;
+use std::collections::BTreeMap;
+use std::time::Duration;
 use uuid::Uuid;
 
-#[derive(sqlx::FromRow, Clone, Debug, serde::Serialize, serde::Deserialize, crate::Row)]
-#[row(
-    table = "items",
-    schema = "fixture",
-    mirror = "catalog",
-    sync = "broadcast",
-    active = "items",
-    retired = "retired_at"
-)]
-pub struct Item {
-    pub id: Uuid,
-    pub partition_id: Uuid,
-    pub name: String,
+/// The messages of the replica protocol, as `proto/sync.proto` declares them
+/// and the engine sends and reads them: what a test builds an upload of, or
+/// reads a message the server sent with.
+pub mod messages {
+    pub use crate::envelope::sync::{
+        to_replica, Backlog, Digest, Down, EndSnapshot, Filed, Kept, Key, Rejected, Table,
+        TableBacklog, TableVersion, ToReplica, Up, Wish,
+    };
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct ItemRow {
-    #[prost(string, tag = "1")]
+/// What a replica made of a message from the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Received {
+    /// Applied: rows to hold and rows to let go of.
+    Applied,
+    /// Applied, and a snapshot ended with it.
+    Ended,
+    /// An answer to its uploads: the notes they carried are done.
+    Filed,
+    /// One it applied already, said again.
+    Already,
+    /// One that does not follow the last it applied: it waits for a
+    /// snapshot to begin, and says so.
+    Gap,
+    /// One no server sends: dropped.
+    Malformed,
+    /// Of a later protocol than this one: not acted on, nor acknowledged.
+    Waits,
+}
+
+impl From<model::Received> for Received {
+    fn from(received: model::Received) -> Self {
+        match received {
+            model::Received::Applied => Received::Applied,
+            model::Received::Ended => Received::Ended,
+            model::Received::Filed => Received::Filed,
+            model::Received::Already => Received::Already,
+            model::Received::Gap => Received::Gap,
+            model::Received::Malformed => Received::Malformed,
+            model::Received::Waits => Received::Waits,
+        }
+    }
+}
+
+/// A replica as the protocol says one behaves, in memory: what it holds, by
+/// table and key, as the bytes of each row's message, and what it has to
+/// tell the server. It takes every row it is sent: rows that point at
+/// rows it does not hold, as rows its database refuses, are another
+/// replica's concern.
+#[derive(Clone, Debug)]
+pub struct Replica {
+    id: Uuid,
+    model: Model,
+    versions: Vec<TableVersion>,
+}
+
+impl Replica {
+    /// The replica `id`, holding nothing: provisioned by adoption, it rejects
+    /// every row kept that it does not hold, for the server to send whole.
+    pub fn new(id: Uuid) -> Self {
+        Replica {
+            id,
+            model: Model::default(),
+            versions: Vec::new(),
+        }
+    }
+
+    /// The replica `id` of a system that applies through its own services
+    /// and holds what it holds before the engine provisions it (the
+    /// protocol's Appendix B): provisioned by adoption, it adopts each row
+    /// kept, as its identity says — unless told it [`lacks`](Self::lacks)
+    /// it.
+    pub fn adopting(id: Uuid) -> Self {
+        Replica {
+            id,
+            model: Model::adopting(),
+            versions: Vec::new(),
+        }
+    }
+
+    /// Its id: the replica the server sends to.
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+
+    /// From now on, of a replica adopting, the system it adopts from lacks
+    /// the row of `table` found by `identity` — the identity a snapshot by
+    /// adoption names it by, or its key's text when it is named by its key
+    /// alone: kept, it is rejected, for the server to send whole.
+    pub fn lacks(&mut self, table: &str, identity: &[u8]) {
+        self.model
+            .lacks
+            .insert((table.to_owned(), identity.to_vec()));
+    }
+
+    /// From now on it says `versions` — each table's and the version of its
+    /// mapping it maps it at — with what it applied, as a build that maps
+    /// each table so does. Without them it says none, as a build that
+    /// predates versions.
+    pub fn says_versions<T: Into<String>, V: Into<String>>(
+        &mut self,
+        versions: impl IntoIterator<Item = (T, V)>,
+    ) {
+        self.versions = versions
+            .into_iter()
+            .map(|(table, version)| TableVersion {
+                table: table.into(),
+                version: version.into(),
+            })
+            .collect();
+    }
+
+    /// `bytes`, one message from the server, applied as the protocol says, in
+    /// one step: the transport may let it go once this returns.
+    pub fn receive(&mut self, bytes: &[u8]) -> Received {
+        self.model.receive(bytes, &Rules::ANY).into()
+    }
+
+    /// What it has to tell the server now — the rows it could not take and
+    /// has not said, and the last message it applied when the server has not
+    /// heard of it — with the versions it says; `None` when it has nothing
+    /// to say. Once the transport takes it, [`delivered`](Self::delivered).
+    pub fn up(&self) -> Option<Up> {
+        self.model.up().map(|up| self.versioned(up))
+    }
+
+    /// The transport took `up`: what it said is said.
+    pub fn delivered(&mut self, up: &Up) {
+        self.model.delivered(up);
+    }
+
+    /// The last message it applied, as it confirms it, with the rows it could
+    /// not take and has not said and the versions it says: what it says
+    /// whether or not the server heard it — with digests or versions newly
+    /// set, say.
+    pub fn confirmation(&self) -> Up {
+        let mut up = self.model.digests(&[]);
+        up.rejected = self.model.up().map(|u| u.rejected).unwrap_or_default();
+        self.versioned(up)
+    }
+
+    fn versioned(&self, mut up: Up) -> Up {
+        up.versions.clone_from(&self.versions);
+        up
+    }
+
+    /// What it holds of `table`, as a replica digests it: how many rows, and
+    /// the fingerprint of their keys — the rows it adopted included, those
+    /// it could not take left out.
+    pub fn digest(&self, table: &str) -> Digest {
+        self.model
+            .digests(&[table])
+            .digests
+            .pop()
+            .unwrap_or_default()
+    }
+
+    /// The rows of `table` it holds as the server sent them, by key — a
+    /// key's parts joined by `|` — each as the bytes of its message. The rows
+    /// it adopted and was not sent since are [`kept`](Self::kept).
+    pub fn held(&self, table: &str) -> BTreeMap<String, Vec<u8>> {
+        self.rows_of(table, false)
+    }
+
+    /// The rows of `table` it adopted and was not sent since, by key, each as
+    /// the identity a snapshot by adoption named it by — empty for a row
+    /// named by its key alone.
+    pub fn kept(&self, table: &str) -> BTreeMap<String, Vec<u8>> {
+        self.rows_of(table, true)
+    }
+
+    fn rows_of(&self, table: &str, adopted: bool) -> BTreeMap<String, Vec<u8>> {
+        self.model
+            .rows
+            .iter()
+            .filter(|(row, _)| row.0 == table && self.model.adopted.contains(*row) == adopted)
+            .map(|((_, key), bytes)| (key.clone(), bytes.clone()))
+            .collect()
+    }
+
+    /// The rows of `table` it holds as the server sent them, decoded as `M`,
+    /// the table's message, by key.
+    ///
+    /// # Errors
+    ///
+    /// The first row that is not an `M`.
+    pub fn rows<M: prost::Message + Default>(
+        &self,
+        table: &str,
+    ) -> Result<BTreeMap<String, M>, prost::DecodeError> {
+        self.held(table)
+            .into_iter()
+            .map(|(key, bytes)| Ok((key, M::decode(bytes.as_slice())?)))
+            .collect()
+    }
+
+    /// Every table it holds a row of.
+    pub fn tables(&self) -> Vec<String> {
+        let mut tables: Vec<String> = self.model.rows.keys().map(|(t, _)| t.clone()).collect();
+        tables.dedup();
+        tables
+    }
+}
+
+/// One upload as a replica sends it: rows it wrote, under a number of its
+/// own, and what it holds back besides — built a part at a time, then
+/// [`encoded`](Self::encoded) for the server's `receive`.
+#[derive(Clone, Debug)]
+pub struct Upload {
+    up: Up,
+}
+
+impl Default for Upload {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Upload {
+    /// An upload of nothing yet, under a fresh number — drawn at random
+    /// from 1 to 2^63 − 1, as a replica draws one — of this protocol.
+    pub fn new() -> Self {
+        use rand::Rng as _;
+        Upload {
+            up: Up {
+                uploads: vec![rand::thread_rng().gen_range(1..=i64::MAX as u64)],
+                protocol: crate::envelope::PROTOCOL,
+                ..Up::default()
+            },
+        }
+    }
+
+    /// The rows of `table` it carries, after those already added: each its
+    /// key and the bytes of its message, as the table's codec encodes it.
+    pub fn rows(
+        mut self,
+        table: &str,
+        rows: impl IntoIterator<Item = (crate::row::Key, Vec<u8>)>,
+    ) -> Self {
+        let (keys, upserts) = rows
+            .into_iter()
+            .map(|(key, bytes)| {
+                let parts = key.iter().map(ToString::to_string).collect();
+                (messages::Key { parts }, bytes)
+            })
+            .unzip();
+        self.up.tables.push(messages::Table {
+            table: table.to_owned(),
+            upserts,
+            keys,
+            ..messages::Table::default()
+        });
+        self
+    }
+
+    /// It says the replica holds back `unsent` rows of `table` it wrote and
+    /// has not sent, the oldest written `oldest` ago — or, `None`, not saying
+    /// when — besides what it carries.
+    pub fn holding(mut self, table: &str, unsent: u64, oldest: Option<Duration>) -> Self {
+        let oldest_ms = oldest.map_or(0, |age| {
+            u64::try_from(age.as_millis()).unwrap_or(u64::MAX).max(1)
+        });
+        self.up
+            .backlog
+            .get_or_insert_with(messages::Backlog::default)
+            .tables
+            .push(messages::TableBacklog {
+                table: table.to_owned(),
+                unsent,
+                oldest_ms,
+                ..messages::TableBacklog::default()
+            });
+        self
+    }
+
+    /// It says the replica holds nothing back besides what it carries: a
+    /// replica that sends all it wrote.
+    pub fn holding_nothing(mut self) -> Self {
+        self.up.backlog = Some(messages::Backlog::default());
+        self
+    }
+
+    /// The message.
+    pub fn message(self) -> Up {
+        self.up
+    }
+
+    /// The message, as the bytes a transport carries.
+    pub fn encoded(self) -> Vec<u8> {
+        self.up.encode_to_vec()
+    }
+}
+
+/// What a run of the server's messages carried, each row as its table and
+/// its key's text: the rows to hold and the rows to let go of, each sorted,
+/// and whether any began or ended a snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Carried {
+    /// The rows sent to hold.
+    pub upserts: Vec<(String, String)>,
+    /// The rows sent to let go of.
+    pub deletes: Vec<(String, String)>,
+    /// The rows a snapshot by adoption named, kept as the replica holds them.
+    pub kept: Vec<(String, String)>,
+    /// Whether a snapshot began or ended.
+    pub snapshot: bool,
+}
+
+/// What `sent`, messages of the server, carried. A message that does not
+/// decode carries nothing.
+pub fn carried<'a>(sent: impl IntoIterator<Item = &'a Sent>) -> Carried {
+    use messages::to_replica::Body;
+    let mut carried = Carried::default();
+    for message in sent {
+        let Ok(message) = ToReplica::decode(message.message.as_slice()) else {
+            continue;
+        };
+        match message.body {
+            Some(Body::Down(down)) => {
+                carried.snapshot |= !down.snapshot_id.is_empty();
+                for table in down.tables {
+                    let named = |key: &messages::Key| (table.table.clone(), key.parts.join("|"));
+                    carried.upserts.extend(table.keys.iter().map(named));
+                    carried.deletes.extend(table.deletes.iter().map(named));
+                    carried.kept.extend(
+                        table
+                            .kept
+                            .iter()
+                            .map(|k| named(&k.key.clone().unwrap_or_default())),
+                    );
+                }
+            }
+            Some(Body::EndSnapshot(_)) => carried.snapshot = true,
+            _ => {}
+        }
+    }
+    carried.upserts.sort();
+    carried.deletes.sort();
+    carried.kept.sort();
+    carried
+}
+
+/// One message the server handed its transport.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Sent {
+    /// The audience it was sent as.
+    pub audience: String,
+    /// The replica it was sent to.
+    pub replica: Uuid,
+    /// The message's id: the same each time it is sent again.
     pub id: String,
-    #[prost(string, tag = "2")]
-    pub partition_id: String,
-    #[prost(string, tag = "3")]
-    pub name: String,
+    /// The message, encoded.
+    pub message: Vec<u8>,
 }
 
-thread_local! {
-    /// Whether this build's encoding has the bug that refuses "poison".
-    pub static BUGGY: Cell<bool> = const { Cell::new(true) };
-}
-
-pub fn to_wire(item: Item) -> Result<ItemRow, MapError> {
-    if item.name == "poison" && BUGGY.get() {
-        return Err(MapError::new("a value this build cannot encode"));
-    }
-    Ok(ItemRow {
-        id: item.id.to_string(),
-        partition_id: item.partition_id.to_string(),
-        name: item.name,
-    })
-}
-
-pub fn from_wire(row: ItemRow) -> Result<Item, MapError> {
-    Ok(Item {
-        id: row.id.parse()?,
-        partition_id: row.partition_id.parse()?,
-        name: row.name,
-    })
-}
-
-/// A deterministic walk: the same seed replays the same failure.
-pub struct Walk(pub u64);
-
-impl Walk {
-    pub fn next(&mut self) -> u64 {
-        // Xorshift stays at zero from zero: that seed walks from another.
-        if self.0 == 0 {
-            self.0 = 0x9E37_79B9_7F4A_7C15;
-        }
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    pub fn below(&mut self, n: usize) -> usize {
-        (self.next() % n as u64) as usize
-    }
-
-    pub fn pick<T: Copy>(&mut self, from: &[T]) -> Option<T> {
-        (!from.is_empty()).then(|| from[self.below(from.len())])
-    }
-
-    /// A uuid the seed decides, so a replay writes the same rows.
-    pub fn uuid(&mut self) -> Uuid {
-        let (high, low) = (self.next(), self.next());
-        uuid::Builder::from_random_bytes(((u128::from(high) << 64) | u128::from(low)).to_be_bytes())
-            .into_uuid()
-    }
-}
-
-/// A record: written on a replica, filed on the server.
 #[cfg(feature = "postgres")]
-pub mod records {
+pub use server::Capture;
+
+#[cfg(feature = "postgres")]
+mod server {
+    use super::{Replica, Sent};
+    use crate::run::server::{Senders, Server, Transport};
+    use crate::Error;
+    use std::sync::{Arc, Mutex, PoisonError};
+    use uuid::Uuid;
+
+    /// A transport that keeps every message it is handed, in order, until a
+    /// test takes them. Clones share what they keep: one is the server's,
+    /// another the test's.
+    #[derive(Clone, Debug, Default)]
+    pub struct Capture(Arc<Mutex<Vec<Sent>>>);
+
+    impl Capture {
+        /// The messages handed for `replica` since they were last taken, in
+        /// order; the rest stay.
+        pub fn take(&self, replica: Uuid) -> Vec<Sent> {
+            let mut sent = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let (theirs, rest) = sent.drain(..).partition(|s| s.replica == replica);
+            *sent = rest;
+            theirs
+        }
+
+        /// Every message handed since they were last taken, in order.
+        pub fn take_all(&self) -> Vec<Sent> {
+            std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
+
+    impl Transport for Capture {
+        async fn send(
+            &self,
+            audience: &str,
+            replica: Uuid,
+            message: Vec<u8>,
+            id: &str,
+        ) -> Result<(), Error> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Sent {
+                    audience: audience.to_owned(),
+                    replica,
+                    id: id.to_owned(),
+                    message,
+                });
+            Ok(())
+        }
+    }
+
+    /// How many passes [`Replica::sync`] runs before it takes the server
+    /// for one that never stops sending.
+    const PASSES: usize = 10;
+
+    impl Replica {
+        /// Relays until `server` has nothing more to send it: a pass, each
+        /// message for it `capture` kept applied in order, and what it then
+        /// has to say received by the server, as a replica says it — again,
+        /// until a pass sends it nothing. What it was sent, in order.
+        ///
+        /// # Errors
+        ///
+        /// What the server's pass or its filing of what the replica said
+        /// failed with; [`Error::Misuse`] when the server still sends after
+        /// ten passes, or another server holds the relay's lock.
+        pub async fn sync<S: Senders>(
+            &mut self,
+            server: &Server<S, Capture>,
+            capture: &Capture,
+        ) -> Result<Vec<Sent>, Error> {
+            let mut all = Vec::new();
+            for _ in 0..PASSES {
+                if server.pass_now().await?.is_none() {
+                    return Err(Error::Misuse(
+                        "another server holds the relay's lock: no pass ran".into(),
+                    ));
+                }
+                let sent = capture.take(self.id);
+                if sent.is_empty() {
+                    return Ok(all);
+                }
+                for message in &sent {
+                    self.receive(&message.message);
+                }
+                if let Some(up) = self.up() {
+                    server
+                        .receive(self.id, &prost::Message::encode_to_vec(&up))
+                        .await?;
+                    self.delivered(&up);
+                }
+                all.extend(sent);
+            }
+            Err(Error::Misuse(format!(
+                "the server still sends to {} after {PASSES} passes",
+                self.id
+            )))
+        }
+    }
+}
+
+/// The kit's replica is the protocol's model behind a host's words: held
+/// to the golden messages here, as the model is in its own tests.
+#[cfg(test)]
+mod tests {
     use super::*;
+    use crate::conformance::{golden, GOLDEN, GOLDEN_KEPT, KEPT_ITEMS};
+    use crate::fixtures::ItemRow;
 
-    /// A record: written on a replica, filed on the server under it.
-    #[derive(sqlx::FromRow, Clone, Debug, crate::Row)]
-    #[row(table = "readings", schema = "fixture", mirror = "record")]
-    pub struct Reading {
-        pub id: Uuid,
-        pub replica_id: Uuid,
-        pub value: String,
+    /// The golden adoption's messages of `steps`, as a server sent them.
+    fn adoption(steps: &[&str]) -> Vec<Sent> {
+        let text = std::fs::read_to_string(GOLDEN_KEPT).expect("the golden adoption");
+        golden(&text)
+            .into_iter()
+            .filter(|(step, _, _)| steps.contains(&step.as_str()))
+            .enumerate()
+            .map(|(i, (_, _, message))| Sent {
+                audience: "test".to_owned(),
+                replica: Uuid::nil(),
+                id: i.to_string(),
+                message,
+            })
+            .collect()
     }
 
-    #[derive(Clone, PartialEq, prost::Message)]
-    pub struct ReadingRow {
-        #[prost(string, tag = "1")]
-        pub id: String,
-        #[prost(string, tag = "2")]
-        pub replica_id: String,
-        #[prost(string, tag = "3")]
-        pub value: String,
+    fn names(replica: &Replica) -> Vec<(String, String)> {
+        replica
+            .rows::<ItemRow>("items")
+            .unwrap()
+            .into_iter()
+            .map(|(key, row)| (key, row.name))
+            .collect()
     }
 
-    pub fn reading_to_wire(reading: Reading) -> Result<ReadingRow, MapError> {
-        Ok(ReadingRow {
-            id: reading.id.to_string(),
-            replica_id: reading.replica_id.to_string(),
-            value: reading.value,
-        })
-    }
-
-    /// The server's decoding has the bug that refuses "poison", while `BUGGY`.
-    pub fn reading_from_wire(row: ReadingRow) -> Result<Reading, MapError> {
-        if row.value == "poison" && BUGGY.get() {
-            return Err(MapError::new("a value this build cannot decode"));
+    #[test]
+    fn a_replica_adopting_keeps_what_it_is_named_and_holds_what_it_is_sent() {
+        let [a, b, c] = KEPT_ITEMS;
+        let mut replica = Replica::adopting(Uuid::nil());
+        for sent in adoption(&["adopt"]) {
+            assert_ne!(replica.receive(&sent.message), Received::Malformed);
         }
-        Ok(Reading {
-            id: row.id.parse()?,
-            replica_id: row.replica_id.parse()?,
-            value: row.value,
-        })
+        assert_eq!(names(&replica), [(b.to_owned(), "b2".to_owned())]);
+        let kept: Vec<String> = replica.kept("items").into_keys().collect();
+        assert_eq!(kept, [a, c], "adopted, as their identity names them");
+        assert_eq!(replica.digest("items").count, 3, "every row it holds");
+        assert!(replica.confirmation().rejected.is_empty());
     }
-}
 
-/// A copy of the database's `schemas` — every table and sequence — kept in
-/// the database itself, as a backup is: [`restore`] puts the database back
-/// as it was, as restoring the backup would.
-#[cfg(feature = "postgres")]
-pub async fn back_up(conn: &mut crate::Conn, schemas: &[&str]) {
-    sqlx::raw_sql("DROP SCHEMA IF EXISTS backup CASCADE; CREATE SCHEMA backup;")
-        .execute(&mut *conn)
-        .await
-        .expect("a schema for the copy");
-    for (schema, table) in tables(conn, schemas).await {
-        sqlx::raw_sql(&format!(
-            "CREATE TABLE backup.\"{schema}.{table}\" AS TABLE \"{schema}\".\"{table}\""
-        ))
-        .execute(&mut *conn)
-        .await
-        .expect("a table copied");
+    #[test]
+    fn a_replica_adopting_rejects_what_it_lacks_to_be_sent_whole() {
+        let [a, b, c] = KEPT_ITEMS;
+        let mut replica = Replica::adopting(Uuid::nil());
+        replica.lacks("items", c.as_bytes());
+        for sent in adoption(&["adopt"]) {
+            replica.receive(&sent.message);
+        }
+        let kept: Vec<String> = replica.kept("items").into_keys().collect();
+        assert_eq!(kept, [a]);
+        assert_eq!(names(&replica), [(b.to_owned(), "b2".to_owned())]);
+        let up = replica.up().expect("something to say");
+        let rejected: Vec<(String, String, String)> = up
+            .rejected
+            .iter()
+            .map(|r| {
+                let key = r.key.clone().unwrap_or_default().parts.join("|");
+                (r.table.clone(), key, r.reason.clone())
+            })
+            .collect();
+        assert_eq!(
+            rejected,
+            [("items".to_owned(), c.to_owned(), "not held".to_owned())]
+        );
+        assert_eq!(replica.confirmation().rejected, up.rejected);
+        replica.delivered(&up);
+        assert!(replica.up().is_none(), "said, and nothing new since");
+        assert!(replica.confirmation().rejected.is_empty());
+        assert_eq!(
+            replica.confirmation().sequence,
+            up.sequence,
+            "the last it applied, said again"
+        );
     }
-    sqlx::raw_sql(
-        "CREATE TABLE backup.sequences (schemaname TEXT, sequencename TEXT, last_value BIGINT, called BOOLEAN)",
-    )
-    .execute(&mut *conn)
-    .await
-    .expect("a table for the sequences");
-    sqlx::query(
-        "INSERT INTO backup.sequences \
-         SELECT schemaname, sequencename, last_value, last_value IS NOT NULL \
-           FROM pg_sequences WHERE schemaname = ANY($1)",
-    )
-    .bind(schemas)
-    .execute(&mut *conn)
-    .await
-    .expect("the sequences copied");
-}
 
-/// The database put back as [`back_up`] found it.
-#[cfg(feature = "postgres")]
-pub async fn restore(conn: &mut crate::Conn, schemas: &[&str]) {
-    sqlx::raw_sql("SET session_replication_role = replica")
-        .execute(&mut *conn)
-        .await
-        .expect("no trigger fires");
-    for (schema, table) in tables(conn, schemas).await {
-        sqlx::raw_sql(&format!(
-            "DELETE FROM \"{schema}\".\"{table}\"; \
-             INSERT INTO \"{schema}\".\"{table}\" SELECT * FROM backup.\"{schema}.{table}\""
-        ))
-        .execute(&mut *conn)
-        .await
-        .expect("a table restored");
+    #[test]
+    fn a_replica_holding_nothing_rejects_what_it_is_named_and_does_not_hold() {
+        let mut replica = Replica::new(Uuid::nil());
+        for sent in adoption(&["adopt"]) {
+            replica.receive(&sent.message);
+        }
+        assert!(replica.kept("items").is_empty());
+        let rejected = replica.up().expect("its rejections").rejected;
+        assert_eq!(rejected.len(), 2, "a and c: not held");
     }
-    let sequences: Vec<(String, String, Option<i64>, bool)> =
-        sqlx::query_as("SELECT * FROM backup.sequences")
-            .fetch_all(&mut *conn)
-            .await
-            .expect("the sequences");
-    for (schema, sequence, value, called) in sequences {
-        sqlx::query("SELECT setval(format('%I.%I', $1::text, $2::text), $3, $4)")
-            .bind(schema)
-            .bind(sequence)
-            .bind(value.unwrap_or(1))
-            .bind(called)
-            .execute(&mut *conn)
-            .await
-            .expect("a sequence restored");
+
+    #[test]
+    fn a_replica_says_the_versions_it_was_given_with_whatever_it_says() {
+        let mut replica = Replica::new(Uuid::nil());
+        for sent in adoption(&["provision"]) {
+            replica.receive(&sent.message);
+        }
+        replica.says_versions([("items", "2")]);
+        let said = |up: &Up| -> Vec<(String, String)> {
+            up.versions
+                .iter()
+                .map(|v| (v.table.clone(), v.version.clone()))
+                .collect()
+        };
+        let expected = [("items".to_owned(), "2".to_owned())];
+        assert_eq!(said(&replica.up().unwrap()), expected);
+        assert_eq!(said(&replica.confirmation()), expected);
+        assert_eq!(replica.tables(), ["items"]);
+        assert_eq!(names(&replica).len(), 3);
     }
-    sqlx::raw_sql("SET session_replication_role = origin")
-        .execute(&mut *conn)
-        .await
-        .expect("triggers back");
-}
 
-#[cfg(feature = "postgres")]
-async fn tables(conn: &mut crate::Conn, schemas: &[&str]) -> Vec<(String, String)> {
-    sqlx::query_as(
-        "SELECT table_schema, table_name FROM information_schema.tables \
-          WHERE table_type = 'BASE TABLE' AND table_schema = ANY($1) ORDER BY 1, 2",
-    )
-    .bind(schemas)
-    .fetch_all(&mut *conn)
-    .await
-    .expect("the tables")
-}
+    #[test]
+    fn what_a_replica_makes_of_a_message_is_the_corpus_outcome() {
+        let text = std::fs::read_to_string(GOLDEN).expect("the golden messages");
+        let mut replica = Replica::new(Uuid::nil());
+        for (step, outcome, bytes) in golden(&text) {
+            if outcome == "lost" {
+                continue;
+            }
+            let received = replica.receive(&bytes);
+            let word = format!("{received:?}").to_lowercase();
+            assert_eq!(word, outcome, "{step}");
+        }
+        assert_eq!(replica.receive(b"not a message"), Received::Malformed);
+    }
 
-/// `up` from `sender` filed as the server files it: in a transaction of its
-/// own.
-#[cfg(feature = "postgres")]
-pub async fn file<P: Sync + 'static>(
-    pool: &crate::DbPool,
-    codecs: &[crate::wire::Codec<P>],
-    up: &crate::envelope::Up,
-    sender: Uuid,
-    known: &P,
-) {
-    file_apart(pool, codecs, up, sender, known).await;
-    compare(pool, codecs, sender).await;
-}
+    #[test]
+    fn what_messages_carried_is_read_off_them() {
+        let [a, b, c] = KEPT_ITEMS;
+        let row = |key: &str| ("items".to_owned(), key.to_owned());
+        let provision = carried(&adoption(&["provision"]));
+        assert!(provision.snapshot);
+        assert_eq!(provision.upserts, [row(a), row(b), row(c)]);
+        assert!(provision.kept.is_empty() && provision.deletes.is_empty());
+        let adopt = carried(&adoption(&["adopt"]));
+        assert_eq!(adopt.upserts, [row(b)]);
+        assert_eq!(adopt.kept, [row(a), row(c)]);
+        let mut garbled = adoption(&["provision"]);
+        garbled.iter_mut().for_each(|s| s.message = vec![0xff]);
+        assert_eq!(carried(&garbled), Carried::default());
+    }
 
-/// `up` from `sender` filed, and its digests left waiting to be compared.
-#[cfg(feature = "postgres")]
-pub async fn file_apart<P: Sync + 'static>(
-    pool: &crate::DbPool,
-    codecs: &[crate::wire::Codec<P>],
-    up: &crate::envelope::Up,
-    sender: Uuid,
-    known: &P,
-) {
-    let mut tx = pool.begin().await.expect("a transaction");
-    crate::filing::file(&mut tx, codecs, up, sender, known, i64::MAX)
-        .await
-        .expect("filed");
-    tx.commit().await.expect("committed");
-}
-
-/// The digests `replica` sent that wait, compared as the relay compares
-/// them beside its passes; answers the tables that differed, `None` when
-/// none waited.
-#[cfg(feature = "postgres")]
-pub async fn compare<P: Sync + 'static>(
-    pool: &crate::DbPool,
-    codecs: &[crate::wire::Codec<P>],
-    replica: Uuid,
-) -> Option<Vec<String>> {
-    let mut tx = pool.begin().await.expect("a transaction");
-    let claimed = crate::filing::claim(&mut tx, Some(replica))
-        .await
-        .expect("claimed");
-    tx.commit().await.expect("committed");
-    let claimed = claimed?;
-    Some(
-        crate::filing::compare(
-            pool,
-            None,
-            codecs,
-            &claimed,
-            crate::run::server::Settings::default().compare_timeout,
-        )
-        .await
-        .expect("compared"),
-    )
-}
-
-/// What `replica` says once it applied every message the server sent it up
-/// to `sequence`, as a replica says it: the message's epoch, sequence, nonce
-/// and seal. The nonce is the one the server records at that sequence — the
-/// last it sent, or the last it was told of — and any other between them,
-/// where the server records none.
-#[cfg(feature = "postgres")]
-pub async fn confirmation(
-    pool: &crate::DbPool,
-    replica: Uuid,
-    sequence: u64,
-) -> crate::envelope::Up {
-    let (epoch, secret, nonce): (Uuid, Vec<u8>, Option<i64>) = sqlx::query_as(
-        "SELECT e.epoch, e.secret, \
-                (SELECT CASE WHEN c.last_sequence = $2 THEN c.last_nonce \
-                             WHEN r.applied_sequence = $2 THEN r.applied_nonce END \
-                   FROM sync.replicas r FULL JOIN sync.chains c USING (replica_id) \
-                  WHERE replica_id = $1) \
-           FROM sync.epoch e",
-    )
-    .bind(replica)
-    .bind(i64::try_from(sequence).expect("a sequence"))
-    .fetch_one(pool)
-    .await
-    .expect("the epoch");
-    let nonce = nonce.map_or(1, |n| u64::try_from(n).expect("a nonce"));
-    crate::envelope::Up {
-        protocol: crate::envelope::PROTOCOL,
-        epoch: epoch.to_string(),
-        sequence,
-        nonce,
-        mac: crate::envelope::seal(&secret, replica, epoch, sequence, nonce),
-        ..crate::envelope::Up::default()
+    #[test]
+    fn an_upload_says_what_it_holds_back_at_least_a_millisecond_old() {
+        let up = Upload::new()
+            .holding("readings", 3, Some(Duration::from_micros(10)))
+            .holding("logs", 1, None)
+            .message();
+        let backlog = up.backlog.expect("a backlog");
+        let said: Vec<(&str, u64, u64)> = backlog
+            .tables
+            .iter()
+            .map(|t| (t.table.as_str(), t.unsent, t.oldest_ms))
+            .collect();
+        assert_eq!(said, [("readings", 3, 1), ("logs", 1, 0)]);
+        assert!(up.tables.is_empty());
+        let none = Upload::default().holding_nothing().message();
+        assert_eq!(none.backlog, Some(messages::Backlog::default()));
+        assert_ne!(
+            Upload::new().message().uploads,
+            none.uploads,
+            "a fresh number each"
+        );
+        let encoded = Upload::new().holding_nothing().encoded();
+        assert!(Up::decode(encoded.as_slice()).unwrap().backlog.is_some());
     }
 }

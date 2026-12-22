@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { States } from './contract/types.js'
 import states from './contract/fixtures/states.js'
-import { gridOf, into, levelUnder, tilesOf, type Level, type Place } from './grid.js'
+import { clustersFrom, gridOf, into, levelUnder, tilesOf, type Level, type Place, type Tile } from './grid.js'
 import { translator } from './i18n.js'
 
 const t = translator('en')
@@ -138,3 +138,67 @@ describe('into and levelUnder', () => {
     expect(into(flat, flat.clusters[0]!)).toEqual([])
   })
 })
+
+describe('payloads', () => {
+  it('carry what the host says of a replica on its tile, and on none it says nothing of', () => {
+    const tiles = tilesOf(fleet, t, {
+      payload: (replica) => (replica === id(4) ? { openable: true } : undefined),
+    })
+    expect(tiles.find((tile) => tile.replica === id(4))?.payload).toEqual({ openable: true })
+    expect(tiles.filter((tile) => 'payload' in tile)).toHaveLength(1)
+    const grid = gridOf(tiles)
+    expect(grid.clusters[0]!.tiles[0]).toMatchObject({ replica: id(4), payload: { openable: true } })
+  })
+})
+
+describe('clustersFrom', () => {
+  // The host's server placed the tiles itself, in its order, and says of
+  // each place whether a person may open it a level down.
+  const tile = (n: number, state: string): Tile<{ openable: boolean }> => ({
+    replica: id(n),
+    name: `Register ${n}`,
+    audience: 'registers',
+    standing: {
+      state,
+      tone: state === 'synced' ? 'ok' : state === 'silent' ? 'silent' : 'attention',
+      label: state,
+    },
+    payload: { openable: n % 2 === 0 },
+  })
+
+  it('keeps the server’s order of places and of tiles, and counts what is not settled', () => {
+    const clusters = clustersFrom([
+      {
+        key: 's',
+        label: 'South',
+        tiles: [tile(1, 'synced'), tile(2, 'synced')],
+        payload: { drillable: true },
+      },
+      { key: 'n', label: 'North', tiles: [tile(3, 'synced'), tile(4, 'awaiting_fix'), tile(5, 'silent')] },
+      { key: null, label: null, tiles: [tile(6, 'silent')] },
+    ])
+    expect(clusters.map((c) => [c.key, c.label, c.trouble, c.worst])).toEqual([
+      ['s', 'South', 0, 'ok'],
+      ['n', 'North', 2, 'attention'],
+      ['', '', 1, 'silent'],
+    ])
+    expect(clusters[1]!.tiles.map((x) => x.replica)).toEqual([id(3), id(4), id(5)])
+    expect(clusters[0]!.payload).toEqual({ drillable: true })
+    expect('payload' in clusters[1]!).toBe(false)
+    expect(clusters[1]!.tiles[1]!.payload).toEqual({ openable: true })
+    expect(
+      into(
+        { level: 'region', deeper: 'store', trail: [], clusters, total: 6, tones: grid().tones },
+        clusters[1]!,
+      ),
+    ).toEqual([{ level: 'region', key: 'n', label: 'North' }])
+  })
+
+  it('labels the tiles placed nowhere as the host says, and has nothing of no places', () => {
+    const [nowhere] = clustersFrom([{ key: null, label: null, tiles: [] }], { nowhere: 'Unplaced' })
+    expect(nowhere).toEqual({ key: '', label: 'Unplaced', tiles: [], trouble: 0, worst: 'ok' })
+    expect(clustersFrom([])).toEqual([])
+  })
+})
+
+const grid = () => gridOf(tilesOf(fleet, t))

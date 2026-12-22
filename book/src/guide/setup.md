@@ -72,6 +72,21 @@ a replica's tests drive the replica.
 A replica that is not written in Rust needs none of this: it follows
 [the replica protocol](../protocol.md), and only the server uses the crate.
 
+## What a host may add
+
+Two features add to either side, and build with it:
+
+- **`utoipa`** — the answers of `status`, `lifecycle` and `bulk` derive
+  `utoipa::ToSchema`, so a server serving them as they are lists them in
+  its OpenAPI: every type and field described, every field required (an
+  absent value is `null`).
+- **`testkit`** — what a host's tests drive the engine with:
+  `testkit::messages`, the protocol's messages; `testkit::Replica`, a
+  replica written from [the protocol](../protocol.md), in memory; and, on
+  the server, `testkit::Capture`, a transport that keeps what it is handed,
+  for `Replica::sync` to apply. A server's tests need no replica's build:
+  turn it on in its `[dev-dependencies]`.
+
 ## Outside this repository
 
 The shop reaches the engine by path, because it lives next to it; a project

@@ -4,13 +4,15 @@
 //! engine's replica (the other build): where the two disagree, one of them
 //! breaks the protocol, and the conformance suite says which.
 
+#[cfg(any(feature = "postgres", feature = "testkit"))]
+use crate::envelope::Rejected;
 use crate::envelope::{Body, ToReplica, Up};
 use prost::Message as _;
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(feature = "postgres")]
+#[cfg(all(test, feature = "postgres"))]
 use {
-    crate::envelope::Rejected, crate::relay::Transport, crate::testkit::Walk, crate::Error,
-    std::collections::VecDeque, std::future::Future, std::sync::Mutex, uuid::Uuid,
+    crate::fixtures::Walk, crate::relay::Transport, crate::Error, std::collections::VecDeque,
+    std::future::Future, std::sync::Mutex, uuid::Uuid,
 };
 
 /// A row, by its table and its key's text.
@@ -78,6 +80,16 @@ struct Snapshot {
     named: BTreeSet<Row>,
 }
 
+/// What a row kept is found by in the system a replica adopts from: its
+/// identity, or — named by its key alone — its key's text.
+fn found_by(row: &Row, identity: &[u8]) -> (String, Vec<u8>) {
+    let by = match identity.is_empty() {
+        true => row.1.as_bytes().to_vec(),
+        false => identity.to_vec(),
+    };
+    (row.0.clone(), by)
+}
+
 /// What a message did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Received {
@@ -94,6 +106,7 @@ pub(crate) enum Received {
 
 impl Received {
     /// What the corpora call it.
+    #[cfg(test)]
     pub(crate) fn outcome(&self) -> &'static str {
         match self {
             Received::Applied => "applied",
@@ -154,6 +167,14 @@ pub(crate) struct Model {
     /// what that system has (Appendix B): a row kept that it does not hold
     /// it adopts, as its identity says, rather than rejects.
     pub(crate) adopting: bool,
+    /// The rows it adopted and has not been sent since: what it holds of
+    /// each is the identity it was named by.
+    pub(crate) adopted: BTreeSet<Row>,
+    /// What the other system lacks, of a replica adopting: each row by its
+    /// table and what it is found by — its identity, or its key's text when
+    /// it is named by its key alone. A row kept that it lacks is rejected,
+    /// to be sent whole.
+    pub(crate) lacks: BTreeSet<(String, Vec<u8>)>,
 }
 
 /// The largest number a server sends: 2^63 - 1.
@@ -377,8 +398,11 @@ impl Model {
                         }
                         if self.deleted.contains_key(&row) {
                             self.reject(row, "held back", sequence, true);
-                        } else if self.adopting {
+                        } else if self.adopting
+                            && !self.lacks.contains(&found_by(&row, &kept.identity))
+                        {
                             self.rejections.remove(&row);
+                            self.adopted.insert(row.clone());
                             self.rows.insert(row, kept.identity.clone());
                         } else {
                             self.reject(row, "not held", sequence, false);
@@ -464,6 +488,7 @@ impl Model {
             self.rejections.remove(&row);
             self.taken[entry].1.push(row.1.clone());
             self.retired.remove(&row);
+            self.adopted.remove(&row);
             self.rows.insert(row, bytes);
         }
         took
@@ -620,7 +645,7 @@ impl Model {
     /// heard of it — never before every rejection of it is reported, which
     /// one `Up` here always does — or always, while it has a gap to say.
     /// `None` when it has nothing to say.
-    #[cfg(feature = "postgres")]
+    #[cfg(any(feature = "postgres", feature = "testkit"))]
     pub(crate) fn up(&self) -> Option<Up> {
         let rejected: Vec<Rejected> = self
             .rejections
@@ -686,6 +711,7 @@ impl Model {
 
     /// `up` was made: the deletes of rows of its own it carries go under
     /// its number, forgotten once the server answers it.
+    #[cfg(test)]
     pub(crate) fn carried(&mut self, up: &Up) {
         let Some(number) = up.uploads.first() else {
             return;
@@ -701,7 +727,7 @@ impl Model {
     }
 
     /// The uplink took `up`.
-    #[cfg(feature = "postgres")]
+    #[cfg(any(feature = "postgres", feature = "testkit"))]
     pub(crate) fn delivered(&mut self, up: &Up) {
         for rejected in &up.rejected {
             let key = rejected
@@ -721,7 +747,7 @@ impl Model {
     }
 
     /// Rows it holds that point at a row it neither holds nor refused.
-    #[cfg(feature = "postgres")]
+    #[cfg(all(test, feature = "postgres"))]
     pub(crate) fn orphans(&self, rules: &Rules) -> Vec<(Row, Row)> {
         let mut out = Vec::new();
         for ((table, key), bytes) in &self.rows {
@@ -736,6 +762,7 @@ impl Model {
 }
 
 /// What a replica's handler says of a wish (PROTOCOL.md 4.5).
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Handled {
     Applied,
@@ -745,18 +772,22 @@ pub(crate) enum Handled {
 
 /// A setting row as the model reads it out of the bytes that carry it: its
 /// key, its desired value and its version.
+#[cfg(test)]
 pub(crate) type Read = fn(&str, &[u8]) -> Option<(String, i64, i64)>;
 
 /// A setting row as the model writes it: its table, key, value and version,
 /// in the table's encoding.
+#[cfg(test)]
 pub(crate) type Write = fn(&str, &str, i64, i64) -> Vec<u8>;
 
 /// One wish handed to its handler: the wish's id and version.
+#[cfg(test)]
 pub(crate) type Handed = (String, u64);
 
 /// A replica's own settings and its answers to the server's wishes, as
 /// PROTOCOL.md 4.5 and 7 say a replica keeps them: the other half of a
 /// [`Model`], which holds the wishes the server sent among its rows.
+#[cfg(test)]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Holder {
     /// Each setting row it holds: its value and its version.
@@ -779,8 +810,10 @@ pub(crate) struct Holder {
 
 /// Upload numbers: a fresh one on every send, never repeated — not even by
 /// a copy of a replica restored, which section 7's random numbers ensure.
+#[cfg(test)]
 static UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+#[cfg(test)]
 impl Holder {
     fn note(&mut self, row: Row) {
         *self.noted.entry(row).or_default() += 1;
@@ -1016,6 +1049,7 @@ impl Holder {
 }
 
 /// The wishes a modelled replica holds, as the server sent them.
+#[cfg(test)]
 pub(crate) fn held_wishes(model: &Model) -> Vec<crate::envelope::Wish> {
     model
         .rows
@@ -1026,7 +1060,7 @@ pub(crate) fn held_wishes(model: &Model) -> Vec<crate::envelope::Wish> {
 }
 
 /// How the transport misbehaves, out of 100 sends.
-#[cfg(feature = "postgres")]
+#[cfg(all(test, feature = "postgres"))]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Faults {
     /// Sends it does not take.
@@ -1036,12 +1070,12 @@ pub(crate) struct Faults {
 }
 
 /// The messages waiting for one replica, in order: each one's id and bytes.
-#[cfg(feature = "postgres")]
+#[cfg(all(test, feature = "postgres"))]
 type Queue = VecDeque<(String, Vec<u8>)>;
 
 /// A transport that keeps each replica's messages in a queue of its own, in
 /// the order it took them, and fails sends as `faults` says.
-#[cfg(feature = "postgres")]
+#[cfg(all(test, feature = "postgres"))]
 pub(crate) struct Wire {
     pub(crate) queues: Mutex<BTreeMap<Uuid, Queue>>,
     pub(crate) faults: Mutex<Faults>,
@@ -1050,7 +1084,7 @@ pub(crate) struct Wire {
     pub(crate) failed: Mutex<(usize, usize)>,
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(test, feature = "postgres"))]
 impl Wire {
     pub(crate) fn new(seed: u64) -> Self {
         Wire {
@@ -1095,7 +1129,7 @@ impl Wire {
     }
 }
 
-#[cfg(feature = "postgres")]
+#[cfg(all(test, feature = "postgres"))]
 impl Transport for Wire {
     fn send(
         &self,
@@ -1180,7 +1214,7 @@ mod tests {
     #[test]
     fn the_model_keeps_adopts_or_rejects_what_the_golden_adoption_keeps() {
         use crate::conformance::{GOLDEN_KEPT, KEPT_ITEMS};
-        use crate::testkit::ItemRow;
+        use crate::fixtures::ItemRow;
         let text = std::fs::read_to_string(GOLDEN_KEPT).expect("the golden adoption");
         let messages = golden(&text);
         let expected: BTreeMap<String, serde_json::Value> = text

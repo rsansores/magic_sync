@@ -20,15 +20,37 @@ import type { Direction, DownFlow, UpFlow } from './flow.js'
 import { lasting, since, until } from './format.js'
 import type { Translate } from './i18n.js'
 
-/** How to say things: the messages, the locale, and the server's time now. */
-export interface Speech {
+/** How a host says times, in place of the dashboard's own `Intl`: through
+ * its own i18n, the way every other screen of it says one. Each is given
+ * the server's time now, which every time in an answer is measured
+ * against. A count needs no hook: the messages take it as a number, and a
+ * host's own `t` writes it as it writes every number. */
+export interface Formats {
+  /** "3 hr. ago", for a moment in the past. */
+  since?: (at: number, now: number) => string
+  /** "in 2 min.", for a moment to come. */
+  until?: (at: number, now: number) => string
+  /** "6 min", for how long something has lasted, in ms. */
+  lasting?: (ms: number) => string
+}
+
+/** How to say things: the messages, the locale, the server's time now and,
+ * when the host gives them, its own ways of saying a time. */
+export interface Speech extends Formats {
   t: Translate
   locale: string
   now: number
 }
 
-const ago = (at: number, speech: Speech) => since(at, speech.now, speech.locale)
-const ahead = (at: number, speech: Speech) => until(at, speech.now, speech.locale)
+/** A moment in the past, as the host says it, else as the dashboard does. */
+export const ago = (at: number, speech: Speech) =>
+  speech.since?.(at, speech.now) ?? since(at, speech.now, speech.locale)
+/** A moment to come, as the host says it, else as the dashboard does. */
+export const ahead = (at: number, speech: Speech) =>
+  speech.until?.(at, speech.now) ?? until(at, speech.now, speech.locale)
+/** How long something has lasted, as the host says it, else as the
+ * dashboard does. */
+export const span = (ms: number, speech: Speech) => speech.lasting?.(ms) ?? lasting(ms, speech.locale)
 
 /** Why this dashboard cannot read an answer, when it cannot. */
 export function mismatchOf(answer: { contract: number }, t: Translate): string | null {
@@ -199,7 +221,7 @@ export function upChips(table: UpFlow, speech: Speech): Chip[] {
   if (table.oldestAt != null)
     chips.push({
       kind: 'oldest',
-      text: t('chip.oldest', { for: lasting(speech.now - table.oldestAt, speech.locale) }),
+      text: t('chip.oldest', { for: span(speech.now - table.oldestAt, speech) }),
     })
   return chips
 }
@@ -210,9 +232,9 @@ export function upChips(table: UpFlow, speech: Speech): Chip[] {
 export function describeFlow(table: UpFlow, speech: Speech): string {
   const { t } = speech
   if (table.lastFiledAt == null) return t('flow.never')
-  const ago = since(table.lastFiledAt, speech.now, speech.locale)
-  if (table.flow === 'stalled') return t('flow.stalled', { since: ago })
-  return table.unsent + table.unfiled > 0 ? t('flow.live', { since: ago }) : t('flow.idle', { since: ago })
+  const last = ago(table.lastFiledAt, speech)
+  if (table.flow === 'stalled') return t('flow.stalled', { since: last })
+  return table.unsent + table.unfiled > 0 ? t('flow.live', { since: last }) : t('flow.idle', { since: last })
 }
 
 /** The line the settled are folded into: "3 more tables up to date", or,

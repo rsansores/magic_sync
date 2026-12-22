@@ -6,7 +6,7 @@ import { computed, toValue, type MaybeRefOrGetter } from 'vue'
 import type { WishEntry, WishListing } from '../core/contract/types.js'
 import { nameOf } from '../core/derive.js'
 import { describeWish, mismatchOf } from '../core/describe.js'
-import type { Messages } from '../core/i18n.js'
+import type { Messages, Translate } from '../core/i18n.js'
 import { useDashboardI18n } from './i18n.js'
 import { lookup, type Names } from './useSyncDashboard.js'
 
@@ -20,12 +20,17 @@ export interface WishesOptions {
   setting?: (wish: WishEntry) => string | undefined
   locale?: MaybeRefOrGetter<string | undefined>
   messages?: MaybeRefOrGetter<Messages | undefined>
+  /** The host's translator, saying every message in place of the
+   * dashboard's own: given its keys and their parameters, raw. A getter of
+   * it (`() => t`): a bare function is read as one. */
+  translate?: MaybeRefOrGetter<Translate | undefined>
 }
 
 export function useWishes(options: WishesOptions) {
   const { t, locale } = useDashboardI18n(
     () => toValue(options.locale),
     () => toValue(options.messages),
+    () => toValue(options.translate),
   )
   const answer = computed(() => toValue(options.wishes))
   const error = computed(() => (answer.value ? mismatchOf(answer.value, t) : null))

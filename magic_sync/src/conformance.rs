@@ -5,9 +5,9 @@
 //! applied by the sqlite side's suite. The two sides never build together;
 //! the golden file is what holds each to the other.
 
+use crate::fixtures::{from_wire, to_wire, Item, ItemRow};
 #[cfg(feature = "sqlite")]
 use crate::row::Row;
-use crate::testkit::{from_wire, to_wire, Item, ItemRow};
 use crate::wire::Codec;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -1469,7 +1469,7 @@ mod server {
                 .await
                 .unwrap();
                 let applied =
-                    crate::testkit::confirmation(&pool, replica, u64::try_from(last).unwrap())
+                    crate::fixtures::confirmation(&pool, replica, u64::try_from(last).unwrap())
                         .await;
                 server
                     .receive(replica, &applied.encode_to_vec())
@@ -1912,7 +1912,7 @@ mod server {
         let key = |parts: &[&str]| Key {
             parts: parts.iter().map(|p| (*p).to_owned()).collect(),
         };
-        let confirming = |sequence: u64| crate::testkit::confirmation(&pool, replica, sequence);
+        let confirming = |sequence: u64| crate::fixtures::confirmation(&pool, replica, sequence);
         let up = |number: u64| Up {
             uploads: vec![number],
             protocol: crate::envelope::PROTOCOL,

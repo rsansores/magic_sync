@@ -3,7 +3,7 @@
 // the head office's "did the registers take the new brightness?". Its look
 // is in `magic_sync_dashboard/styles.css`.
 import type { WishEntry, WishListing } from '../core/contract/types.js'
-import type { Messages } from '../core/i18n.js'
+import type { Messages, Translate } from '../core/i18n.js'
 import { useWishes } from './useWishes.js'
 import type { Names } from './useSyncDashboard.js'
 
@@ -13,6 +13,8 @@ const props = defineProps<{
   setting?: (wish: WishEntry) => string | undefined
   locale?: string
   messages?: Messages
+  /** The host's translator, in place of the dashboard's own messages. */
+  translate?: Translate
 }>()
 
 const { rows, error, loading, t, locale } = useWishes({
@@ -21,6 +23,7 @@ const { rows, error, loading, t, locale } = useWishes({
   setting: (wish) => props.setting?.(wish),
   locale: () => props.locale,
   messages: () => props.messages,
+  translate: () => props.translate,
 })
 </script>
 

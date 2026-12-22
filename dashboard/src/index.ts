@@ -11,6 +11,7 @@ export type {
   SyncDashboard as SyncDashboardState,
   SyncDashboardOptions,
   Names,
+  Standings,
 } from './vue/useSyncDashboard.js'
 
 // Where one row is: next to the row, in the host's own listing.

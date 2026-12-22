@@ -26,6 +26,13 @@ of its own. The answers serialize as they are; return them untouched, and the
 dashboard of the same version reads them — an answer of another contract
 version it refuses, saying so, rather than draw it wrong.
 
+The engine's words for what failed — a driver's error, why a row was
+refused — name tables, columns and hosts. A server that keeps them in its
+log answers `overview.redacted()` and `listing.redacted()`: every
+`last_error` none and every `reason` empty, how many failed and when kept.
+With the `utoipa` feature, every answer has its schema for your OpenAPI
+([Set up a project](setup.md#what-a-host-may-add)).
+
 > **What happens:** the overview reads only what the engine records, so it
 > answers in milliseconds for hundreds of replicas that are caught up — a
 > fifth of a second at worst, while a whole fleet has rows on their way — and
@@ -122,6 +129,14 @@ tiles and the replicas that need attention (`v-model:state`), and the
 counters count them once you pass the states, which hold every replica:
 without them, the counters are the engine's counts.
 
+A system whose server judges its replicas itself — weighing what only it
+knows, over every replica rather than the page's — passes its judgement as
+it is: `standings`, where each replica stands, ahead of `combine` and the
+engine; `counts`, the counters as it counted them. A system whose server
+places the replicas passes its clusters through `clustersFrom`, in its
+order, and a tile or a cluster carries a `payload` of its own — whether a
+person may open it, say.
+
 ## Where one row is
 
 "Which registers hold this product?" is asked next to the product, in your own
@@ -155,7 +170,10 @@ Its look is CSS variables (`--msd-accent`, `--msd-ok`, …) you may set to your
 own tokens on any ancestor; the defaults keep every text at a contrast of
 4.5:1 or more, which a test of the stylesheet holds them to. Its words are
 English or Spanish, following your `vue-i18n` locale, each a whole sentence
-whose counts take the locale's plural forms. A system with a design system of
+whose counts take the locale's plural forms — or your own: `translate` says
+every message with your translator, given its key and its parameters raw,
+and `formats` says how long ago, until when and how long in your own way.
+A system with a design system of
 its own skips the ready-made component and draws the same answers with its
 own parts, through `useSyncDashboard` and the sentence functions of
 `magic_sync_dashboard/core`: the package's README says how.

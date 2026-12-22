@@ -701,7 +701,7 @@ async fn walk_wishes(pool: SqlitePool, seed: u64) {
         golden_codecs(),
     )
     .await;
-    let mut walk = crate::testkit::Walk(seed);
+    let mut walk = crate::fixtures::Walk(seed);
     let mut model = Model::default();
     model.receive(
         &ending(BASE, 0, "provisioned", &[]),

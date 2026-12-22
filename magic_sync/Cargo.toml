@@ -18,6 +18,15 @@ documentation = "https://docs.rs/magic_sync"
 # applies on sqlite.
 postgres = ["sqlx/postgres", "dep:hmac", "dep:rand", "dep:sha2"]
 sqlite = ["sqlx/sqlite"]
+# `utoipa::ToSchema` for every answer a dashboard reads (`status`, the
+# lifecycle's and the bulk loads'), and for a replica's own progress: the
+# schemas of a host's OpenAPI document, each type and field described.
+utoipa = ["dep:utoipa"]
+# What a host's tests drive the engine with: the protocol's messages, a
+# replica that speaks the protocol in memory, the uploads a replica sends
+# and, on the server, a transport that keeps what it is handed. Builds with
+# either side.
+testkit = ["dep:rand"]
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
@@ -32,10 +41,11 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
+utoipa = { version = "5", optional = true, features = ["chrono", "uuid"] }
 uuid = { version = "1", features = ["serde", "v7"] }
 
 [package.metadata.docs.rs]
-features = ["postgres"]
+features = ["postgres", "utoipa", "testkit"]
 
 [dev-dependencies]
 # `#[sqlx::test]`, which builds a database of its own for each test.

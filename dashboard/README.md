@@ -202,13 +202,28 @@ no copy of it. A
 `Tone` — `attention`, `off`, `silent`, `unknown`, `moving`, `ok`, worst first
 — is what your design system colours a state by.
 
+A server that judges its replicas itself passes its judgement as it is:
+`standings`, where each replica stands (`{ [replica]: { state, tone, label
+} }`, or a getter of a function answering one), ahead of `combine` and the
+engine — a replica it does not answer for stands where those say — and
+`counts`, the counters it counted over every replica (`[{ state, tone,
+label, n }]`), in place of what the page can count. A server that places
+the replicas itself passes its places through `clustersFrom([{ key, label,
+tiles, payload }], { nowhere })`, which keeps its order and says each
+cluster's trouble and worst tone. A tile (`tilesOf`'s `payload`) and a
+cluster carry a `payload` of yours: whether a person may open it, say.
+
+A function you pass a composable is passed as a getter of it (`translate:
+() => t`), as every option is: a bare function would be read as the getter.
+
 `useSyncDashboard` keeps the server's time moving while it is called in a
 component's `setup` or an effect scope; called anywhere else it has nothing to
 tie a timer to, and the times it says stay as of the last answer.
 
 Everything that does not need Vue — the types, `summarize`, `pageOf`,
 `progressOf`, `tilesOf`, `gridOf`, `downOf`, `upOf`, `drawnOf`, `attentionOf`,
-`countersOf`, `checksOf`, the sentence functions and `translator` — is also in
+`countersOf`, `checksOf`, `clustersFrom`, the sentence functions and
+`translator` — is also in
 `magic_sync_dashboard/core`, as pure functions of the answers.
 
 ## Languages
@@ -226,6 +241,14 @@ always:
   fr: { 'replica.pending': { one: '{n} modification en route.', other: '{n} modifications en route.' } },
 }
 ```
+
+Or say every message yourself: `translate` (the composables, and every
+component as a prop) is your translator, given the dashboard's key and its
+parameters raw — a count as a number, for you to write and pick the plural
+of. Times are said with `Intl.RelativeTimeFormat` unless you pass `formats`:
+`since(at, now)` ("3 min. ago"), `until(at, now)` ("in 5 min.") and
+`lasting(ms)` ("6 min"), each a function of yours; the sentence
+functions of the core take them in their `speech`.
 
 ## Versions
 

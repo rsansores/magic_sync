@@ -7,7 +7,7 @@ import type { RowProgress } from '../core/contract/types.js'
 import { nameOf } from '../core/derive.js'
 import { describePlace, mismatchOf } from '../core/describe.js'
 import { collator } from '../core/format.js'
-import type { Messages } from '../core/i18n.js'
+import type { Messages, Translate } from '../core/i18n.js'
 import { useDashboardI18n } from './i18n.js'
 import { lookup, type Names } from './useSyncDashboard.js'
 
@@ -18,12 +18,17 @@ export interface RowPlacesOptions {
   names?: MaybeRefOrGetter<Names | undefined>
   locale?: MaybeRefOrGetter<string | undefined>
   messages?: MaybeRefOrGetter<Messages | undefined>
+  /** The host's translator, saying every message in place of the
+   * dashboard's own: given its keys and their parameters, raw. A getter of
+   * it (`() => t`): a bare function is read as one. */
+  translate?: MaybeRefOrGetter<Translate | undefined>
 }
 
 export function useRowPlaces(options: RowPlacesOptions) {
   const { t, locale } = useDashboardI18n(
     () => toValue(options.locale),
     () => toValue(options.messages),
+    () => toValue(options.translate),
   )
   const answer = computed(() => toValue(options.places))
   const error = computed(() => (answer.value ? mismatchOf(answer.value, t) : null))

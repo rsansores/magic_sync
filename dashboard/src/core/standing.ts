@@ -6,8 +6,7 @@
 
 import type { ReplicaCounts, ReplicaState } from './contract/types.js'
 import { knowsReplicaState, type ReplicaRow } from './derive.js'
-import { lasting, since, until } from './format.js'
-import type { Speech } from './describe.js'
+import { ago, ahead, span, type Speech } from './describe.js'
 import type { Translate } from './i18n.js'
 
 /** The colour of a state, in one word, worst first: waits for a fix, cut
@@ -85,7 +84,7 @@ const owedDown = (r: ReplicaRow) =>
 /** The engine's own check: whether the replica applies what it is sent and
  * says it is there. */
 export function syncCheck(r: ReplicaRow, speech: Speech): Check {
-  const { t, locale, now } = speech
+  const { t, now } = speech
   const base = { key: 'sync', label: t('check.sync') }
   const heard = r.lastHeardAt ?? r.heardAt
   if (r.state === 'awaiting_fix')
@@ -98,29 +97,29 @@ export function syncCheck(r: ReplicaRow, speech: Speech): Check {
       line:
         r.retryAt == null
           ? t('check.sync.unreachable')
-          : t('check.sync.retry', { until: until(r.retryAt, now, locale) }),
+          : t('check.sync.retry', { until: ahead(r.retryAt, speech) }),
     }
   if (r.state === 'silent' && heard != null)
     return {
       ...base,
       status: 'failing',
       tone: 'silent',
-      line: t('check.sync.silent', { for: lasting(now - heard, locale) }),
+      line: t('check.sync.silent', { for: span(now - heard, speech) }),
     }
   if (heard == null) return { ...base, status: 'unknown', line: t('check.sync.never') }
-  const ago = since(heard, now, locale)
+  const heardAgo = ago(heard, speech)
   if (r.state === 'catching_up') {
     const working = { ...base, status: 'working' as const }
     if (r.backlog && r.backlog.setAside > 0)
       return { ...working, line: t('check.sync.set_aside', { n: r.backlog.setAside }) }
     if (r.backlog?.waits && !owedDown(r))
-      return { ...working, line: t('check.sync.uploading', { since: ago }) }
-    return { ...working, line: t('check.sync.applying', { since: ago }) }
+      return { ...working, line: t('check.sync.uploading', { since: heardAgo }) }
+    return { ...working, line: t('check.sync.applying', { since: heardAgo }) }
   }
   return {
     ...base,
     status: knowsReplicaState(r.state) ? 'ok' : 'unknown',
-    line: t('check.sync.heard', { since: ago }),
+    line: t('check.sync.heard', { since: heardAgo }),
   }
 }
 
@@ -170,10 +169,9 @@ export interface Attention {
  * the engine's order, and a cause is said only within the state it
  * explains. */
 export function lineOf(r: ReplicaRow, speech: Speech): string {
-  const { t, locale, now } = speech
+  const { t } = speech
   const heard = r.lastHeardAt ?? r.heardAt
-  const lastHeard = () =>
-    heard == null ? t('line.never') : t('line.heard', { since: since(heard, now, locale) })
+  const lastHeard = () => (heard == null ? t('line.never') : t('line.heard', { since: ago(heard, speech) }))
   switch (r.state) {
     case 'awaiting_fix':
       if (r.unfiled > 0) return t('line.unfiled', { n: r.unfiled })
@@ -181,11 +179,9 @@ export function lineOf(r: ReplicaRow, speech: Speech): string {
       if (r.parked > 0) return t('line.parked', { n: r.parked })
       return t('check.sync.fix', { n: r.awaitingFix })
     case 'unreachable':
-      return r.retryAt == null
-        ? t('line.unreachable')
-        : t('line.retry', { until: until(r.retryAt, now, locale) })
+      return r.retryAt == null ? t('line.unreachable') : t('line.retry', { until: ahead(r.retryAt, speech) })
     case 'silent':
-      return heard == null ? t('line.never') : t('line.silent', { since: since(heard, now, locale) })
+      return heard == null ? t('line.never') : t('line.silent', { since: ago(heard, speech) })
     case 'catching_up': {
       if (r.backlog && r.backlog.setAside > 0) return t('line.set_aside', { n: r.backlog.setAside })
       const moving = r.pending + r.owed

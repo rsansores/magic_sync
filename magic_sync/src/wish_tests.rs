@@ -190,7 +190,7 @@ async fn a_wish_stands_as_its_replica_answered_it(pool: crate::DbPool) {
     assert_eq!(state().await, [(WishState::Pending, None, 70)]);
     world.catch_up(a, &mut model).await;
     let first = held_wishes(&model).remove(0);
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&first, "waiting", "away"),
@@ -202,7 +202,7 @@ async fn a_wish_stands_as_its_replica_answered_it(pool: crate::DbPool) {
         state().await,
         [(WishState::Waiting, Some("away".to_owned()), 70)]
     );
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&first, "applied", ""),
@@ -218,7 +218,7 @@ async fn a_wish_stands_as_its_replica_answered_it(pool: crate::DbPool) {
         [(WishState::Pending, None, 80)],
         "a new wish"
     );
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&first, "refused", "no"),
@@ -233,7 +233,7 @@ async fn a_wish_stands_as_its_replica_answered_it(pool: crate::DbPool) {
     );
     world.catch_up(a, &mut model).await;
     let second = held_wishes(&model).remove(0);
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&second, "applied", ""),
@@ -246,7 +246,7 @@ async fn a_wish_stands_as_its_replica_answered_it(pool: crate::DbPool) {
         [(WishState::Pending, None, 80)],
         "another replica cannot answer it"
     );
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&second, "superseded", "changed here"),
@@ -265,7 +265,7 @@ async fn a_wish_stands_as_its_replica_answered_it(pool: crate::DbPool) {
         .unwrap();
     tx.commit().await.unwrap();
     world.catch_up(a, &mut model).await;
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&second, "applied", ""),
@@ -293,7 +293,7 @@ async fn a_final_answer_stands_against_a_late_one_unless_restated(pool: crate::D
     let wish = held_wishes(&model).remove(0);
     let file = |up: Up| {
         let world = &world;
-        async move { crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await }
+        async move { crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await }
     };
     let state = || async {
         let wishes = world.wishes(std::slice::from_ref(&key)).await;
@@ -340,7 +340,7 @@ async fn a_replica_whose_settings_or_answers_differ_is_provisioned_again(pool: c
     world.catch_up(a, &mut model).await;
     holder.carry(&model, read_setting, |_| crate::model::Handled::Applied);
     let up = holder.up(write_setting).unwrap();
-    crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
     holder.filed(&up.uploads);
     let held = || async {
         sqlx::query_as::<_, (i64, i64)>("SELECT level, revision FROM fixture.screens")
@@ -363,7 +363,7 @@ async fn a_replica_whose_settings_or_answers_differ_is_provisioned_again(pool: c
             .execute(&world.pool)
             .await
             .unwrap();
-            crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+            crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
             world.count(resyncs).await
         }
     };
@@ -398,7 +398,7 @@ async fn a_replica_whose_settings_or_answers_differ_is_provisioned_again(pool: c
     }
     let up = gone.up(write_setting).expect("its delete");
     assert_eq!(up.tables[0].deletes.len(), 1, "{up:?}");
-    crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
     assert!(held().await.is_empty(), "the server lets go of it");
 }
 
@@ -413,7 +413,7 @@ async fn an_answer_that_does_not_read_is_kept_for_a_fix(pool: crate::DbPool) {
     world.desire(screen(a, 70), None).await;
     world.catch_up(a, &mut model).await;
     let wish = held_wishes(&model).remove(0);
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&wish, "forgotten", ""),
@@ -437,7 +437,7 @@ async fn an_answer_that_does_not_read_is_kept_for_a_fix(pool: crate::DbPool) {
         count: 1,
         fingerprint: envelope::fingerprint(vec![line]),
     }];
-    crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
     assert_eq!(
         world
             .count("SELECT count(*) FROM sync.notes WHERE kind = 'resync' AND done_at IS NULL")
@@ -584,7 +584,7 @@ async fn a_replica_with_a_wish_unanswered_is_catching_up(pool: crate::DbPool) {
         (noted("module"), "waiting"),
         (noted("stale"), "superseded"),
     ] {
-        crate::testkit::file(
+        crate::fixtures::file(
             &world.pool,
             &world.codecs,
             &answer(wish, outcome, "why"),
@@ -730,7 +730,7 @@ impl World {
         &self,
         wire: &Wire,
         replicas: &mut BTreeMap<Uuid, Walked>,
-        walk: &mut crate::testkit::Walk,
+        walk: &mut crate::fixtures::Walk,
     ) {
         // Time enough passes for every wait to be over: a replica that
         // asks to be provisioned again too soon is, then, and digests are
@@ -779,13 +779,13 @@ impl World {
                 for confirming in [first, !first] {
                     if confirming {
                         if let Some(up) = walked.model.up() {
-                            crate::testkit::file(&self.pool, &self.codecs, &up, *replica, &())
+                            crate::fixtures::file(&self.pool, &self.codecs, &up, *replica, &())
                                 .await;
                             walked.model.delivered(&up);
                             moved = true;
                         }
                     } else if let Some(up) = walked.holder.up(write_setting) {
-                        crate::testkit::file(&self.pool, &self.codecs, &up, *replica, &()).await;
+                        crate::fixtures::file(&self.pool, &self.codecs, &up, *replica, &()).await;
                         if walk.below(5) > 0 {
                             walked.holder.filed(&up.uploads);
                             walked.holder.forget(&walked.model);
@@ -874,7 +874,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
     ];
     let world = &provisioned(pool, codecs, replicas, partition).await;
     use crate::model::Handled;
-    let mut walk = crate::testkit::Walk(seed);
+    let mut walk = crate::fixtures::Walk(seed);
     let wire = Wire::new(seed);
     let mut walked: BTreeMap<Uuid, Walked> = world
         .replicas
@@ -986,7 +986,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
                 // digest says so.
                 let w = walked.get_mut(&replica).unwrap();
                 if let Some(up) = w.holder.up(write_setting) {
-                    crate::testkit::file(&world.pool, &world.codecs, &up, replica, &()).await;
+                    crate::fixtures::file(&world.pool, &world.codecs, &up, replica, &()).await;
                     w.holder.filed(&up.uploads);
                     w.holder.forget(&w.model);
                     uploaded |= backed_up;
@@ -998,7 +998,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
                 up.digests = w
                     .holder
                     .digests(&w.model, &["screens", "dials", crate::wish::TABLE]);
-                crate::testkit::file(&world.pool, &world.codecs, &up, replica, &()).await;
+                crate::fixtures::file(&world.pool, &world.codecs, &up, replica, &()).await;
             }
             53..73 => {
                 let w = walked.get_mut(&replica).unwrap();
@@ -1040,7 +1040,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
             }
             _ => {
                 if !backed_up {
-                    crate::testkit::back_up(
+                    crate::fixtures::back_up(
                         &mut world.pool.acquire().await.unwrap(),
                         &["fixture", "sync"],
                     )
@@ -1052,7 +1052,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
                         let w = walked.get_mut(&replica).unwrap();
                         w.holder.write(&row, walk.below(100) as i64 + 1);
                         let up = w.holder.up(write_setting).unwrap();
-                        crate::testkit::file(&world.pool, &world.codecs, &up, replica, &()).await;
+                        crate::fixtures::file(&world.pool, &world.codecs, &up, replica, &()).await;
                         w.holder.filed(&up.uploads);
                         w.holder.forget(&w.model);
                         uploaded = true;
@@ -1065,7 +1065,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
                     // carried out again.
                     answered.clear();
                     did.insert("the server restored");
-                    crate::testkit::restore(
+                    crate::fixtures::restore(
                         &mut world.pool.acquire().await.unwrap(),
                         &["fixture", "sync"],
                     )
@@ -1086,7 +1086,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
             up.digests = w
                 .holder
                 .digests(&w.model, &["screens", "dials", crate::wish::TABLE]);
-            crate::testkit::file(&world.pool, &world.codecs, &up, *replica, &()).await;
+            crate::fixtures::file(&world.pool, &world.codecs, &up, *replica, &()).await;
             let handled = w.holder.carry(&w.model, read_setting, |wish| {
                 if wish.version % 3 == 0 {
                     did.insert("refused");

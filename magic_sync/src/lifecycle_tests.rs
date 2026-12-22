@@ -960,12 +960,12 @@ async fn digests_of_a_forgotten_replica_are_not_compared(pool: crate::DbPool) {
             count: 1,
             fingerprint: envelope::fingerprint(vec!["not what it holds".to_owned()]),
         }],
-        ..crate::testkit::confirmation(&world.pool, a, last).await
+        ..crate::fixtures::confirmation(&world.pool, a, last).await
     };
     world.forget(Scope::Replicas(&[a])).await;
     world.file(a, &up).await;
     assert_eq!(
-        crate::testkit::compare(&world.pool, &world.codecs, a).await,
+        crate::fixtures::compare(&world.pool, &world.codecs, a).await,
         None
     );
     assert_eq!(

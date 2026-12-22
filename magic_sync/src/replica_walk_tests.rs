@@ -34,9 +34,9 @@
 
 use super::*;
 use crate::conformance::Forward;
+use crate::fixtures::Walk;
 use crate::model::{self, Model, Rules};
 use crate::replica::{Evict, Evictions, Pressure, Room};
-use crate::testkit::Walk;
 use std::collections::{BTreeMap, VecDeque};
 
 /// Rows the walk's server names: few, so the same rows come back. A price

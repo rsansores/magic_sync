@@ -3,6 +3,7 @@
 /// lowercase and hyphenated, an integer part decimal.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Key {
+    /// The key's parts, one per key column.
     #[prost(string, repeated, tag = "1")]
     pub parts: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
@@ -14,17 +15,22 @@ pub struct ToReplica {
     /// later one than its own does not act on it, and does not acknowledge it.
     #[prost(uint32, tag = "1")]
     pub protocol: u32,
+    /// The message itself.
     #[prost(oneof = "to_replica::Body", tags = "2, 3, 4")]
     pub body: ::core::option::Option<to_replica::Body>,
 }
 /// Nested message and enum types in `ToReplica`.
 pub mod to_replica {
+    /// The message itself.
     #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Body {
+        /// Rows to hold and rows to let go.
         #[prost(message, tag = "2")]
         Down(super::Down),
+        /// A snapshot is complete.
         #[prost(message, tag = "3")]
         EndSnapshot(super::EndSnapshot),
+        /// Uploads the server filed.
         #[prost(message, tag = "4")]
         Filed(super::Filed),
     }
@@ -32,6 +38,7 @@ pub mod to_replica {
 /// One table's part of a message: rows to hold, then rows to let go.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Table {
+    /// The table's name.
     #[prost(string, tag = "1")]
     pub table: ::prost::alloc::string::String,
     /// Rows to hold, each encoded as the table's own row.
@@ -67,8 +74,11 @@ pub struct Table {
 /// empty when the key alone is what it knows it by.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Kept {
+    /// The row's key.
     #[prost(message, optional, tag = "1")]
     pub key: ::core::option::Option<Key>,
+    /// What a replica that does not keep rows by their key knows it by; empty
+    /// when the key alone is what it knows it by.
     #[prost(bytes = "vec", tag = "2")]
     pub identity: ::prost::alloc::vec::Vec<u8>,
 }
@@ -81,6 +91,7 @@ pub struct Down {
     /// row the snapshot names, and lets go of the rest when the snapshot ends.
     #[prost(string, tag = "1")]
     pub snapshot_id: ::prost::alloc::string::String,
+    /// Each table's part, in the order to apply them.
     #[prost(message, repeated, tag = "2")]
     pub tables: ::prost::alloc::vec::Vec<Table>,
     /// Rises with every message the server sends, from 1 to 2^63 - 1: a replica
@@ -114,8 +125,10 @@ pub struct Down {
 /// reverse of the order `tables` lists them.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct EndSnapshot {
+    /// The snapshot that ends: as the Down that began it said.
     #[prost(string, tag = "1")]
     pub snapshot_id: ::prost::alloc::string::String,
+    /// The tables the snapshot provisioned, parents first.
     #[prost(string, repeated, tag = "2")]
     pub tables: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// As Down's.
@@ -130,8 +143,10 @@ pub struct EndSnapshot {
     /// As Down's.
     #[prost(uint64, tag = "6")]
     pub nonce: u64,
+    /// As Down's.
     #[prost(uint64, tag = "7")]
     pub previous_nonce: u64,
+    /// As Down's.
     #[prost(bytes = "vec", tag = "8")]
     pub mac: ::prost::alloc::vec::Vec<u8>,
 }
@@ -139,6 +154,7 @@ pub struct EndSnapshot {
 /// can be. The notes they carried are done.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Filed {
+    /// The numbers of the uploads filed.
     #[prost(uint64, repeated, tag = "1")]
     pub uploads: ::prost::alloc::vec::Vec<u64>,
 }
@@ -146,8 +162,10 @@ pub struct Filed {
 /// and the last message it applied. The transport says which replica sent it.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Up {
+    /// Rows the replica wrote, and rows of its own it deleted.
     #[prost(message, repeated, tag = "2")]
     pub tables: ::prost::alloc::vec::Vec<Table>,
+    /// Rows it could not take, or could not let go of.
     #[prost(message, repeated, tag = "3")]
     pub rejected: ::prost::alloc::vec::Vec<Rejected>,
     /// What the replica holds of each table sent down, to compare with what the
@@ -160,10 +178,13 @@ pub struct Up {
     /// once the replica applied every message recorded for it, and with a gap.
     #[prost(string, tag = "5")]
     pub epoch: ::prost::alloc::string::String,
+    /// As the last applied message carried it.
     #[prost(uint64, tag = "6")]
     pub sequence: u64,
+    /// As the last applied message carried it.
     #[prost(uint64, tag = "11")]
     pub nonce: u64,
+    /// As the last applied message carried it.
     #[prost(bytes = "vec", tag = "12")]
     pub mac: ::prost::alloc::vec::Vec<u8>,
     /// The number of this upload, when it carries rows: a fresh one on every
@@ -205,20 +226,25 @@ pub struct Up {
 /// The version of one table's mapping on a replica.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TableVersion {
+    /// The table's name.
     #[prost(string, tag = "1")]
     pub table: ::prost::alloc::string::String,
+    /// The version of its mapping: a label of the host's, empty when it
+    /// declares none.
     #[prost(string, tag = "2")]
     pub version: ::prost::alloc::string::String,
 }
 /// What a replica wrote that the server has not filed yet.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Backlog {
+    /// Each table with something on its way.
     #[prost(message, repeated, tag = "1")]
     pub tables: ::prost::alloc::vec::Vec<TableBacklog>,
 }
 /// One table's part of a backlog.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TableBacklog {
+    /// The table's name.
     #[prost(string, tag = "1")]
     pub table: ::prost::alloc::string::String,
     /// Rows not sent yet.
@@ -243,10 +269,13 @@ pub struct TableBacklog {
 /// is required.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Rejected {
+    /// The row's table.
     #[prost(string, tag = "1")]
     pub table: ::prost::alloc::string::String,
+    /// The row's key.
     #[prost(message, optional, tag = "2")]
     pub key: ::core::option::Option<Key>,
+    /// Why, as the replica says it.
     #[prost(string, tag = "3")]
     pub reason: ::prost::alloc::string::String,
     /// The message whose row, or delete, the replica refused: the server
@@ -254,6 +283,7 @@ pub struct Rejected {
     /// the row, or of another epoch.
     #[prost(string, tag = "4")]
     pub epoch: ::prost::alloc::string::String,
+    /// As the message carried it.
     #[prost(uint64, tag = "5")]
     pub sequence: u64,
     /// The replica did not take the row because it deleted it, a row of its
@@ -266,10 +296,13 @@ pub struct Rejected {
 /// their keys. Rows it retired, or rejected, are left out.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Digest {
+    /// The table's name.
     #[prost(string, tag = "1")]
     pub table: ::prost::alloc::string::String,
+    /// How many rows it holds.
     #[prost(uint64, tag = "2")]
     pub count: u64,
+    /// FNV-1a over the keys' text, sorted, each ended by a newline.
     #[prost(uint64, tag = "3")]
     pub fingerprint: u64,
 }
@@ -287,6 +320,7 @@ pub struct Wish {
     /// The setting's table, and its row's key.
     #[prost(string, tag = "3")]
     pub table: ::prost::alloc::string::String,
+    /// The setting's row's key.
     #[prost(message, optional, tag = "4")]
     pub key: ::core::option::Option<Key>,
     /// The row as wished, encoded as the setting's table's own row: the replica
@@ -309,6 +343,7 @@ pub struct Wish {
     /// "applied", "refused", "superseded" or "waiting"; empty with no answer.
     #[prost(string, tag = "10")]
     pub outcome: ::prost::alloc::string::String,
+    /// The replica's words on its answer; empty when it gives none.
     #[prost(string, tag = "11")]
     pub reason: ::prost::alloc::string::String,
     /// When it answered, RFC 3339, by the replica's clock.

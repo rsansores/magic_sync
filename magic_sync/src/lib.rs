@@ -62,9 +62,11 @@ pub mod envelope;
 mod error;
 #[cfg(feature = "postgres")]
 mod filing;
+#[cfg(test)]
+mod fixtures;
 #[cfg(feature = "postgres")]
 pub mod lifecycle;
-#[cfg(test)]
+#[cfg(any(test, feature = "testkit"))]
 mod model;
 #[cfg(feature = "postgres")]
 pub mod plan;
@@ -80,8 +82,8 @@ pub mod row;
 pub mod run;
 #[cfg(feature = "postgres")]
 pub mod status;
-#[cfg(test)]
-mod testkit;
+#[cfg(feature = "testkit")]
+pub mod testkit;
 pub mod wire;
 mod wish;
 

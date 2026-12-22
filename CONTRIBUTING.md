@@ -62,7 +62,7 @@ change to the list, made on purpose:
 rustup toolchain install nightly-2026-10-10 --profile minimal
 cargo install cargo-public-api --version 0.52.0 --locked
 for side in postgres sqlite; do
-  cargo +nightly-2026-10-10 public-api -p magic_sync --features $side -s > magic_sync/public-api/$side.txt
+  cargo +nightly-2026-10-10 public-api -p magic_sync --features $side,utoipa,testkit -s > magic_sync/public-api/$side.txt
 done
 ```
 

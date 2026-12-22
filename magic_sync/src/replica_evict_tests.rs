@@ -451,7 +451,7 @@ async fn a_row_the_server_has_not_filed_never_goes_under_filed(pool: SqlitePool)
         ),
     )
     .await;
-    let mut walk = crate::testkit::Walk(0x5eed);
+    let mut walk = crate::fixtures::Walk(0x5eed);
     let mut written: Vec<Uuid> = Vec::new();
     for step in 0..60 {
         match walk.below(5) {

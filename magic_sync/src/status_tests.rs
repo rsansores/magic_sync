@@ -43,8 +43,8 @@ async fn progress_counts_only_what_a_replica_confirmed(pool: crate::DbPool) {
             .fetch_one(&mut *conn)
             .await
             .unwrap();
-    let ack = crate::testkit::confirmation(&world.pool, a, last as u64).await;
-    crate::testkit::file(&world.pool, &world.codecs, &ack, a, &()).await;
+    let ack = crate::fixtures::confirmation(&world.pool, a, last as u64).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &ack, a, &()).await;
 
     world.exec("UPDATE fixture.items SET name = 'one, renamed' WHERE id = $1 AND partition_id = $2 AND $3 <> ''", one, "x").await;
     world.exec("UPDATE fixture.items SET retired_at = now() WHERE id = $1 AND partition_id = $2 AND $3 <> ''", two, "x").await;
@@ -155,7 +155,7 @@ async fn a_replica_called_synced_holds_exactly_what_it_should(pool: crate::DbPoo
         ),
     };
     chaos.failing(20);
-    let mut walk = crate::testkit::Walk(0xACC0);
+    let mut walk = crate::fixtures::Walk(0xACC0);
     let mut synced_seen = 0;
     let should = || async {
         sqlx::query_as::<_, (Uuid, String)>(
@@ -366,7 +366,7 @@ async fn the_overview_says_what_each_replica_and_table_waits_on(pool: crate::DbP
             backlog: Some(envelope::Backlog { tables }),
             ..envelope::Up::default()
         };
-        crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+        crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
     };
     say(vec![envelope::TableBacklog {
         table: "sales".into(),
@@ -427,7 +427,7 @@ async fn a_replica_is_behind_only_on_what_waits(pool: crate::DbPool) {
             }),
             ..envelope::Up::default()
         };
-        crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+        crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
         sqlx::query(
             "UPDATE sync.replicas SET backlog_at = now() - make_interval(secs => $2) \
               WHERE replica_id = $1",
@@ -473,7 +473,7 @@ async fn a_replica_quiet_for_longer_than_it_said_is_silent(pool: crate::DbPool) 
                 keepalive_ms,
                 ..envelope::Up::default()
             };
-            crate::testkit::file(&world.pool, &world.codecs, &up, replica, &()).await;
+            crate::fixtures::file(&world.pool, &world.codecs, &up, replica, &()).await;
         }
     };
     let quiet_for = |replica: Uuid, seconds: f64| {
@@ -626,7 +626,7 @@ async fn a_status_judges_by_what_the_server_kept(pool: crate::DbPool) {
         }),
         ..envelope::Up::default()
     };
-    crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
     sqlx::query(
         "UPDATE sync.replicas SET last_heard_at = now() - interval '200 seconds' WHERE replica_id = $1",
     )
@@ -665,7 +665,7 @@ async fn no_replica_is_silent_for_a_time_no_server_listened(pool: crate::DbPool)
         keepalive_ms: 60_000,
         ..envelope::Up::default()
     };
-    crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
     sqlx::query(
         "UPDATE sync.replicas SET last_heard_at = now() - interval '1 hour' WHERE replica_id = $1",
     )
@@ -928,7 +928,7 @@ async fn the_json_a_dashboard_reads_is_the_contract(pool: crate::DbPool) {
         let pool = world.pool.clone();
         let codecs = &world.codecs;
         async move {
-            crate::testkit::file(&pool, codecs, &up, from, &()).await;
+            crate::fixtures::file(&pool, codecs, &up, from, &()).await;
         }
     };
     say(
@@ -1036,6 +1036,99 @@ async fn the_json_a_dashboard_reads_is_the_contract(pool: crate::DbPool) {
         .await
         .unwrap();
     let states = world.engine.states(&mut conn, Scope::All).await.unwrap();
+
+    // Redacted, an answer is the same but for the engine's words for what
+    // failed, which this one has of every kind.
+    fn blanked(value: serde_json::Value, words: &mut usize) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::Object(fields) => Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(name, value)| match (name.as_str(), value) {
+                        ("last_error", Value::String(_)) | ("reason", Value::String(_)) => {
+                            *words += 1;
+                            let blank = if name == "reason" {
+                                Value::from("")
+                            } else {
+                                Value::Null
+                            };
+                            (name, blank)
+                        }
+                        (_, value) => (name, blanked(value, words)),
+                    })
+                    .collect(),
+            ),
+            Value::Array(items) => {
+                Value::Array(items.into_iter().map(|v| blanked(v, words)).collect())
+            }
+            other => other,
+        }
+    }
+    let mut words = 0;
+    assert_eq!(
+        serde_json::to_value(overview.clone().redacted()).unwrap(),
+        blanked(serde_json::to_value(&overview).unwrap(), &mut words),
+    );
+    for (what, list) in [
+        (
+            "parked",
+            overview
+                .health
+                .parked
+                .first
+                .iter()
+                .filter(|p| p.last_error.is_some())
+                .count(),
+        ),
+        (
+            "quarantine",
+            overview
+                .health
+                .quarantine
+                .first
+                .iter()
+                .filter(|q| !q.reason.is_empty())
+                .count(),
+        ),
+        (
+            "inbox",
+            overview
+                .health
+                .inbox
+                .first
+                .iter()
+                .filter(|u| !u.reason.is_empty())
+                .count(),
+        ),
+        (
+            "failing",
+            overview
+                .health
+                .failing
+                .first
+                .iter()
+                .filter(|f| f.last_error.is_some())
+                .count(),
+        ),
+        (
+            "replicas",
+            overview
+                .replicas
+                .first
+                .iter()
+                .filter(|r| r.last_error.is_some())
+                .count(),
+        ),
+    ] {
+        assert!(list > 0, "the overview has words for what failed in {what}");
+    }
+    assert!(words >= 5);
+    let mut words = 0;
+    assert_eq!(
+        serde_json::to_value(listing.clone().redacted()).unwrap(),
+        blanked(serde_json::to_value(&listing).unwrap(), &mut words),
+    );
 
     // Then `one` changes, `two` retires and `four` is written, for every
     // state of a row.
@@ -1622,7 +1715,7 @@ async fn a_refused_row_sent_again_is_on_its_way(pool: crate::DbPool) {
     let one = world.item("one").await;
     world.pass(&wire).await;
     let carried = world.last_sent(a).await;
-    let mut said = crate::testkit::confirmation(&world.pool, a, carried).await;
+    let mut said = crate::fixtures::confirmation(&world.pool, a, carried).await;
     said.rejected = vec![Rejected {
         held_back: false,
         table: "items".to_owned(),
@@ -1633,7 +1726,7 @@ async fn a_refused_row_sent_again_is_on_its_way(pool: crate::DbPool) {
         epoch: world.epoch().await.to_string(),
         sequence: carried,
     }];
-    crate::testkit::file(&world.pool, &world.codecs, &said, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &said, a, &()).await;
     world
         .exec(
             "UPDATE fixture.items SET name = $3 WHERE id = $1 AND partition_id = $2",

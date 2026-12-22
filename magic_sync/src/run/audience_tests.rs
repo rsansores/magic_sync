@@ -460,7 +460,7 @@ async fn digests_are_compared_against_the_replicas_audience(pool: PgPool) {
                 .unwrap();
             let up = Up {
                 digests,
-                ..crate::testkit::confirmation(&world.pool, world.erp, last).await
+                ..crate::fixtures::confirmation(&world.pool, world.erp, last).await
             };
             world
                 .server
@@ -524,7 +524,7 @@ async fn a_comparison_out_of_time_shows_in_a_status_until_one_is_compared(pool: 
             count: 1,
             fingerprint: fingerprint([REGION.to_owned()]),
         }],
-        ..crate::testkit::confirmation(&world.pool, world.erp, u64::try_from(last).unwrap()).await
+        ..crate::fixtures::confirmation(&world.pool, world.erp, u64::try_from(last).unwrap()).await
     }
     .encode_to_vec();
     let failure = || async {

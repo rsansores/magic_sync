@@ -287,8 +287,8 @@ async fn a_kept_row_the_replica_does_not_hold_is_rejected_and_arrives_whole_on_t
     assert_eq!(world.fingerprinted(c).await, 2);
 
     let digests = model.digests(&["items"]);
-    crate::testkit::file_apart(&world.pool, &world.codecs, &digests, c, &()).await;
-    let differed = crate::testkit::compare(&world.pool, &world.codecs, c).await;
+    crate::fixtures::file_apart(&world.pool, &world.codecs, &digests, c, &()).await;
+    let differed = crate::fixtures::compare(&world.pool, &world.codecs, c).await;
     assert_eq!(differed, Some(Vec::new()), "its digests agree");
 }
 
@@ -312,8 +312,8 @@ async fn digests_agree_after_an_adoption(pool: crate::DbPool) {
     world.took(&wire, a, &mut model);
     world.say(a, &mut model).await;
     let digests = model.digests(&["items"]);
-    crate::testkit::file_apart(&world.pool, &world.codecs, &digests, a, &()).await;
-    let differed = crate::testkit::compare(&world.pool, &world.codecs, a).await;
+    crate::fixtures::file_apart(&world.pool, &world.codecs, &digests, a, &()).await;
+    let differed = crate::fixtures::compare(&world.pool, &world.codecs, a).await;
     assert_eq!(differed, Some(Vec::new()), "its digests agree");
     let resyncs: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM sync.notes WHERE kind = 'resync' AND replica_id = $1 \
@@ -369,19 +369,19 @@ async fn a_replica_of_an_earlier_protocol_resumes_from_scratch(pool: crate::DbPo
     let wire = Wire::new(0);
     world.item("one").await;
     let mut model = world.provisioned_with(&wire, a).await;
-    let mut earlier = crate::testkit::confirmation(&world.pool, a, world.last_sent(a).await).await;
+    let mut earlier = crate::fixtures::confirmation(&world.pool, a, world.last_sent(a).await).await;
     earlier.protocol = 1;
-    crate::testkit::file(&world.pool, &world.codecs, &earlier, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &earlier, a, &()).await;
     // The same said again in a later protocol — held back by the
     // transport, of the build it rolled back from — raises nothing.
     let mut held_back = earlier.clone();
     held_back.protocol = envelope::PROTOCOL;
-    crate::testkit::file(&world.pool, &world.codecs, &held_back, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &held_back, a, &()).await;
     let elsewhere = envelope::Up {
         protocol: envelope::PROTOCOL,
         ..envelope::Up::default()
     };
-    crate::testkit::file(&world.pool, &world.codecs, &elsewhere, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &elsewhere, a, &()).await;
     world.suspend(Scope::Replicas(&[a])).await;
     world.resume(Scope::Replicas(&[a])).await;
     world.pass(&wire).await;
@@ -668,7 +668,7 @@ async fn a_held_replica_of_an_earlier_protocol_is_provisioned_from_scratch(pool:
         protocol: 1,
         ..envelope::Up::default()
     };
-    crate::testkit::file(&world.pool, &world.codecs, &earlier, c, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &earlier, c, &()).await;
     world.live(c, true).await;
     world.pass(&wire).await;
     let took = world.took(&wire, c, &mut Model::default());
