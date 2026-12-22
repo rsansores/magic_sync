@@ -34,7 +34,9 @@ redacted: `overview.redacted()` and `listing.redacted()` — every
 `last_error` and `compare_failure` none and every `reason` empty, how many
 failed and when (`compare_failed_at`) kept — and `wishes.redacted()`, whose
 reasons keep the engine's part alone (`this replica's database refuses
-it`) and a handler's own reasons, which are yours, whole. The other
+it`, `its handler panicked`, `this build cannot read the row wished`) and a
+handler's own reasons, which are yours, whole — so a handler answers with
+words for an operator, never an error's text. The other
 answers (`states`, `progress`, `rows`, `loads`, `retention`) hold none. A
 replica's own `ReplicaStatus` keeps its words, for a screen on the
 replica.

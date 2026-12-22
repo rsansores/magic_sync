@@ -52,7 +52,7 @@ export default {
         "answered_at": "2026-01-01T00:00:00.123456Z",
         "key": "00000000-0000-7000-8000-000000000001|00000000-0000-7000-8000-000000000006",
         "note": null,
-        "reason": "why",
+        "reason": "this build cannot read the row wished: `level` is not a 64-bit integer",
         "replica": "00000000-0000-7000-8000-000000000001",
         "state": "applied",
         "table": "screens",

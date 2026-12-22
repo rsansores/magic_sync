@@ -582,9 +582,10 @@ async fn a_replica_with_a_wish_unanswered_is_catching_up(pool: crate::DbPool) {
     // message, as a replica sends them, beside a handler's own.
     let refused = "this replica's database refuses it: CHECK constraint failed: settings.value";
     let panicked = "its handler panicked: the module is gone";
+    let unread = "this build cannot read the row wished: `level` is not a 64-bit integer";
     for (wish, outcome, why) in [
         (noted("night"), "refused", refused),
-        (noted(""), "applied", "why"),
+        (noted(""), "applied", unread),
         (noted("module"), "waiting", panicked),
         (noted("stale"), "superseded", "why"),
     ] {
@@ -655,7 +656,7 @@ async fn a_replica_with_a_wish_unanswered_is_catching_up(pool: crate::DbPool) {
             Some("why".to_owned()),
             Some(panicked.to_owned()),
             None,
-            Some("why".to_owned()),
+            Some(unread.to_owned()),
         ]
     );
     assert_eq!(
@@ -665,7 +666,7 @@ async fn a_replica_with_a_wish_unanswered_is_catching_up(pool: crate::DbPool) {
             Some("why".to_owned()),
             Some("its handler panicked".to_owned()),
             None,
-            Some("why".to_owned()),
+            Some("this build cannot read the row wished".to_owned()),
         ]
     );
     let mut unredacted = serde_json::to_value(&redacted).unwrap();
@@ -1292,6 +1293,10 @@ fn a_redacted_reason_keeps_the_engines_part_and_every_other_whole() {
         (
             "its handler panicked: at src/main.rs:3",
             "its handler panicked",
+        ),
+        (
+            "this build cannot read the row wished: invalid type: string \"x\", expected i64",
+            "this build cannot read the row wished",
         ),
         ("its handler panicked", "its handler panicked"),
         ("its handler panicked twice", "its handler panicked twice"),

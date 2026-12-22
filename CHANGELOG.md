@@ -21,9 +21,13 @@ Dashboard contract 2 (unchanged: descriptions only).
 - **Answers without the engine's words for what failed.** `redacted()` on
   every answer that can hold them. `WishListing::redacted` cuts the words a
   replica's engine adds to its own reasons (a database's error, a panic's
-  message), keeping `this replica's database refuses it` or `its handler
-  panicked`, and keeps every other reason — a handler's own, the host's —
-  whole. `redacted()` on `Overview`, `Listing`, `Health` and
+  message, a decode error), keeping the engine's sentence (`this replica's
+  database refuses it`, `its handler panicked`, `this build cannot read the
+  row wished`), and keeps every other reason — a handler's own, the host's
+  — whole: a handler answers with words for an operator (`Outcome`'s docs
+  say so). A replica writes every reason through one type, and words not
+  the engine's only after one of those sentences, which are protocol and
+  never reworded; the text a replica sends is the same as 0.9.0's. `redacted()` on `Overview`, `Listing`, `Health` and
   `ReplicaOverview` sets every
   `last_error` and `compare_failure` to `None` and every `reason` empty — a
   driver's error, a row's refusal or a failed comparison names tables,
