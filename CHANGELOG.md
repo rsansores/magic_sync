@@ -30,8 +30,17 @@ Dashboard contract 2 (unchanged: descriptions only).
   uploads, rows and backlog; `carried` says what a run of messages carried.
   On the server, `testkit::Capture` is a transport that keeps what it is
   handed, and `Replica::sync` runs the server's passes until it has nothing
-  more to send, each message applied and confirmed; `testkit::notes`, the
-  changes the engine noted, planned or not. The engine's own tests
+  more to send, each message applied and confirmed. A test reads and sets
+  the engine's own state through it rather than its tables: on the server
+  the changes noted (`notes`), the declarations an earlier build left
+  (`declared`, `declare_as`, `declared_as_digest`), the digests waiting
+  (`digests`), a backlog a replica said (`says_backlog`), the wishes and
+  their answers (`wished`, `answer_wish`) and the engine's tables, for a
+  test of a role's grants (`tables`); on a replica (`testkit::local`) what
+  waits to go up and since when (`waiting`, `waits`, `set_aside`,
+  `filed`), writes made as the engine applies or forgets them (`applying`,
+  `forgetting`), the last sweep (`swept_at`) and the schema a build left
+  (`schema_version`, `claim_schema_version`). The engine's own tests
   hold it to the protocol's golden messages. It builds with `postgres` —
   a server's tests need no replica's build. `Codec::declared_version` is
   the version of its mapping a codec declares, for a test replica to say

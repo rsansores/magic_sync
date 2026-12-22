@@ -838,6 +838,37 @@ impl core::marker::UnsafeUnpin for magic_sync::run::Backoff
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::run::Backoff
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::run::Backoff
 pub mod magic_sync::testkit
+pub mod magic_sync::testkit::local
+#[non_exhaustive] pub struct magic_sync::testkit::local::Waiting
+pub magic_sync::testkit::local::Waiting::key: alloc::string::String
+pub magic_sync::testkit::local::Waiting::noted_at: core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
+pub magic_sync::testkit::local::Waiting::sent: bool
+pub magic_sync::testkit::local::Waiting::set_aside: core::option::Option<alloc::string::String>
+pub magic_sync::testkit::local::Waiting::table: alloc::string::String
+impl core::clone::Clone for magic_sync::testkit::local::Waiting
+pub fn magic_sync::testkit::local::Waiting::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::local::Waiting
+impl core::cmp::PartialEq for magic_sync::testkit::local::Waiting
+pub fn magic_sync::testkit::local::Waiting::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::testkit::local::Waiting
+pub fn magic_sync::testkit::local::Waiting::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::testkit::local::Waiting
+impl core::marker::Freeze for magic_sync::testkit::local::Waiting
+impl core::marker::Send for magic_sync::testkit::local::Waiting
+impl core::marker::Sync for magic_sync::testkit::local::Waiting
+impl core::marker::Unpin for magic_sync::testkit::local::Waiting
+impl core::marker::UnsafeUnpin for magic_sync::testkit::local::Waiting
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::local::Waiting
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::local::Waiting
+pub async fn magic_sync::testkit::local::applying<T>(&mut magic_sync::Conn, impl core::ops::async_function::AsyncFnOnce(&mut magic_sync::Conn) -> T) -> core::result::Result<T, magic_sync::Error>
+pub async fn magic_sync::testkit::local::claim_schema_version(&mut magic_sync::Conn, i32) -> core::result::Result<(), magic_sync::Error>
+pub async fn magic_sync::testkit::local::filed(&mut magic_sync::Conn, &str, &[magic_sync::row::Key]) -> core::result::Result<u64, magic_sync::Error>
+pub async fn magic_sync::testkit::local::forgetting<T>(&mut magic_sync::Conn, impl core::ops::async_function::AsyncFnOnce(&mut magic_sync::Conn) -> T) -> core::result::Result<T, magic_sync::Error>
+pub async fn magic_sync::testkit::local::schema_version(&mut magic_sync::Conn) -> core::result::Result<core::option::Option<i32>, magic_sync::Error>
+pub async fn magic_sync::testkit::local::set_aside(&mut magic_sync::Conn, &str, &magic_sync::row::Key, &str) -> core::result::Result<bool, magic_sync::Error>
+pub async fn magic_sync::testkit::local::swept_at(&mut magic_sync::Conn, chrono::datetime::DateTime<chrono::offset::utc::Utc>) -> core::result::Result<u64, magic_sync::Error>
+pub async fn magic_sync::testkit::local::waiting(&mut magic_sync::Conn) -> core::result::Result<alloc::vec::Vec<magic_sync::testkit::local::Waiting>, magic_sync::Error>
+pub async fn magic_sync::testkit::local::waits(&mut magic_sync::Conn, &str, &magic_sync::row::Key, core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>) -> core::result::Result<(), magic_sync::Error>
 pub mod magic_sync::testkit::messages
 pub mod magic_sync::testkit::messages::to_replica
 pub enum magic_sync::testkit::messages::to_replica::Body

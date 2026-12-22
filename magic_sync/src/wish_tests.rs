@@ -1157,3 +1157,78 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
         }
     }
 }
+
+/// The test kit reads every wish as the server keeps it, and answers one as
+/// filing a replica's answer does: the engine's own read says the same.
+#[cfg(feature = "testkit")]
+#[sqlx::test(migrations = false)]
+async fn the_test_kit_reads_a_wish_and_answers_it_as_a_replica_does(pool: crate::DbPool) {
+    use crate::testkit::{answer_wish, wished};
+    let world = world(pool).await;
+    let [a, b] = world.replicas;
+    let mut conn = world.pool.acquire().await.unwrap();
+    assert!(wished(&mut conn).await.unwrap().is_empty());
+    let wish = world.desire(screen(a, 70), Some("ops")).await;
+    let key = screen(a, 0).key();
+    let text = crate::row::key_text(&key);
+    let kept = wished(&mut conn).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    let kept = &kept[0];
+    assert_eq!(
+        (
+            kept.id,
+            kept.replica,
+            kept.table.as_str(),
+            kept.key.as_str()
+        ),
+        (wish.id, a, "screens", text.as_str())
+    );
+    assert_eq!(kept.wanted["level"], 70);
+    assert_eq!(kept.note.as_deref(), Some("ops"));
+    assert_eq!(kept.state, WishState::Pending);
+    assert_eq!((kept.reason.as_deref(), kept.answered_at), (None, None));
+
+    let state = || async {
+        let wishes = world.wishes(std::slice::from_ref(&key)).await;
+        wishes
+            .into_iter()
+            .map(|w| (w.state, w.reason))
+            .collect::<Vec<_>>()
+    };
+    for (answer, reason) in [
+        (WishState::Waiting, Some("away")),
+        (WishState::Refused, Some("out of range")),
+        (WishState::Superseded, None),
+        (WishState::Applied, None),
+    ] {
+        assert!(answer_wish(&mut conn, a, "screens", &text, answer, reason)
+            .await
+            .unwrap());
+        assert_eq!(state().await, [(answer, reason.map(str::to_owned))]);
+        let kept = &wished(&mut conn).await.unwrap()[0];
+        assert_eq!((kept.state, kept.reason.as_deref()), (answer, reason));
+        assert!(kept.answered_at.is_some());
+    }
+    assert!(answer_wish(
+        &mut conn,
+        a,
+        "screens",
+        &text,
+        WishState::Pending,
+        Some("ignored")
+    )
+    .await
+    .unwrap());
+    assert_eq!(state().await, [(WishState::Pending, None)]);
+    assert!(
+        !answer_wish(&mut conn, b, "screens", &text, WishState::Applied, None)
+            .await
+            .unwrap(),
+        "another replica's setting has no wish"
+    );
+    assert!(
+        !answer_wish(&mut conn, a, "items", &text, WishState::Applied, None)
+            .await
+            .unwrap()
+    );
+}

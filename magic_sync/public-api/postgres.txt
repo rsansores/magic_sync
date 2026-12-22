@@ -2259,8 +2259,44 @@ impl core::marker::Unpin for magic_sync::testkit::Upload
 impl core::marker::UnsafeUnpin for magic_sync::testkit::Upload
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::Upload
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::Upload
+#[non_exhaustive] pub struct magic_sync::testkit::Wished
+pub magic_sync::testkit::Wished::answered_at: core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
+pub magic_sync::testkit::Wished::id: uuid::Uuid
+pub magic_sync::testkit::Wished::if_unchanged: bool
+pub magic_sync::testkit::Wished::key: alloc::string::String
+pub magic_sync::testkit::Wished::note: core::option::Option<alloc::string::String>
+pub magic_sync::testkit::Wished::reason: core::option::Option<alloc::string::String>
+pub magic_sync::testkit::Wished::replica: uuid::Uuid
+pub magic_sync::testkit::Wished::state: magic_sync::status::WishState
+pub magic_sync::testkit::Wished::table: alloc::string::String
+pub magic_sync::testkit::Wished::wanted: serde_json::value::Value
+pub magic_sync::testkit::Wished::wished_at: chrono::datetime::DateTime<chrono::offset::utc::Utc>
+impl core::clone::Clone for magic_sync::testkit::Wished
+pub fn magic_sync::testkit::Wished::clone(&self) -> Self
+impl core::cmp::PartialEq for magic_sync::testkit::Wished
+pub fn magic_sync::testkit::Wished::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::testkit::Wished
+pub fn magic_sync::testkit::Wished::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::testkit::Wished
+impl serde_core::ser::Serialize for magic_sync::testkit::Wished
+pub fn magic_sync::testkit::Wished::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl core::marker::Freeze for magic_sync::testkit::Wished
+impl core::marker::Send for magic_sync::testkit::Wished
+impl core::marker::Sync for magic_sync::testkit::Wished
+impl core::marker::Unpin for magic_sync::testkit::Wished
+impl core::marker::UnsafeUnpin for magic_sync::testkit::Wished
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::Wished
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::Wished
+pub async fn magic_sync::testkit::answer_wish(&mut magic_sync::Conn, uuid::Uuid, &str, &str, magic_sync::status::WishState, core::option::Option<&str>) -> core::result::Result<bool, magic_sync::Error>
 pub fn magic_sync::testkit::carried<'a>(impl core::iter::traits::collect::IntoIterator<Item = &'a magic_sync::testkit::Sent>) -> magic_sync::testkit::Carried
+pub async fn magic_sync::testkit::declare_as(&mut magic_sync::Conn, &str, &str, &str) -> core::result::Result<bool, magic_sync::Error>
+pub async fn magic_sync::testkit::declared(&mut magic_sync::Conn, &str) -> core::result::Result<core::option::Option<alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>>, magic_sync::Error>
+pub async fn magic_sync::testkit::declared_as_digest(&mut magic_sync::Conn, &str) -> core::result::Result<bool, magic_sync::Error>
+pub async fn magic_sync::testkit::digests(&mut magic_sync::Conn, uuid::Uuid) -> core::result::Result<alloc::vec::Vec<magic_sync::testkit::messages::Digest>, magic_sync::Error>
 pub async fn magic_sync::testkit::notes(&mut magic_sync::Conn) -> core::result::Result<alloc::vec::Vec<magic_sync::testkit::Note>, magic_sync::Error>
+pub async fn magic_sync::testkit::says_backlog(&mut magic_sync::Conn, uuid::Uuid, &magic_sync::testkit::messages::Backlog) -> core::result::Result<(), magic_sync::Error>
+pub async fn magic_sync::testkit::tables(&mut magic_sync::Conn) -> core::result::Result<alloc::vec::Vec<alloc::string::String>, magic_sync::Error>
+pub async fn magic_sync::testkit::wished(&mut magic_sync::Conn) -> core::result::Result<alloc::vec::Vec<magic_sync::testkit::Wished>, magic_sync::Error>
 pub mod magic_sync::wire
 #[non_exhaustive] pub enum magic_sync::wire::Identity
 pub magic_sync::wire::Identity::Columns(alloc::vec::Vec<u8>)

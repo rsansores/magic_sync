@@ -13,6 +13,16 @@
 //! it holds rather than what the server meant to send. The engine's own
 //! tests hold it to the protocol's golden messages.
 //!
+//! A test reads and sets the engine's own state through it rather than its
+//! tables, which are the engine's to change. On the server: the changes
+//! noted (`notes`), the declarations an earlier build left (`declared`,
+//! `declare_as`, `declared_as_digest`), the digests waiting (`digests`), a
+//! replica's backlog (`says_backlog`), the wishes and their answers
+//! (`wished`, `answer_wish`) and the tables a role is granted on
+//! (`tables`). On a replica, `local`: what waits to go up, what the server
+//! filed, writes made as the engine applies or forgets, the last sweep and
+//! the schema's version.
+//!
 //! ```
 //! # #[cfg(feature = "postgres")]
 //! # async fn shop(server: &magic_sync::run::server::Server<magic_sync::run::server::Anyone, magic_sync::testkit::Capture>, capture: &magic_sync::testkit::Capture) -> Result<(), magic_sync::Error> {
@@ -396,6 +406,17 @@ pub struct Sent {
 
 #[cfg(feature = "postgres")]
 pub use server::{notes, Capture, Note};
+
+#[cfg(feature = "postgres")]
+mod state;
+#[cfg(feature = "postgres")]
+pub use state::{
+    answer_wish, declare_as, declared, declared_as_digest, digests, says_backlog, tables, wished,
+    Wished,
+};
+
+#[cfg(feature = "sqlite")]
+pub mod local;
 
 #[cfg(feature = "postgres")]
 mod server {

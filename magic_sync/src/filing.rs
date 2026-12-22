@@ -1829,7 +1829,11 @@ impl Said {
 }
 
 /// What `replica` says it wrote and the server has not filed.
-async fn backlog(conn: &mut Conn, replica: Uuid, told: &envelope::Backlog) -> Result<(), Error> {
+pub(crate) async fn backlog(
+    conn: &mut Conn,
+    replica: Uuid,
+    told: &envelope::Backlog,
+) -> Result<(), Error> {
     let tables: Option<Vec<Said>> = told
         .tables
         .iter()

@@ -1283,3 +1283,162 @@ async fn bench_a_sweep_holds_a_writer_back_one_chunk_at_most(pool: SqlitePool) {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
 }
+
+/// The test kit sets a replica's own state as the engine would have left it,
+/// and reads it back: what waits to go up and since when, a row set aside,
+/// what the server filed, writes applied or forgotten as the engine makes
+/// them, the last sweep, and the schema a build left.
+#[cfg(feature = "testkit")]
+#[sqlx::test(migrations = false)]
+async fn the_test_kit_sets_and_reads_what_a_replica_keeps(pool: SqlitePool) {
+    use crate::testkit::local;
+    let w = evicting(
+        pool,
+        Evictions::new().table::<Fix>(Evict::new(Room::Any).max_rows(100)),
+    )
+    .await;
+    let mut conn = w.pool.acquire().await.unwrap();
+    let key = |id: Uuid| vec![crate::row::KeyPart::Uuid(id)];
+    assert!(local::waiting(&mut conn).await.unwrap().is_empty());
+
+    // Written, it waits; said to wait since a day ago, it is the oldest.
+    let [old, new] = [Uuid::now_v7(), Uuid::now_v7()];
+    w.fix(old, Utc::now()).await;
+    w.fix(new, Utc::now()).await;
+    let day_ago = chrono::DateTime::from_timestamp_millis(
+        (Utc::now() - chrono::TimeDelta::days(1)).timestamp_millis(),
+    )
+    .unwrap();
+    local::waits(&mut conn, "fixes", &key(old), Some(day_ago))
+        .await
+        .unwrap();
+    let waiting = local::waiting(&mut conn).await.unwrap();
+    assert_eq!(
+        waiting.iter().map(|n| n.key.clone()).collect::<Vec<_>>(),
+        [old.to_string(), new.to_string()],
+        "the longest waiting first"
+    );
+    assert_eq!(waiting[0].noted_at, Some(day_ago));
+    assert!(waiting
+        .iter()
+        .all(|n| n.table == "fixes" && !n.sent && n.set_aside.is_none()));
+    assert_eq!(oldest_waiting(&mut conn).await.unwrap(), Some(day_ago));
+    // Said again with no time, it keeps the one it had.
+    local::waits(&mut conn, "fixes", &key(old), None)
+        .await
+        .unwrap();
+    assert_eq!(oldest_waiting(&mut conn).await.unwrap(), Some(day_ago));
+
+    // Set aside, the oldest no longer counts as waiting for a link.
+    assert!(local::set_aside(&mut conn, "fixes", &key(old), "too large")
+        .await
+        .unwrap());
+    assert!(
+        !local::set_aside(&mut conn, "fixes", &key(Uuid::now_v7()), "x")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        local::waiting(&mut conn).await.unwrap()[0]
+            .set_aside
+            .as_deref(),
+        Some("too large")
+    );
+    assert!(oldest_waiting(&mut conn).await.unwrap() > Some(day_ago));
+
+    // Filed, they wait no more; filed again, nothing was waiting.
+    assert_eq!(
+        local::filed(&mut conn, "fixes", &[key(old), key(new)])
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        local::filed(&mut conn, "fixes", &[key(old)]).await.unwrap(),
+        0
+    );
+    assert!(local::waiting(&mut conn).await.unwrap().is_empty());
+    // A row the server filed waits again once said to.
+    local::waits(&mut conn, "fixes", &key(new), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        unfiled::<Fix>(&mut conn, &[key(new)]).await.unwrap().len(),
+        1
+    );
+    local::filed(&mut conn, "fixes", &[key(new)]).await.unwrap();
+
+    // The server's table is written only as the engine applies what it sent.
+    let insert = "INSERT INTO items (id, partition_id, name) VALUES ($1, $1, 'sent')";
+    let applied = Uuid::now_v7();
+    let refused = sqlx::query(insert).bind(applied).execute(&mut *conn).await;
+    assert!(refused.is_err(), "the server's table is not written");
+    local::applying(&mut conn, async |conn: &mut crate::Conn| {
+        sqlx::query(insert).bind(applied).execute(conn).await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        local::waiting(&mut conn).await.unwrap().is_empty(),
+        "nothing to go up"
+    );
+    let again = sqlx::query(insert)
+        .bind(Uuid::now_v7())
+        .execute(&mut *conn)
+        .await;
+    assert!(again.is_err(), "refused again once applied");
+
+    // History the server has not filed is deleted only as the engine forgets.
+    let unsent = Uuid::now_v7();
+    w.fix(unsent, Utc::now()).await;
+    let refused = sqlx::query("DELETE FROM fixes WHERE id = $1")
+        .bind(unsent)
+        .execute(&mut *conn)
+        .await;
+    assert!(refused.is_err(), "history is not deleted");
+    local::forgetting(&mut conn, async |conn: &mut crate::Conn| {
+        sqlx::query("DELETE FROM fixes WHERE id = $1")
+            .bind(unsent)
+            .execute(conn)
+            .await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let kept = Uuid::now_v7();
+    w.fix(kept, Utc::now()).await;
+    let refused = sqlx::query("DELETE FROM fixes WHERE id = $1")
+        .bind(kept)
+        .execute(&mut *conn)
+        .await;
+    assert!(refused.is_err(), "refused again once forgotten");
+
+    // The last sweep, as long ago as a test needs.
+    assert_eq!(
+        local::swept_at(&mut conn, day_ago).await.unwrap(),
+        0,
+        "never swept"
+    );
+    w.replica.evict().await.unwrap();
+    assert_eq!(local::swept_at(&mut conn, day_ago).await.unwrap(), 1);
+    let status = crate::replica::status(&mut conn).await.unwrap();
+    assert_eq!(status.replica, Some(w.me));
+    let swept: Vec<_> = status.evicted.iter().map(|e| e.swept_at).collect();
+    assert_eq!(swept, [Some(day_ago)]);
+
+    // The schema a later build left, and back.
+    let version = local::schema_version(&mut conn).await.unwrap();
+    assert_eq!(version, Some(crate::REPLICA_SCHEMA_VERSION));
+    local::claim_schema_version(&mut conn, crate::REPLICA_SCHEMA_VERSION + 1)
+        .await
+        .unwrap();
+    let refused = crate::replica::check(&mut conn, &fix_codecs()).await;
+    assert!(refused.is_err(), "a later build's database is refused");
+    local::claim_schema_version(&mut conn, crate::REPLICA_SCHEMA_VERSION)
+        .await
+        .unwrap();
+    crate::replica::check(&mut conn, &fix_codecs())
+        .await
+        .unwrap();
+}

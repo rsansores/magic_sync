@@ -328,3 +328,142 @@ async fn a_replica_of_the_test_kit_says_the_versions_its_audience_declares(pool:
         "it maps what is declared"
     );
 }
+
+#[sqlx::test(migrations = false)]
+async fn the_test_kit_sets_a_declaration_as_an_earlier_build_left_it(pool: PgPool) {
+    use crate::testkit::{declare_as, declared, declared_as_digest};
+    let (partition, [_, _]) = world(&pool).await;
+    item(&pool, partition, "one").await;
+    let capture = Capture::default();
+    let server = server(&pool, &capture).await;
+    server.pass_now().await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let as_declared = declared(&mut conn, "test")
+        .await
+        .unwrap()
+        .expect("declared");
+    assert_eq!(as_declared.get("items").map(String::as_str), Some(""));
+    assert_eq!(declared(&mut conn, "nobody").await.unwrap(), None);
+
+    assert!(declare_as(&mut conn, "test", "items", "0").await.unwrap());
+    assert!(!declare_as(&mut conn, "test", "nothing", "0").await.unwrap());
+    assert!(!declare_as(&mut conn, "nobody", "items", "0").await.unwrap());
+    let earlier = declared(&mut conn, "test").await.unwrap().unwrap();
+    assert_eq!(earlier.get("items").map(String::as_str), Some("0"));
+    assert_eq!(earlier.len(), as_declared.len(), "the rest as it was");
+
+    // A server started over it finds the mapping changed, refreshes the
+    // table, and declares it as it maps it.
+    let deployed = self::server(&pool, &capture).await;
+    deployed.pass_now().await.unwrap();
+    assert!(
+        notes(&mut conn)
+            .await
+            .unwrap()
+            .iter()
+            .any(|n| n.kind == "refresh" && n.table.as_deref() == Some("items")),
+        "refreshed"
+    );
+    assert_eq!(
+        declared(&mut conn, "test").await.unwrap().unwrap(),
+        as_declared
+    );
+
+    // Kept only as a digest, it is declared table by table again.
+    assert!(declared_as_digest(&mut conn, "test").await.unwrap());
+    assert!(!declared_as_digest(&mut conn, "nobody").await.unwrap());
+    assert_eq!(declared(&mut conn, "test").await.unwrap(), None);
+    let upgraded = self::server(&pool, &capture).await;
+    upgraded.pass_now().await.unwrap();
+    assert_eq!(
+        declared(&mut conn, "test").await.unwrap().unwrap(),
+        as_declared
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn the_test_kit_reads_the_digests_waiting_and_records_a_backlog(pool: PgPool) {
+    use crate::testkit::{digests, messages, says_backlog, tables};
+    let (partition, [a, b]) = world(&pool).await;
+    item(&pool, partition, "one").await;
+    let capture = Capture::default();
+    let server = server(&pool, &capture).await;
+    let mut replica = Replica::new(a);
+    replica.sync(&server, &capture).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(digests(&mut conn, a).await.unwrap().is_empty());
+
+    let mut up = replica.confirmation();
+    up.digests = vec![replica.digest("items")];
+    server
+        .receive(a, &prost::Message::encode_to_vec(&up))
+        .await
+        .unwrap();
+    assert_eq!(digests(&mut conn, a).await.unwrap(), up.digests);
+    assert!(digests(&mut conn, b).await.unwrap().is_empty());
+    assert_eq!(server.compare_now().await.unwrap(), 1);
+    assert!(
+        digests(&mut conn, a).await.unwrap().is_empty(),
+        "gone once compared"
+    );
+
+    // A backlog recorded as the server files one, read as a host reads it.
+    let backlog = messages::Backlog {
+        tables: vec![messages::TableBacklog {
+            table: "readings".to_owned(),
+            unsent: 2,
+            unfiled: 1,
+            set_aside: 0,
+            oldest_ms: 60_000,
+        }],
+    };
+    says_backlog(&mut conn, b, &backlog).await.unwrap();
+    let said = crate::status::backlog_of(&mut conn, b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(said.tables.len(), 1);
+    let table = &said.tables[0].progress;
+    assert_eq!(
+        (table.table.as_str(), table.unsent, table.unfiled),
+        ("readings", 2, 1)
+    );
+    assert!(table.oldest_at.is_some());
+    // One the server would refuse as malformed is left out, as it leaves it.
+    let malformed = messages::Backlog {
+        tables: vec![messages::TableBacklog {
+            table: "readings".to_owned(),
+            unsent: u64::MAX,
+            ..messages::TableBacklog::default()
+        }],
+    };
+    says_backlog(&mut conn, b, &malformed).await.unwrap();
+    let kept = crate::status::backlog_of(&mut conn, b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        kept.tables[0].progress.unsent, 2,
+        "the last well-formed one"
+    );
+    says_backlog(&mut conn, b, &messages::Backlog::default())
+        .await
+        .unwrap();
+    assert!(crate::status::backlog_of(&mut conn, b)
+        .await
+        .unwrap()
+        .unwrap()
+        .tables
+        .is_empty());
+
+    let tables = tables(&mut conn).await.unwrap();
+    assert!(tables.iter().all(|t| t.starts_with("sync.")), "{tables:?}");
+    for engine in [
+        "sync.notes",
+        "sync.replicas",
+        "sync.sync_wishes",
+        "sync.epoch",
+    ] {
+        assert!(tables.iter().any(|t| t == engine), "{engine} in {tables:?}");
+    }
+}

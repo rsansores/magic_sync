@@ -84,8 +84,12 @@ Two features add to either side, and build with it:
   `testkit::messages`, the protocol's messages; `testkit::Replica`, a
   replica written from [the protocol](../protocol.md), in memory; and, on
   the server, `testkit::Capture`, a transport that keeps what it is handed,
-  for `Replica::sync` to apply, and `testkit::notes`, the changes the
-  engine noted. A server's tests need no replica's build:
+  for `Replica::sync` to apply. A test reads and sets the engine's own
+  state through it — the changes noted, a declaration an earlier build
+  left, the digests waiting, the wishes and their answers, on a replica
+  what waits to go up and the last sweep — never through the engine's
+  tables, which are the engine's to change. A server's tests need no
+  replica's build:
   turn it on in its `[dev-dependencies]`.
 
 ## Outside this repository
