@@ -7,19 +7,29 @@
 // own handlers, behind its own auth) and passes them in.
 
 import { computed, toValue, type MaybeRefOrGetter } from 'vue'
+import type { RefOrGetter } from './options.js'
 import type { Listing, Overview, Progress, ReplicaState, States } from '../core/contract/types.js'
-import { bannerOf, describeHeard, engineTableLabel, mismatchOf, type Speech } from '../core/describe.js'
+import {
+  bannerOf,
+  describeHeard,
+  engineTableLabel,
+  mismatchOf,
+  type Formats,
+  type Speech,
+} from '../core/describe.js'
 import { pageOf, progressOf, readsContract, selectedRow, summarize, type ReplicaRow } from '../core/derive.js'
 import { downOf, fleetOf, totalsOf, upOf, type GroupOf } from '../core/flow.js'
 import { gridOf, tilesOf, type Crumb, type GridOptions, type Level, type Tile } from '../core/grid.js'
-import type { Messages } from '../core/i18n.js'
+import type { Messages, Translate } from '../core/i18n.js'
 import {
   attentionOf,
   checksOf,
   countersOf,
   standingOf,
+  rankOf,
   type Combine,
   type HostChecks,
+  type Standing,
   type Tally,
 } from '../core/standing.js'
 import { useServerClock } from './clock.js'
@@ -27,6 +37,10 @@ import { useDashboardI18n } from './i18n.js'
 
 /** A name for each id: a map, or a function the host answers. */
 export type Names = Record<string, string> | ((key: string) => string | undefined)
+
+/** Where each replica stands, as the host's server judged it: a map by id,
+ * or a function the host answers. */
+export type Standings = Record<string, Standing> | ((replica: string) => Standing | null | undefined)
 
 export interface SyncDashboardOptions {
   /** `Engine::overview`, as the host's handler answered it; `null` while loading. */
@@ -53,6 +67,13 @@ export interface SyncDashboardOptions {
   locale?: MaybeRefOrGetter<string | undefined>
   /** Messages to add or override, per locale. */
   messages?: MaybeRefOrGetter<Messages | undefined>
+  /** The host's translator, saying every message in place of the
+   * dashboard's own: given its keys and their parameters, raw — a count as
+   * a number, for the host to write and pick the plural of. A getter of it
+   * (`() => t`), or a ref: a bare function is refused. */
+  translate?: RefOrGetter<Translate>
+  /** The host's ways of saying a time, in place of the dashboard's `Intl`. */
+  formats?: MaybeRefOrGetter<Formats | undefined>
   /** How long a replica may leave what it was sent unconfirmed before it is
    * "not answering", in ms. Default 15 minutes. */
   unansweringAfter?: MaybeRefOrGetter<number | undefined>
@@ -78,6 +99,16 @@ export interface SyncDashboardOptions {
    * The counters count the host's states only with `states`, which has every
    * replica; without it, they are the engine's counts. */
   combine?: MaybeRefOrGetter<Combine | undefined>
+  /** Where each replica stands, as the host's server judged it — weighing
+   * what only it knows, over every replica, not the page's — ahead of
+   * `combine` and the engine's state. A replica it does not answer for
+   * stands where those say. A getter of them, or a ref: a bare function is
+   * refused. */
+  standings?: RefOrGetter<Standings>
+  /** How many replicas stand in each state, as the host's server counted
+   * them over every replica: the counters, in place of what the page can
+   * count. */
+  counts?: MaybeRefOrGetter<Tally[] | null | undefined>
 }
 
 export const lookup = (names: Names | undefined, key: string) =>
@@ -87,6 +118,7 @@ export function useSyncDashboard(options: SyncDashboardOptions) {
   const { t, locale } = useDashboardI18n(
     () => toValue(options.locale),
     () => toValue(options.messages),
+    () => toValue(options.translate),
   )
   const answer = () => toValue(options.overview)
   const now = useServerClock(answer)
@@ -109,7 +141,7 @@ export function useSyncDashboard(options: SyncDashboardOptions) {
         },
   )
   const speech = computed<Speech | null>(() =>
-    now.value == null ? null : { t, locale: locale.value, now: now.value },
+    now.value == null ? null : { ...toValue(options.formats), t, locale: locale.value, now: now.value },
   )
 
   const summary = computed(() => {
@@ -133,8 +165,12 @@ export function useSyncDashboard(options: SyncDashboardOptions) {
   )
 
   const hostChecks = (replica: string) => toValue(options.checks)?.(replica) ?? []
+  const judged = (replica: string) => {
+    const standings = toValue(options.standings)
+    return (typeof standings === 'function' ? standings(replica) : standings?.[replica]) ?? null
+  }
   const standing = (replica: string, state: string) =>
-    standingOf(state, hostChecks(replica), t, toValue(options.combine))
+    judged(replica) ?? standingOf(state, hostChecks(replica), t, toValue(options.combine))
 
   /** Every replica as a tile, of `Engine::states`; `null` without it. */
   const fleet = computed((): Tile[] | null => {
@@ -167,11 +203,14 @@ export function useSyncDashboard(options: SyncDashboardOptions) {
       locale: locale.value,
     }),
   )
-  /** How many stand in each state, worst first: of every replica when the
-   * host passed `states`, else the engine's counts. */
+  /** How many stand in each state, worst first: the host's server's counts
+   * when it passed them, else of every replica when it passed `states`, else
+   * the engine's counts. */
   const tally = computed((): Tally[] => {
     const s = summary.value
     if (!s) return []
+    const counted = toValue(options.counts)
+    if (counted) return [...counted].sort((a, b) => rankOf(a.tone) - rankOf(b.tone))
     return countersOf(s.counts, fleet.value?.map((x) => x.standing) ?? null, t)
   })
   const rowStanding = (r: ReplicaRow) => standing(r.id, r.state)

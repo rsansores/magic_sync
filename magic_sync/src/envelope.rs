@@ -32,7 +32,7 @@ pub const ENVELOPE_ROOM: usize = 4096;
 // field, and `the_messages_are_generated_from_sync_proto` fails while they
 // differ from what it generates.
 #[rustfmt::skip]
-mod sync;
+pub(crate) mod sync;
 
 pub(crate) use sync::to_replica::Body;
 #[cfg(any(feature = "sqlite", test))]
@@ -616,13 +616,13 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn a_message_in_parts_is_the_message() {
-        let mut walk = crate::testkit::Walk(0x9A27);
-        let text = |walk: &mut crate::testkit::Walk| -> String {
+        let mut walk = crate::fixtures::Walk(0x9A27);
+        let text = |walk: &mut crate::fixtures::Walk| -> String {
             "x".repeat([0, 1, 36, 200][walk.below(4)])
         };
         for _ in 0..500 {
             let number =
-                |walk: &mut crate::testkit::Walk| [0, 1, 300, u64::MAX >> 1][walk.below(4)];
+                |walk: &mut crate::fixtures::Walk| [0, 1, 300, u64::MAX >> 1][walk.below(4)];
             let tables = (0..walk.below(3))
                 .map(|_| rows("t", &[walk.below(300), walk.below(20_000)][..walk.below(3)]))
                 .collect();
@@ -798,7 +798,7 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn a_tables_deletes_go_with_its_upserts_whenever_they_fit_one_message() {
-        let mut walk = crate::testkit::Walk(0x51A7);
+        let mut walk = crate::fixtures::Walk(0x51A7);
         for round in 0..1000 {
             // Every other round short of memory, relieved after every row.
             let pressed = round % 2 == 1;

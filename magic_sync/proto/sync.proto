@@ -9,6 +9,7 @@ package sync;
 // A row's key: its parts as text, in primary key order — a uuid part
 // lowercase and hyphenated, an integer part decimal.
 message Key {
+  // The key's parts, one per key column.
   repeated string parts = 1;
 }
 
@@ -18,15 +19,20 @@ message ToReplica {
   // Down that carries kept rows, 1 for any other. A replica that receives a
   // later one than its own does not act on it, and does not acknowledge it.
   uint32 protocol = 1;
+  // The message itself.
   oneof body {
+    // Rows to hold and rows to let go.
     Down down = 2;
+    // A snapshot is complete.
     EndSnapshot end_snapshot = 3;
+    // Uploads the server filed.
     Filed filed = 4;
   }
 }
 
 // One table's part of a message: rows to hold, then rows to let go.
 message Table {
+  // The table's name.
   string table = 1;
   // Rows to hold, each encoded as the table's own row.
   repeated bytes upserts = 2;
@@ -55,7 +61,10 @@ message Table {
 // a replica that does not keep rows by their key knows it by — opaque, and
 // empty when the key alone is what it knows it by.
 message Kept {
+  // The row's key.
   Key key = 1;
+  // What a replica that does not keep rows by their key knows it by; empty
+  // when the key alone is what it knows it by.
   bytes identity = 2;
 }
 
@@ -66,6 +75,7 @@ message Down {
   // Set while the replica is provisioned from scratch: it remembers every
   // row the snapshot names, and lets go of the rest when the snapshot ends.
   string snapshot_id = 1;
+  // Each table's part, in the order to apply them.
   repeated Table tables = 2;
   // Rises with every message the server sends, from 1 to 2^63 - 1: a replica
   // applies nothing at or below the last it applied from the same epoch.
@@ -92,7 +102,9 @@ message Down {
 // replica holds and the snapshot did not name goes, children first: in
 // reverse of the order `tables` lists them.
 message EndSnapshot {
+  // The snapshot that ends: as the Down that began it said.
   string snapshot_id = 1;
+  // The tables the snapshot provisioned, parents first.
   repeated string tables = 2;
   // As Down's.
   uint64 sequence = 3;
@@ -102,13 +114,16 @@ message EndSnapshot {
   uint64 previous = 5;
   // As Down's.
   uint64 nonce = 6;
+  // As Down's.
   uint64 previous_nonce = 7;
+  // As Down's.
   bytes mac = 8;
 }
 
 // Server to replica: these uploads are filed, or kept to be filed once they
 // can be. The notes they carried are done.
 message Filed {
+  // The numbers of the uploads filed.
   repeated uint64 uploads = 1;
 }
 
@@ -117,7 +132,9 @@ message Filed {
 message Up {
   reserved 1;
   reserved "replica_id";
+  // Rows the replica wrote, and rows of its own it deleted.
   repeated Table tables = 2;
+  // Rows it could not take, or could not let go of.
   repeated Rejected rejected = 3;
   // What the replica holds of each table sent down, to compare with what the
   // server records it holds.
@@ -127,8 +144,11 @@ message Up {
   // has not heard of it, and always with digests, which are only comparable
   // once the replica applied every message recorded for it, and with a gap.
   string epoch = 5;
+  // As the last applied message carried it.
   uint64 sequence = 6;
+  // As the last applied message carried it.
   uint64 nonce = 11;
+  // As the last applied message carried it.
   bytes mac = 12;
   // The number of this upload, when it carries rows: a fresh one on every
   // send, drawn at random from 1 to 2^63 - 1, so no answer meant for another
@@ -163,17 +183,22 @@ message Up {
 
 // The version of one table's mapping on a replica.
 message TableVersion {
+  // The table's name.
   string table = 1;
+  // The version of its mapping: a label of the host's, empty when it
+  // declares none.
   string version = 2;
 }
 
 // What a replica wrote that the server has not filed yet.
 message Backlog {
+  // Each table with something on its way.
   repeated TableBacklog tables = 1;
 }
 
 // One table's part of a backlog.
 message TableBacklog {
+  // The table's name.
   string table = 1;
   // Rows not sent yet.
   uint64 unsent = 2;
@@ -193,13 +218,17 @@ message TableBacklog {
 // A row a replica could not take, or could not let go of, and why. The key
 // is required.
 message Rejected {
+  // The row's table.
   string table = 1;
+  // The row's key.
   Key key = 2;
+  // Why, as the replica says it.
   string reason = 3;
   // The message whose row, or delete, the replica refused: the server
   // ignores a rejection of a message other than the last one that carried
   // the row, or of another epoch.
   string epoch = 4;
+  // As the message carried it.
   uint64 sequence = 5;
   // The replica did not take the row because it deleted it, a row of its
   // own, and the server has not filed the delete: no fault of the row's,
@@ -210,8 +239,11 @@ message Rejected {
 // What a replica holds of one table: how many rows, and a fingerprint of
 // their keys. Rows it retired, or rejected, are left out.
 message Digest {
+  // The table's name.
   string table = 1;
+  // How many rows it holds.
   uint64 count = 2;
+  // FNV-1a over the keys' text, sorted, each ended by a newline.
   uint64 fingerprint = 3;
 }
 
@@ -228,6 +260,7 @@ message Wish {
   string id = 1;
   // The setting's table, and its row's key.
   string table = 3;
+  // The setting's row's key.
   Key key = 4;
   // The row as wished, encoded as the setting's table's own row: the replica
   // takes its desired columns, and compares its version when `if_unchanged`.
@@ -243,6 +276,7 @@ message Wish {
   uint64 answered = 9;
   // "applied", "refused", "superseded" or "waiting"; empty with no answer.
   string outcome = 10;
+  // The replica's words on its answer; empty when it gives none.
   string reason = 11;
   // When it answered, RFC 3339, by the replica's clock.
   string answered_at = 12;

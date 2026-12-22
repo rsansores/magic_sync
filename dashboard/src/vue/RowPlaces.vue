@@ -3,7 +3,7 @@
 // host's own listing ("which registers hold this product?"). Its look is in
 // `magic_sync_dashboard/styles.css`.
 import type { RowProgress } from '../core/contract/types.js'
-import type { Messages } from '../core/i18n.js'
+import type { Messages, Translate } from '../core/i18n.js'
 import { useRowPlaces } from './useRowPlaces.js'
 import type { Names } from './useSyncDashboard.js'
 
@@ -12,6 +12,8 @@ const props = defineProps<{
   names?: Names
   locale?: string
   messages?: Messages
+  /** The host's translator, in place of the dashboard's own messages. */
+  translate?: Translate
 }>()
 
 const { rows, error, loading, t, locale } = useRowPlaces({
@@ -19,6 +21,7 @@ const { rows, error, loading, t, locale } = useRowPlaces({
   names: () => props.names,
   locale: () => props.locale,
   messages: () => props.messages,
+  translate: () => props.translate,
 })
 </script>
 

@@ -1654,19 +1654,9 @@ async fn deleted<P: Sync + 'static>(
         return Ok(HashSet::new());
     }
     let keys: Vec<Key> = keys.iter().flatten().cloned().collect();
-    let noted: HashSet<String> = sqlx::query_scalar(
-        "SELECT row_key FROM sync_notes WHERE relation = $1 \
-           AND row_key IN (SELECT value FROM json_each($2))",
-    )
-    .bind(codec.table.name)
-    .bind(json(&keys.iter().map(key_text).collect::<Vec<_>>()))
-    .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .collect();
-    let noted: Vec<Key> = keys
+    let noted: Vec<Key> = noted(conn, codec.table.name, &keys)
+        .await?
         .into_iter()
-        .filter(|key| noted.contains(&key_text(key)))
         .collect();
     let held: HashSet<Key> = codec.present(conn, &noted).await?.into_iter().collect();
     Ok(noted
@@ -2336,6 +2326,7 @@ async fn filed<P: Sync + 'static>(
 /// filed, and rows that cannot go as they are.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct UpProgress {
     /// The table.
@@ -2346,11 +2337,13 @@ pub struct UpProgress {
     pub unfiled: i64,
     /// Rows that cannot go up as they are, until a build that can send them.
     #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub set_aside: i64,
     /// When the oldest of these rows was written: by the replica's clock on
     /// the replica, and on the server as it reckons it from the age the
     /// replica said. `None` from a replica that does not say.
     #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub oldest_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
@@ -2407,6 +2400,62 @@ impl Told {
 #[cfg(feature = "sqlite")]
 pub async fn progress(conn: &mut Conn) -> Result<Vec<UpProgress>, Error> {
     owed(conn, 0).await
+}
+
+/// When the oldest row this replica wrote that is still on its way up was
+/// written, by the replica's clock: a row not sent yet, or sent and not
+/// filed by the server. A row set aside waits for a build that can send it,
+/// not for a link, and is left out — unlike [`UpProgress::oldest_at`],
+/// which is of every row of its table. `None` when nothing is on its way.
+///
+/// # Errors
+///
+/// [`Error::Database`] when the database fails.
+#[cfg(feature = "sqlite")]
+pub async fn oldest_waiting(
+    conn: &mut Conn,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, Error> {
+    let oldest: Option<i64> =
+        sqlx::query_scalar("SELECT min(noted_at) FROM sync_notes WHERE set_aside IS NULL")
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(oldest.and_then(chrono::DateTime::from_timestamp_millis))
+}
+
+/// Which of `keys`, rows of `R`, the server has not filed yet: written or
+/// deleted on this replica and not sent, or sent and not filed — or set
+/// aside, which goes up only with a build that can send it. Every other key
+/// of them is filed, or was never written here.
+///
+/// # Errors
+///
+/// [`Error::Database`] when the database fails.
+#[cfg(feature = "sqlite")]
+pub async fn unfiled<R: crate::Row>(conn: &mut Conn, keys: &[Key]) -> Result<HashSet<Key>, Error> {
+    noted(conn, R::TABLE, keys).await
+}
+
+/// The rows of `keys`, of `table`, the replica keeps a note of: written or
+/// deleted here and not yet filed by the server.
+#[cfg(feature = "sqlite")]
+async fn noted(conn: &mut Conn, table: &str, keys: &[Key]) -> Result<HashSet<Key>, Error> {
+    let texts: Vec<String> = keys.iter().map(key_text).collect();
+    let noted: HashSet<String> = sqlx::query_scalar(
+        "SELECT row_key FROM sync_notes WHERE relation = $1 \
+           AND row_key IN (SELECT value FROM json_each($2))",
+    )
+    .bind(table)
+    .bind(json(&texts))
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .collect();
+    Ok(keys
+        .iter()
+        .zip(&texts)
+        .filter(|(_, text)| noted.contains(*text))
+        .map(|(key, _)| key.clone())
+        .collect())
 }
 
 /// [`UpProgress`] once the server files the upload numbered `upload` (0:

@@ -42,6 +42,10 @@ jobs:
           done
       - run: cargo clippy --locked -p magic_sync --features postgres --all-targets -- -D warnings
       - run: cargo clippy --locked -p magic_sync -p magic_sync_derive --features sqlite --all-targets -- -D warnings
+      # With what a host may turn on: the schemas and the testkit, each side.
+      - run: cargo clippy --locked -p magic_sync --features postgres,utoipa,testkit --all-targets -- -D warnings
+      - run: cargo clippy --locked -p magic_sync --features sqlite,utoipa,testkit --all-targets -- -D warnings
+      - run: cargo clippy --locked -p magic_sync --features postgres,testkit --all-targets -- -D warnings
       - run: cargo clippy --locked --manifest-path examples/shop/server/Cargo.toml --all-targets -- -D warnings
       - run: cargo clippy --locked --manifest-path examples/shop/register/Cargo.toml --all-targets -- -D warnings
       - run: cargo clippy --locked --manifest-path book/snippets/Cargo.toml --features server --all-targets -- -D warnings
@@ -141,7 +145,7 @@ jobs:
           workspaces: |
             .
             book/snippets
-      - run: cargo test --locked -p magic_sync --features postgres
+      - run: cargo test --locked -p magic_sync --features postgres,utoipa,testkit
       - run: cargo test --locked --manifest-path book/snippets/Cargo.toml --features server
 
   # The server's database moved between two clusters mid-walk, pg_dump into
@@ -196,10 +200,11 @@ jobs:
           workspaces: |
             .
             book/snippets
-      - run: cargo test --locked -p magic_sync --features sqlite
+      - run: cargo test --locked -p magic_sync --features sqlite,utoipa,testkit
       - run: cargo test --locked --manifest-path book/snippets/Cargo.toml --features replica
 
-  # What a host can name, on each side, is what magic_sync/public-api/ lists:
+  # What a host can name, on each side and with every feature it may turn
+  # on, is what magic_sync/public-api/ lists:
   # a change to it is made there too, on purpose, and reviewed as one. The
   # listing is read off rustdoc's JSON, so the nightly is pinned.
   public-api:
@@ -217,7 +222,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: |
           for side in postgres sqlite; do
-            cargo +nightly-2026-10-10 public-api -p magic_sync --features "$side" -s > "$RUNNER_TEMP/$side.txt"
+            cargo +nightly-2026-10-10 public-api -p magic_sync --features "$side,utoipa,testkit" -s > "$RUNNER_TEMP/$side.txt"
             diff -u "magic_sync/public-api/$side.txt" "$RUNNER_TEMP/$side.txt"
           done
 
@@ -233,6 +238,8 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo check --locked -p magic_sync --features postgres
       - run: cargo check --locked -p magic_sync --features sqlite
+      - run: cargo check --locked -p magic_sync --features postgres,utoipa,testkit
+      - run: cargo check --locked -p magic_sync --features sqlite,utoipa,testkit
 
   # The head office's page: a Vue app over the dashboard, built from source.
   example-page:

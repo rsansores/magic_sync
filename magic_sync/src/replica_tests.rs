@@ -16,8 +16,8 @@ use crate::conformance::{
 use crate::envelope::{
     Backlog, Down, EndSnapshot, Filed, Key as WireKey, Limits, Table, ToReplica, ENVELOPE_ROOM,
 };
+use crate::fixtures::ItemRow;
 use crate::run::replica::{Replica, Settings};
-use crate::testkit::ItemRow;
 use chrono::{TimeZone, Utc};
 use sqlx::SqlitePool;
 use std::collections::{BTreeMap, BTreeSet};
@@ -2244,7 +2244,7 @@ async fn nothing_a_message_carries_makes_receiving_an_error(pool: SqlitePool) {
          CREATE TRIGGER item_kept BEFORE DELETE ON items WHEN OLD.name LIKE 'keep%'
          BEGIN SELECT RAISE(ABORT, 'an item kept'); END;";
     let w = world_over(pool, &tables, Settings::default()).await;
-    let mut walk = crate::testkit::Walk(0x5eed_0fe4);
+    let mut walk = crate::fixtures::Walk(0x5eed_0fe4);
     let aisle = Uuid::from_u128(77);
     let labels = [
         "tagged", "TAGGED", "Tagged", "7", "07", "7.0", "doom", "jx", "free",
@@ -3662,6 +3662,65 @@ async fn what_the_replica_wrote_is_pending_until_the_server_filed_it(pool: Sqlit
         .await;
     assert!(matches!(filed, Received::Filed));
     assert!(progress(&mut conn).await.unwrap().is_empty());
+}
+
+/// Which rows are still on their way up, and since when the oldest that
+/// waits for a link: one set aside waits for a build, and is on its way
+/// all the same, but its age is left out.
+#[sqlx::test(migrations = false)]
+async fn a_replica_says_which_rows_are_unfiled_and_since_when_the_oldest_waits(pool: SqlitePool) {
+    let w = world(pool).await;
+    let mut conn = w.pool.acquire().await.unwrap();
+    assert_eq!(oldest_waiting(&mut conn).await.unwrap(), None);
+    let [first, second, never] = ids();
+    for id in [first, second] {
+        sqlx::query("INSERT INTO events (id, what) VALUES ($1, 'x')")
+            .bind(id)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    let key = |id: Uuid| vec![crate::row::KeyPart::Uuid(id)];
+    let asked = [key(first), key(second), key(never)];
+    let on_its_way = unfiled::<Event>(&mut conn, &asked).await.unwrap();
+    assert_eq!(on_its_way, HashSet::from([key(first), key(second)]));
+    sqlx::query(
+        "UPDATE sync_notes SET noted_at = CASE row_key WHEN $1 THEN 1000 ELSE 2000 END, \
+                set_aside = CASE row_key WHEN $1 THEN 'too large' END",
+    )
+    .bind(first.to_string())
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(
+        oldest_waiting(&mut conn).await.unwrap(),
+        chrono::DateTime::from_timestamp_millis(2000),
+        "the set-aside row, older, left out"
+    );
+    let tables = progress(&mut conn).await.unwrap();
+    assert_eq!(
+        tables[0].oldest_at,
+        chrono::DateTime::from_timestamp_millis(1000),
+        "where the table's progress counts it"
+    );
+    assert_eq!(
+        unfiled::<Event>(&mut conn, &asked).await.unwrap().len(),
+        2,
+        "set aside is on its way all the same"
+    );
+    let up = w.up(0, false).await.expect("the row not set aside");
+    w.receive(
+        &Body::Filed(Filed {
+            uploads: up.uploads.clone(),
+        })
+        .encoded(),
+    )
+    .await;
+    assert_eq!(
+        unfiled::<Event>(&mut conn, &asked).await.unwrap(),
+        HashSet::from([key(first)])
+    );
+    assert_eq!(oldest_waiting(&mut conn).await.unwrap(), None);
 }
 
 /// Whatever the order uploads are sent, lost, sent again and answered in —
@@ -5436,7 +5495,7 @@ async fn rows_by_key_include_the_retired(pool: SqlitePool) {
         vec![crate::row::KeyPart::Uuid(kept)],
         vec![crate::row::KeyPart::Uuid(retired)],
     ];
-    let items = crate::row::get_by_keys::<crate::testkit::Item>(&mut conn, &both)
+    let items = crate::row::get_by_keys::<crate::fixtures::Item>(&mut conn, &both)
         .await
         .unwrap();
     let mut names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();

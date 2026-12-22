@@ -32,8 +32,8 @@
 //!   should, every row as it is now, and the engine records exactly that.
 
 use super::*;
+use crate::fixtures::Walk;
 use crate::model::{Faults, Model, Received, Row, Rules, Wire};
-use crate::testkit::Walk;
 use chrono::{DateTime, Utc};
 use sqlx::Connection as _;
 use std::time::Duration;
@@ -2905,9 +2905,9 @@ async fn a_schema_of_version_9_is_upgraded_and_its_partitioned_tables_noted_anew
     .expect("a table noted by version 9");
     let function = "SELECT p.proname::text FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid \
                     WHERE t.tgrelid = 'fixture.items'::regclass AND t.tgname = 'sync_note_row'";
-    let codec: Codec<()> = Codec::new::<crate::testkit::Item, crate::testkit::ItemRow>(
-        crate::testkit::to_wire,
-        crate::testkit::from_wire,
+    let codec: Codec<()> = Codec::new::<crate::fixtures::Item, crate::fixtures::ItemRow>(
+        crate::fixtures::to_wire,
+        crate::fixtures::from_wire,
         None,
     );
     let replicas = Replicas::new("fixture.t_replicas", "t_replicas")

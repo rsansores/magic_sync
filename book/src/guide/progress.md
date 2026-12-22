@@ -143,6 +143,15 @@ rows that flow are not waiting. Each table says whether its rows wait
 while any has not gone. Keep `keepalive_every` well under `behind_after`:
 a replica that writes nothing else says what waits only that often.
 
+The server answers one replica's backlog alone, as the listing judges it,
+with `status::backlog_of(&mut conn, replica)` — for a page about that
+replica, without a listing. On the replica itself,
+`replica::oldest_waiting(&mut conn)` is since when the oldest change not
+uploaded yet waits (one set aside is not counted: it waits for a build, not
+for the link), and `replica::unfiled::<R>(&mut conn, &keys)` which of some
+rows of a table have a change the server has not filed — a row a screen
+marks "not at the head office yet".
+
 ## A replica that says nothing
 
 A replica that has sent nothing on any lane for `Outbox::keepalive_every`

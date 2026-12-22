@@ -123,6 +123,14 @@ impl<P> Codec<P> {
         self.table.schema
     }
 
+    /// The version of the host's mapping it declares ([`Codec::version`]):
+    /// empty when none is. A replica of the build that declares it says it
+    /// of the table.
+    #[must_use]
+    pub fn declared_version(&self) -> &'static str {
+        self.table.version
+    }
+
     /// The view its rows are read from on the server when not the table:
     /// the row's `from`.
     #[cfg(feature = "postgres")]

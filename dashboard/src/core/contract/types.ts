@@ -61,7 +61,7 @@ export type UpTable = {
 /**
  * Its rows wait, and hold the replica back: some cannot go as they
  * are, or the oldest was written longer than the server's
- * `Settings::behind_after` ago — or, of a replica that says no age,
+ * `behind_after` setting ago — or, of a replica that says no age,
  * some have not gone. Rows written a moment ago flow.
  */
 waits: boolean, 
@@ -202,10 +202,10 @@ waiting_since: string | null,
 last_heard_at: string | null, 
 /**
  * Why comparing its digests with what the server records last failed —
- * it took longer than `Settings::compare_timeout`, or the database
- * failed — while no comparison has read what it holds to the end
- * since: digests not due yet, dropped out of date, or of no table it
- * compares, leave it shown.
+ * it took longer than the server's `compare_timeout` setting, or the
+ * database failed — while no comparison has read what it holds to the
+ * end since: digests not due yet, dropped out of date, or of no table
+ * it compares, leave it shown.
  * They are compared again when it next sends them. Its uploads are
  * filed all the same.
  */
@@ -989,7 +989,7 @@ contract: number,
 now: string, 
 /**
  * Bytes of notes past which a replica's retention is an alarm, as the
- * relay last started with (`Settings::retention_alarm`): `None`, never.
+ * relay last started with (its `retention_alarm` setting): `None`, never.
  */
 alarm_bytes: number | null, 
 /**
@@ -1003,7 +1003,7 @@ replicas: Array<Retained>, };
  */
 export type BulkLoad = { 
 /**
- * Its number, as `Load::id` answers it.
+ * Its number, as the load's `id` answers it.
  */
 id: number, 
 /**

@@ -30,6 +30,64 @@ pub(crate) const TABLE: &str = "sync_wishes";
 /// table may begin so.
 pub(crate) const RESERVED: &str = "sync_";
 
+/// The engine's reasons that carry words not its own after them — a
+/// database's error, a panic's message, a decode error — which name tables,
+/// columns, values and the host's code. Each is its sentence, then `: `,
+/// then the words; a redacted answer keeps the sentence alone.
+///
+/// Declared once: the enum, its sentences and the list a redacted answer
+/// reads are written by this one macro, so a reason added here is cut, and
+/// a replica can write such a reason only through [`Detailed`].
+macro_rules! detailed {
+    ($($(#[$doc:meta])* $variant:ident => $sentence:literal,)+) => {
+        /// A reason of the engine's that carries words not its own after its
+        /// sentence. **The sentences are protocol**: a server cuts a reason
+        /// at them whatever build of the replica sent it, so a sentence is
+        /// never reworded — a new one is a new variant.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Detailed {
+            $($(#[$doc])* $variant,)+
+        }
+
+        impl Detailed {
+            /// Every one, as a server cuts them.
+            #[cfg(any(test, feature = "postgres"))]
+            pub(crate) const ALL: &'static [Detailed] = &[$(Detailed::$variant,)+];
+
+            /// The engine's own words, which a redacted answer keeps.
+            pub(crate) const fn sentence(self) -> &'static str {
+                match self {
+                    $(Detailed::$variant => $sentence,)+
+                }
+            }
+        }
+    };
+}
+
+detailed! {
+    /// A replica's database refused the row a wish wanted.
+    RefusedByDatabase => "this replica's database refuses it",
+    /// The handler that carries out a wish panicked.
+    HandlerPanicked => "its handler panicked",
+    /// The replica's build cannot decode the row a wish wants.
+    CannotRead => "this build cannot read the row wished",
+}
+
+/// `reason` without what follows a [`Detailed`] sentence: every other
+/// reason — the engine's that carry no such words, and a handler's own,
+/// which are the host's — as it is.
+#[cfg(feature = "postgres")]
+pub(crate) fn undetailed(reason: String) -> String {
+    match Detailed::ALL.iter().find(|engine| {
+        reason
+            .strip_prefix(engine.sentence())
+            .is_some_and(|rest| rest.starts_with(": "))
+    }) {
+        Some(engine) => engine.sentence().to_owned(),
+        None => reason,
+    }
+}
+
 /// A row of `sync_wishes`. The server keeps the row a wish wants as the
 /// setting's table writes it as JSON, and builds the bytes that carry it
 /// when it sends it, with the codec of the day; a replica keeps those bytes.
@@ -656,7 +714,7 @@ pub use replica::*;
 
 #[cfg(feature = "sqlite")]
 mod replica {
-    use super::{WishRow, TABLE};
+    use super::{Detailed, WishRow, TABLE};
     use crate::row::{KeyPart, Setting};
     use crate::wire::Codec;
     use crate::{Conn, Error};
@@ -668,6 +726,168 @@ mod replica {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use uuid::Uuid;
+
+    /// Why a replica answers a wish as it does: the one form a reason is
+    /// written in. The engine's own sentences hold only what the wish's
+    /// entry already shows — its table, versions, the timeout — and words
+    /// not the engine's come in two ways alone: after a [`Detailed`]
+    /// sentence, which a redacted answer cuts, or as a handler's own reason,
+    /// which is the host's.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum Why {
+        /// No handler of this build carries out wishes of the table.
+        NoCarrier(String),
+        /// The key does not parse as the table's.
+        NotTheKey,
+        /// The row wished is not the one the wish names, of this replica.
+        NotTheRow,
+        /// The replica holds no such row yet.
+        NoRow,
+        /// The replica holds another version than the wish is based on.
+        Holds { holds: String, based: String },
+        /// The row's version cannot move past this one.
+        Stuck(String),
+        /// The handler's task was cancelled.
+        Cancelled,
+        /// The handler did not answer within this long.
+        TimedOut(Duration),
+        /// A sentence of the engine's, with the words after it.
+        Detailed(Detailed, Option<String>),
+        /// The handler's own reason.
+        Handler(String),
+    }
+
+    impl Detailed {
+        /// The reason of this sentence with `detail` after it.
+        fn with(self, detail: impl std::fmt::Display) -> Why {
+            Why::Detailed(self, Some(detail.to_string()))
+        }
+    }
+
+    impl Why {
+        /// As it is written in the replica's table and sent up.
+        fn text(&self) -> std::borrow::Cow<'_, str> {
+            use std::borrow::Cow;
+            match self {
+                Why::NoCarrier(table) => Cow::Owned(format!(
+                    "this build carries out no wish of `{table}`: a build that holds it as a \
+                     setting does"
+                )),
+                Why::NotTheKey => Cow::Borrowed("a key that is not the table's"),
+                Why::NotTheRow => {
+                    Cow::Borrowed("the row wished is not the row the wish names, of this replica")
+                }
+                Why::NoRow => Cow::Borrowed("this replica holds no such row yet"),
+                Why::Holds { holds, based } => Cow::Owned(format!(
+                    "this replica holds version {holds} of it, and the wish is based on {based}"
+                )),
+                Why::Stuck(was) => Cow::Owned(format!("its version cannot move past {was}")),
+                Why::Cancelled => Cow::Borrowed("its handler was cancelled"),
+                Why::TimedOut(after) => {
+                    Cow::Owned(format!("its handler did not answer within {after:?}"))
+                }
+                Why::Detailed(engine, None) => Cow::Borrowed(engine.sentence()),
+                Why::Detailed(engine, Some(detail)) => {
+                    Cow::Owned(format!("{}: {detail}", engine.sentence()))
+                }
+                Why::Handler(said) => Cow::Borrowed(said),
+            }
+        }
+    }
+
+    /// Every reason a replica writes, as 0.9.0 wrote it: a server cuts the
+    /// detailed ones at their sentence whatever build sent them.
+    #[cfg(test)]
+    #[test]
+    fn every_reason_carries_words_not_the_engines_only_where_a_server_cuts_them() {
+        // Each kind of reason, said to carry words not the engine's or not:
+        // a kind added does not build until it is said. Only `Detailed`,
+        // which a server cuts, and `Handler`, the host's own words, may say
+        // `true`.
+        let foreign = |why: &Why| match why {
+            Why::Detailed(..) | Why::Handler(_) => true,
+            Why::NoCarrier(_)
+            | Why::NotTheKey
+            | Why::NotTheRow
+            | Why::NoRow
+            | Why::Holds { .. }
+            | Why::Stuck(_)
+            | Why::Cancelled
+            | Why::TimedOut(_) => false,
+        };
+        let mut written = vec![
+            (
+                Why::NoCarrier("screens".into()),
+                "this build carries out no wish of `screens`: a build that holds it as a setting \
+                 does",
+            ),
+            (Why::NotTheKey, "a key that is not the table's"),
+            (
+                Why::NotTheRow,
+                "the row wished is not the row the wish names, of this replica",
+            ),
+            (Why::NoRow, "this replica holds no such row yet"),
+            (
+                Why::Holds {
+                    holds: "3".into(),
+                    based: "2".into(),
+                },
+                "this replica holds version 3 of it, and the wish is based on 2",
+            ),
+            (Why::Stuck("9".into()), "its version cannot move past 9"),
+            (Why::Cancelled, "its handler was cancelled"),
+            (
+                Why::TimedOut(Duration::from_secs(5)),
+                "its handler did not answer within 5s",
+            ),
+            (
+                Why::Detailed(Detailed::HandlerPanicked, None),
+                "its handler panicked",
+            ),
+            (Why::Handler("unreachable".into()), "unreachable"),
+        ];
+        let sentences = [
+            "this replica's database refuses it",
+            "its handler panicked",
+            "this build cannot read the row wished",
+        ];
+        assert_eq!(
+            Detailed::ALL
+                .iter()
+                .map(|d| d.sentence())
+                .collect::<Vec<_>>(),
+            sentences,
+            "the sentences are protocol: never reworded"
+        );
+        for engine in Detailed::ALL {
+            written.push((engine.with("the words"), ""));
+        }
+        for (why, text) in &written {
+            if let Why::Detailed(engine, Some(_)) = why {
+                assert_eq!(why.text(), format!("{}: the words", engine.sentence()));
+            } else {
+                assert_eq!(why.text(), *text);
+            }
+            // What carries foreign words is the host's, or begins with a
+            // sentence a server cuts at.
+            if foreign(why) {
+                let text = why.text();
+                assert!(
+                    matches!(why, Why::Handler(_))
+                        || Detailed::ALL.iter().any(|d| text.starts_with(d.sentence())),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    /// What became of a wish handed to its handler: its outcome, or the
+    /// engine's reason it has none.
+    #[derive(Clone, Debug)]
+    enum Given {
+        Handler(Outcome),
+        Waits(Why),
+    }
 
     /// What the server wishes one setting row to hold, handed to the
     /// replica's handler for the table.
@@ -710,6 +930,12 @@ mod replica {
     }
 
     /// What a replica's handler did with a wish.
+    ///
+    /// A reason is the host's own words: it goes up as written, and the
+    /// server's wish listing shows it whole, `redacted()` or not, to whoever
+    /// sees the listing. Write words for an operator — a sentence, or a code
+    /// the host's screen words — never an error's `Display`, which can name
+    /// tables, paths and values; log the error on the replica instead.
     #[derive(Clone, Debug, PartialEq, Eq)]
     #[non_exhaustive]
     pub enum Outcome {
@@ -717,9 +943,11 @@ mod replica {
         /// columns onto the row, with its version moved on, in the
         /// transaction that records the answer — and both go up.
         Applied,
-        /// It will not hold it, for this reason: final for this wish.
+        /// It will not hold it, for this reason — words for an operator,
+        /// shown as written: final for this wish.
         Refused(String),
-        /// It cannot carry it out now, for this reason: the wish waits, and
+        /// It cannot carry it out now, for this reason — words for an
+        /// operator, shown as written: the wish waits, and
         /// is offered again — at [`Replica::offer_wishes`], after the next
         /// message that changes a wish, at start, and every
         /// `Settings::wishes_every` while one waits.
@@ -794,7 +1022,7 @@ mod replica {
         handler: H,
         /// Outcomes its handler gave whose recording failed for a while:
         /// recorded again without running the handler again.
-        given: Mutex<HashMap<(Uuid, i64), Outcome>>,
+        given: Mutex<HashMap<(Uuid, i64), Given>>,
         row: std::marker::PhantomData<fn() -> R>,
     }
 
@@ -832,11 +1060,16 @@ mod replica {
     ///     async fn carry_out(&self, wish: Wish<Screen>) -> Outcome {
     ///         match set_backlight(wish.wanted.level) {
     ///             Ok(()) => Outcome::Applied,
-    ///             Err(why) => Outcome::Later(why),
+    ///             // Words for an operator, which the server shows as they
+    ///             // are; the error itself goes to the replica's log.
+    ///             Err(e) => {
+    ///                 tracing::warn!("the backlight did not take the level: {e}");
+    ///                 Outcome::Later("the screen did not answer".to_owned())
+    ///             }
     ///         }
     ///     }
     /// }
-    /// # fn set_backlight(_: i64) -> Result<(), String> { Ok(()) }
+    /// # fn set_backlight(_: i64) -> std::io::Result<()> { Ok(()) }
     ///
     /// // A receipt's footer lives only in the database: the engine writes it.
     /// let wishes = Wishes::new().on::<Screen>(Backlight).on::<Footer>(Direct);
@@ -984,19 +1217,14 @@ mod replica {
             let codec = codecs.iter().find(|c| c.table.name == wish.relation);
             let (Some(carrier), Some(codec)) = (self.carriers.get(wish.relation.as_str()), codec)
             else {
-                let why = format!(
-                    "this build carries out no wish of `{}`: a build that holds it as a setting \
-                     does",
-                    wish.relation
-                );
+                let why = Why::NoCarrier(wish.relation.clone());
                 return answer_alone(&run.pool, &wish, "waiting", Some(&why)).await;
             };
             // The key as the wire wrote it, read as the table's: in the one
             // form keys are compared in.
             let parts: Vec<String> = wish.row_key.split('|').map(str::to_owned).collect();
             let Ok(key) = codec.key(&parts) else {
-                let why = "a key that is not the table's";
-                return answer_alone(&run.pool, &wish, "refused", Some(why)).await;
+                return answer_alone(&run.pool, &wish, "refused", Some(&Why::NotTheKey)).await;
             };
             let wish = WishRow {
                 row_key: crate::row::key_text(&key),
@@ -1021,7 +1249,7 @@ mod replica {
                         .await
                 }
                 Err(e) => {
-                    let why = format!("this build cannot read the row wished: {e}");
+                    let why = Detailed::CannotRead.with(e);
                     answer_alone(&run.pool, &wish, "waiting", Some(&why)).await
                 }
             }
@@ -1036,8 +1264,9 @@ mod replica {
         conn: &mut Conn,
         wish: &WishRow,
         outcome: &str,
-        reason: Option<&str>,
+        reason: Option<&Why>,
     ) -> Result<bool, Error> {
+        let reason = reason.map(Why::text);
         let written = sqlx::query(&format!(
             "UPDATE {TABLE} SET answered = $2, outcome = $3, reason = $4, \
                     answered_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
@@ -1058,7 +1287,7 @@ mod replica {
         pool: &SqlitePool,
         wish: &WishRow,
         outcome: &str,
-        reason: Option<&str>,
+        reason: Option<&Why>,
     ) -> Result<Offered, Error> {
         let mut conn = pool.acquire().await?;
         let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE").await?;
@@ -1083,7 +1312,7 @@ mod replica {
     impl<R: Setting, H: CarryOut<R>> Typed<R, H> {
         /// The handler's outcome for the wish `id`, run in a task of its own
         /// — or the one it gave before, when only its recording failed.
-        async fn outcome(self: &Arc<Self>, run: &Run, id: Uuid, wish: Wish<R>) -> Outcome {
+        async fn outcome(self: &Arc<Self>, run: &Run, id: Uuid, wish: Wish<R>) -> Given {
             let key = (id, wish.version);
             if let Some(outcome) = self.given().get(&key).cloned() {
                 return outcome;
@@ -1093,27 +1322,21 @@ mod replica {
                 async move { this.handler.carry_out(wish).await },
             ));
             match tokio::time::timeout(run.timeout, &mut task.0).await {
-                Ok(Ok(outcome)) => outcome,
+                Ok(Ok(outcome)) => Given::Handler(outcome),
                 Ok(Err(e)) if e.is_panic() => {
                     let panic = e.into_panic();
                     let said = panic
                         .downcast_ref::<&str>()
                         .map(|said| (*said).to_owned())
                         .or_else(|| panic.downcast_ref::<String>().cloned());
-                    Outcome::Later(said.map_or_else(
-                        || "its handler panicked".to_owned(),
-                        |said| format!("its handler panicked: {said}"),
-                    ))
+                    Given::Waits(Why::Detailed(Detailed::HandlerPanicked, said))
                 }
-                Ok(Err(_)) => Outcome::Later("its handler was cancelled".to_owned()),
-                Err(_) => Outcome::Later(format!(
-                    "its handler did not answer within {:?}",
-                    run.timeout
-                )),
+                Ok(Err(_)) => Given::Waits(Why::Cancelled),
+                Err(_) => Given::Waits(Why::TimedOut(run.timeout)),
             }
         }
 
-        fn given(&self) -> std::sync::MutexGuard<'_, HashMap<(Uuid, i64), Outcome>> {
+        fn given(&self) -> std::sync::MutexGuard<'_, HashMap<(Uuid, i64), Given>> {
             self.given
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1129,18 +1352,18 @@ mod replica {
             wish: &WishRow,
             key: &crate::row::Key,
             wanted: R,
-            outcome: &Outcome,
+            outcome: &Given,
         ) -> Result<Offered, Error> {
             let mut conn = run.pool.acquire().await?;
             let mut tx = sqlx::Connection::begin_with(&mut *conn, "BEGIN IMMEDIATE").await?;
             let (outcome, why) = match outcome {
-                Outcome::Applied => {
+                Given::Handler(Outcome::Applied) => {
                     let now = crate::row::get_by_keys::<R>(&mut tx, std::slice::from_ref(key))
                         .await?
                         .pop();
                     let Some(mut row) = now else {
                         drop(tx);
-                        return answer_alone(&run.pool, wish, "waiting", Some(NO_ROW)).await;
+                        return answer_alone(&run.pool, wish, "waiting", Some(&Why::NoRow)).await;
                     };
                     if let Some(why) = stuck(&row) {
                         let wrote = answer(&mut tx, wish, "refused", Some(&why)).await?;
@@ -1155,7 +1378,7 @@ mod replica {
                     crate::row::savepoint(&mut tx).await?;
                     let written = crate::row::overwrite_except(&mut tx, vec![row], &[]).await;
                     if let Err(e) = crate::row::released(&mut tx, written).await? {
-                        let why = format!("this replica's database refuses it: {e}");
+                        let why = Detailed::RefusedByDatabase.with(e);
                         let wrote = answer(&mut tx, wish, "refused", Some(&why)).await?;
                         tx.commit().await?;
                         return Ok(Offered {
@@ -1165,10 +1388,13 @@ mod replica {
                     }
                     ("applied", None)
                 }
-                Outcome::Refused(why) => ("refused", Some(why.as_str())),
-                Outcome::Later(why) => ("waiting", Some(why.as_str())),
+                Given::Handler(Outcome::Refused(why)) => {
+                    ("refused", Some(Why::Handler(why.clone())))
+                }
+                Given::Handler(Outcome::Later(why)) => ("waiting", Some(Why::Handler(why.clone()))),
+                Given::Waits(why) => ("waiting", Some(why.clone())),
             };
-            let answered = answer(&mut tx, wish, outcome, why).await?;
+            let answered = answer(&mut tx, wish, outcome, why.as_ref()).await?;
             tx.commit().await?;
             Ok(Offered {
                 wrote: answered || outcome == "applied",
@@ -1180,16 +1406,12 @@ mod replica {
     /// Why no wish of `row` can be applied, when its version cannot move —
     /// an integer at its largest: the replica would hold the same version
     /// of another value.
-    fn stuck<R: Setting>(row: &R) -> Option<String> {
+    fn stuck<R: Setting>(row: &R) -> Option<Why> {
         let was = row.version_text();
         let mut raised = row.clone();
         raised.raise_version();
-        (raised.version_text() == was)
-            .then(|| format!("its version cannot move past {}", was.unwrap_or_default()))
+        (raised.version_text() == was).then(|| Why::Stuck(was.unwrap_or_default()))
     }
-
-    /// Why a wish waits that is of a row the replica does not hold.
-    const NO_ROW: &str = "this replica holds no such row yet";
 
     impl<R: Setting, H: CarryOut<R>> Carrier for Typed<R, H> {
         fn row(&self) -> TypeId {
@@ -1224,8 +1446,7 @@ mod replica {
             if wanted.key_text() != wish.row_key
                 || origin.and_then(|at| key.get(at)) != Some(&KeyPart::Uuid(run.me))
             {
-                let why = "the row wished is not the row the wish names, of this replica";
-                return answer_alone(&run.pool, &wish, "refused", Some(why)).await;
+                return answer_alone(&run.pool, &wish, "refused", Some(&Why::NotTheRow)).await;
             }
             let held = {
                 let mut conn = run.pool.acquire().await?;
@@ -1234,16 +1455,15 @@ mod replica {
                     .pop()
             };
             let Some(held) = held else {
-                return answer_alone(&run.pool, &wish, "waiting", Some(NO_ROW)).await;
+                return answer_alone(&run.pool, &wish, "waiting", Some(&Why::NoRow)).await;
             };
             let based = wanted.version_text();
             let holds = travelled.as_ref().unwrap_or(&held).version_text();
             if wish.if_unchanged && holds != based {
-                let why = format!(
-                    "this replica holds version {} of it, and the wish is based on {}",
-                    holds.unwrap_or_default(),
-                    based.unwrap_or_default()
-                );
+                let why = Why::Holds {
+                    holds: holds.unwrap_or_default(),
+                    based: based.unwrap_or_default(),
+                };
                 return answer_alone(&run.pool, &wish, "superseded", Some(&why)).await;
             }
             if let Some(why) = stuck(&held) {
@@ -1275,6 +1495,7 @@ mod replica {
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum WishState {

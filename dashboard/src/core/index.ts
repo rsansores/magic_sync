@@ -44,7 +44,7 @@ export {
   describeSettled,
   describeHeard,
 } from './describe.js'
-export type { Speech, Banner, ProblemText, Chip } from './describe.js'
+export type { Speech, Formats, Banner, ProblemText, Chip } from './describe.js'
 export {
   tones,
   rankOf,
@@ -68,8 +68,8 @@ export type {
   Attention,
   AttentionOptions,
 } from './standing.js'
-export { tilesOf, gridOf, into, levelUnder } from './grid.js'
-export type { Tile, TileOptions, Level, Place, Crumb, Cluster, Grid, GridOptions } from './grid.js'
+export { tilesOf, gridOf, clustersFrom, into, levelUnder } from './grid.js'
+export type { Tile, TileOptions, Level, Place, Placed, Crumb, Cluster, Grid, GridOptions } from './grid.js'
 export { downOf, upOf, fleetOf, totalsOf, drawnOf } from './flow.js'
 export type {
   TableGroupKey,

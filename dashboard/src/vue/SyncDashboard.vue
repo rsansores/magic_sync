@@ -23,15 +23,16 @@ import {
   downChips,
   percent,
   upChips,
+  type Formats,
 } from '../core/describe.js'
 import { knowsReplicaState, nameOf } from '../core/derive.js'
 import { drawnOf, type GroupOf } from '../core/flow.js'
 import { count } from '../core/format.js'
 import { into, levelUnder, type Cluster, type Crumb, type Level, type Place } from '../core/grid.js'
-import type { Messages } from '../core/i18n.js'
-import type { Combine, HostChecks } from '../core/standing.js'
+import type { Messages, Translate } from '../core/i18n.js'
+import type { Combine, HostChecks, Tally } from '../core/standing.js'
 import { tabAfter } from '../core/tabs.js'
-import { lookup, useSyncDashboard, type Names } from './useSyncDashboard.js'
+import { lookup, useSyncDashboard, type Names, type Standings } from './useSyncDashboard.js'
 
 const props = defineProps<{
   overview: Overview | null | undefined
@@ -62,6 +63,14 @@ const props = defineProps<{
   /** A state of the host's own from the engine's and the host's checks:
    * counted with `states`, which has every replica. */
   combine?: Combine
+  /** Where each replica stands, and how many stand in each state, as the
+   * host's server judged them over every replica. */
+  standings?: Standings
+  counts?: Tally[] | null
+  /** The host's translator and its ways of saying a time, in place of the
+   * dashboard's own. */
+  translate?: Translate
+  formats?: Formats
 }>()
 
 defineSlots<{
@@ -121,6 +130,10 @@ const {
   group: () => props.group,
   checks: () => props.checks,
   combine: () => props.combine,
+  standings: () => props.standings,
+  counts: () => props.counts,
+  translate: () => props.translate,
+  formats: () => props.formats,
 })
 
 const n = (value: number) => count(value, locale.value)

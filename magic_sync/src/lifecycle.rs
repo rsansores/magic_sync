@@ -78,6 +78,7 @@ impl Mark {
 /// is its `ReplicaState`, shown beside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum Lifecycle {
@@ -365,6 +366,13 @@ pub(crate) async fn read_committed<'c>(
 /// suspended, and what the engine keeps for it.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "utoipa",
+    schema(
+        description = "Every replica of a scope held or suspended, and what the engine keeps for it."
+    )
+)]
 #[non_exhaustive]
 pub struct Retention {
     /// The contract this answer serializes as: `CONTRACT`.
@@ -372,7 +380,8 @@ pub struct Retention {
     /// The server's time when the answer was read.
     pub now: DateTime<Utc>,
     /// Bytes of notes past which a replica's retention is an alarm, as the
-    /// relay last started with (`Settings::retention_alarm`): `None`, never.
+    /// relay last started with (its `retention_alarm` setting): `None`, never.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub alarm_bytes: Option<i64>,
     /// Each replica of the scope that is pending or suspended, those that
     /// retain the most first.
@@ -382,6 +391,7 @@ pub struct Retention {
 /// One replica held or suspended, and what the engine keeps for it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct Retained {
     /// The replica.
@@ -389,6 +399,7 @@ pub struct Retained {
     /// The audience it is of.
     pub audience: String,
     /// Its partition.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub partition: Option<Uuid>,
     /// `pending` or `suspended`.
     pub lifecycle: Lifecycle,
@@ -397,8 +408,10 @@ pub struct Retained {
     /// The mark it is held or suspended at: `None` for one suspended before
     /// it confirmed a snapshot, which retains nothing — it is provisioned
     /// from scratch when it resumes.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub mark: Option<i64>,
     /// When that mark was taken.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub marked_at: Option<DateTime<Utc>>,
     /// Notes kept for it: of its partition, or of none, written after the
     /// mark — and, of one suspended, those not sent it by then.

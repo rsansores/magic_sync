@@ -150,6 +150,11 @@ pub enum Scope<'a> {
 /// what it should.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "utoipa",
+    schema(description = "How far each replica of a scope is from holding what it should.")
+)]
 #[non_exhaustive]
 pub struct Progress {
     /// The contract this answer serializes as: `CONTRACT`.
@@ -161,6 +166,7 @@ pub struct Progress {
 /// How far one replica is from holding what it should.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct ReplicaProgress {
     /// The replica.
@@ -178,6 +184,7 @@ pub struct ReplicaProgress {
 /// and `to_remove`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct TableProgress {
     /// The table.
@@ -209,6 +216,13 @@ impl TableProgress {
 /// that holds it, should, or is owed it.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "utoipa",
+    schema(
+        description = "Where one row stands on each replica of a scope that holds it, should, or is owed it."
+    )
+)]
 #[non_exhaustive]
 pub struct RowProgress {
     /// The contract this answer serializes as: `CONTRACT`.
@@ -220,6 +234,7 @@ pub struct RowProgress {
 /// Where one row stands on one replica.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct RowPlace {
     /// The replica.
@@ -233,6 +248,7 @@ pub struct RowPlace {
 /// What one row is to one replica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RowState {
@@ -257,6 +273,7 @@ pub use crate::wish::WishState;
 /// the rest.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct WishCounts {
     /// Not answered yet.
@@ -272,6 +289,11 @@ pub struct WishCounts {
 /// One wish, as [`Engine::wishes`] lists it.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "utoipa",
+    schema(description = "One wish, as the wishes of a scope list it.")
+)]
 #[non_exhaustive]
 pub struct WishEntry {
     /// The replica it is for.
@@ -283,12 +305,15 @@ pub struct WishEntry {
     /// Where it stands.
     pub state: WishState,
     /// Why, for an answer that says: refused, superseded or waiting.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub reason: Option<String>,
     /// What the host said of it when it wished it.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub note: Option<String>,
     /// When it was wished.
     pub wished_at: DateTime<Utc>,
     /// When the replica answered it, by its clock.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub answered_at: Option<DateTime<Utc>>,
 }
 
@@ -296,6 +321,13 @@ pub struct WishEntry {
 /// that need attention first.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "utoipa",
+    schema(
+        description = "One page of the wishes of a scope's replicas, those that need attention first."
+    )
+)]
 #[non_exhaustive]
 pub struct WishListing {
     /// The contract this answer serializes as: `CONTRACT`.
@@ -303,6 +335,7 @@ pub struct WishListing {
     /// The server's time when the answer was read.
     pub now: DateTime<Utc>,
     /// The state the page was asked for (`None`: every state).
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub state: Option<WishState>,
     /// Where in the list the page begins.
     pub offset: u32,
@@ -314,6 +347,7 @@ pub struct WishListing {
 /// Ordered worst first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ReplicaState {
@@ -345,6 +379,7 @@ pub enum ReplicaState {
 /// How many replicas are in each state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct ReplicaCounts {
     /// Replicas whose state is `awaiting_fix`.
@@ -396,6 +431,7 @@ impl ReplicaCounts {
 /// note not yet planned, a message it has not confirmed, or set aside.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct ReplicaOverview {
     /// The replica.
@@ -414,6 +450,7 @@ pub struct ReplicaOverview {
     /// When the mark it is suspended at was taken: it has been sent
     /// nothing since, and the changes after it are kept for it. `None` for
     /// one not suspended, or suspended before it confirmed a snapshot.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub marked_at: Option<DateTime<Utc>>,
     /// Changes noted and not yet planned that may concern it.
     pub pending: i64,
@@ -437,28 +474,36 @@ pub struct ReplicaOverview {
     pub failures: i32,
     /// The last failed send's error — or, failing none, why what waited for
     /// it was last dropped and it was provisioned again.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub last_error: Option<String>,
     /// When it is tried again, while it waits out a failure.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub retry_at: Option<DateTime<Utc>>,
     /// When it was last sent a message.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub sent_at: Option<DateTime<Utc>>,
     /// When it last said it applied one.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub applied_at: Option<DateTime<Utc>>,
     /// While it has messages it has not said it applied: since it last
     /// moved — its last send or its last confirmation, whichever came later.
     /// How long a replica has not answered.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub waiting_since: Option<DateTime<Utc>>,
     /// When the server last heard from it: an upload of any kind.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub last_heard_at: Option<DateTime<Utc>>,
     /// Why comparing its digests with what the server records last failed —
-    /// it took longer than `Settings::compare_timeout`, or the database
-    /// failed — while no comparison has read what it holds to the end
-    /// since: digests not due yet, dropped out of date, or of no table it
-    /// compares, leave it shown.
+    /// it took longer than the server's `compare_timeout` setting, or the
+    /// database failed — while no comparison has read what it holds to the
+    /// end since: digests not due yet, dropped out of date, or of no table
+    /// it compares, leave it shown.
     /// They are compared again when it next sends them. Its uploads are
     /// filed all the same.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub compare_failure: Option<String>,
     /// When that comparison failed.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub compare_failed_at: Option<DateTime<Utc>>,
     /// Digests of it kept to be compared and dropped out of date: the
     /// server sent it more, or a later upload of it changed what they are
@@ -470,9 +515,11 @@ pub struct ReplicaOverview {
     /// each time before its digests are read.
     pub digests_dropped: i64,
     /// When digests of it were last dropped out of date.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub digests_dropped_at: Option<DateTime<Utc>>,
     /// What it last said it wrote and the server has not filed, per table:
     /// `None` until it says.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub backlog: Option<Backlog>,
     /// When the server last filed a row of each table from it, by table.
     pub filed: Vec<TableFiled>,
@@ -490,6 +537,7 @@ pub struct ReplicaOverview {
 /// or holds rows of it read otherwise.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct TableLagging {
     /// The table.
@@ -498,6 +546,7 @@ pub struct TableLagging {
     pub declared: String,
     /// The version the replica last said it maps it at: `None`, it never
     /// said one.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub said: Option<String>,
     /// Rows of it the replica holds that go again once it says the version
     /// declared: sent while it read the table otherwise, or written
@@ -508,6 +557,7 @@ pub struct TableLagging {
 /// What a replica wrote and the server has not filed, as of when it said so.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct Backlog {
     /// Each table with something on its way.
@@ -519,6 +569,7 @@ pub struct Backlog {
 /// One table of a replica's backlog, and whether its rows wait.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct UpTable {
     /// What the replica said of it.
@@ -526,24 +577,71 @@ pub struct UpTable {
     pub progress: UpProgress,
     /// Its rows wait, and hold the replica back: some cannot go as they
     /// are, or the oldest was written longer than the server's
-    /// `Settings::behind_after` ago — or, of a replica that says no age,
+    /// `behind_after` setting ago — or, of a replica that says no age,
     /// some have not gone. Rows written a moment ago flow.
     pub waits: bool,
 }
 
-impl UpTable {
-    /// The table as said, judged against `since`: rows written before it
-    /// wait.
-    fn judged(progress: UpProgress, since: Option<DateTime<Utc>>) -> Self {
-        let waits = progress.waits(since);
-        UpTable { progress, waits }
+impl Backlog {
+    /// What a replica said at `at` it holds unsent, each table judged as
+    /// the server judges it `now`: one whose rows were written longer than
+    /// `behind_after` ago waits. The one way a status and [`backlog_of`]
+    /// read a backlog.
+    fn judged(
+        tables: Vec<crate::filing::Said>,
+        at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        judging: &Judging,
+    ) -> Self {
+        let since = now.checked_sub_signed(judging.behind_after);
+        Backlog {
+            tables: tables
+                .into_iter()
+                .map(|t| {
+                    let progress = t.progress(at);
+                    let waits = progress.waits(since);
+                    UpTable { progress, waits }
+                })
+                .collect(),
+            at,
+        }
     }
+}
+
+/// What `replica` last said it wrote and the server has not filed, judged
+/// as a status judges it — its overview's `backlog`, read alone, with no
+/// engine and no scope: for a host's own question about one replica, such
+/// as whether what it wrote of a table before a moment has all been filed.
+/// `None` until it says, or for a replica the server has no record of.
+///
+/// # Errors
+///
+/// [`Error::Database`] when the database fails.
+pub async fn backlog_of(conn: &mut Conn, replica: Uuid) -> Result<Option<Backlog>, Error> {
+    let judging = Judging::kept(conn).await?;
+    /// What it said it holds unsent, when, and the server's time now.
+    type Said = (
+        Option<sqlx::types::Json<Vec<crate::filing::Said>>>,
+        Option<DateTime<Utc>>,
+        DateTime<Utc>,
+    );
+    let said: Option<Said> = sqlx::query_as(
+        "SELECT backlog, backlog_at, now() FROM sync.replicas WHERE replica_id = $1",
+    )
+    .bind(replica)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((Some(tables), Some(at), now)) = said else {
+        return Ok(None);
+    };
+    Ok(Some(Backlog::judged(tables.0, at, now, &judging)))
 }
 
 /// When the server last filed a row of one table from a replica: a table
 /// whose rows flow was filed a moment ago.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct TableFiled {
     /// The table.
@@ -557,6 +655,7 @@ pub struct TableFiled {
 /// should hold, or which of them a pending change will reach.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct TableOverview {
     /// The table.
@@ -587,6 +686,7 @@ pub struct TableOverview {
 /// hand. Lists are cut at the limit the read was given; `total` is uncut.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct Health {
     /// Nothing waits for a fix. A replica out of reach is not unhealthy — it
@@ -596,6 +696,7 @@ pub struct Health {
     /// Changes noted and not yet planned.
     pub pending: i64,
     /// When the oldest change not yet planned was noted.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub oldest: Option<DateTime<Utc>>,
     /// Changes the planner set aside until a fix.
     pub parked: Listed<Parked>,
@@ -630,6 +731,7 @@ impl Default for Health {
 /// The entries of a list a read asked for, and how many there are in all.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct Listed<T> {
     /// How many there are in all.
@@ -663,6 +765,7 @@ impl<T> Default for Listed<T> {
 /// What a note asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum NoteKind {
@@ -685,6 +788,7 @@ pub enum NoteKind {
 /// A change the planner set aside.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct Parked {
     /// The note's number.
@@ -693,22 +797,28 @@ pub struct Parked {
     pub kind: NoteKind,
     /// The table it is of, for a row or a group — for a re-route, as SQL
     /// names it.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub table: Option<String>,
     /// The row's key, for a row.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub key: Option<String>,
     /// The replica it is about.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub replica: Option<Uuid>,
     /// How many times it was planned and failed.
     pub attempts: i32,
     /// Why it failed last.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub last_error: Option<String>,
     /// When it was set aside.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub parked_at: Option<DateTime<Utc>>,
 }
 
 /// A row set aside for one replica.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct Quarantined {
     /// The replica it is set aside for.
@@ -730,6 +840,7 @@ pub struct Quarantined {
 /// What a replica sent that the server could not file: a row, or a delete.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct Unfiled {
     /// Its number in the inbox.
@@ -751,6 +862,7 @@ pub struct Unfiled {
 /// A replica that sends keep failing to.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct Failing {
     /// The replica.
@@ -758,14 +870,17 @@ pub struct Failing {
     /// Sends to it that failed in a row.
     pub failures: i32,
     /// The last failed send's error.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub last_error: Option<String>,
     /// When it is tried again.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub retry_at: Option<DateTime<Utc>>,
 }
 
 /// A replica that has said nothing for longer than it said it would.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct Silent {
     /// The replica.
@@ -877,6 +992,13 @@ mod stored {
 /// through the rest.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "utoipa",
+    schema(
+        description = "Everything a dashboard shows first, in one read. Its size does not grow with the fleet: the replicas are counted per state, and listed worst first up to the limit; the listing pages through the rest."
+    )
+)]
 #[non_exhaustive]
 pub struct Overview {
     /// The contract this answer serializes as: `CONTRACT`.
@@ -907,6 +1029,7 @@ pub struct Overview {
 /// does not know, and the engine sends it again whatever it was sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct Baseline {
     /// The job went over every row held without a fingerprint, and took
@@ -928,6 +1051,7 @@ pub struct Baseline {
     pub never: Unhashable,
     /// When the job should be done, at the pace it has gone so far: `None`
     /// when it is, or has not begun.
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub finishes_at: Option<DateTime<Utc>>,
 }
 
@@ -938,6 +1062,13 @@ pub struct Baseline {
 /// sweep, begun while rows are `missing`, looks at them again.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "utoipa",
+    schema(
+        description = "The rows held that the job that fingerprints what was sent before left without a fingerprint for good, by why: each counted once, under the first of these that holds. None holds the baseline's `done` back. A row sent again has its fingerprint from the send, and leaves these; and another sweep, begun while rows are `missing`, looks at them again."
+    )
+)]
 #[non_exhaustive]
 pub struct Unhashable {
     /// Its replica is of no audience this build declares, or its audience
@@ -968,6 +1099,13 @@ impl Unhashable {
 /// figure beside.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "utoipa",
+    schema(
+        description = "Where every replica of a scope stands, in one word each, worst first: what a map of the fleet colours it by, with no figure beside."
+    )
+)]
 #[non_exhaustive]
 pub struct States {
     /// The contract this answer serializes as: `CONTRACT`.
@@ -981,6 +1119,7 @@ pub struct States {
 /// Where one replica stands, in one word.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct StateEntry {
     /// The replica.
@@ -994,6 +1133,11 @@ pub struct StateEntry {
 /// [`Engine::listing`]: one page of the replicas, worst first.
 #[derive(Debug, Clone, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "utoipa",
+    schema(description = "One page of the replicas, worst first.")
+)]
 #[non_exhaustive]
 pub struct Listing {
     /// The contract this answer serializes as: `CONTRACT`.
@@ -1001,11 +1145,549 @@ pub struct Listing {
     /// The server's time when the answer was read.
     pub now: DateTime<Utc>,
     /// The state the page was asked for (`None`: every state).
+    #[cfg_attr(feature = "utoipa", schema(required))]
     pub state: Option<ReplicaState>,
     /// Where in the list the page begins.
     pub offset: u32,
     /// The page.
     pub replicas: Listed<ReplicaOverview>,
+}
+
+// The engine's own words for what failed — a driver's error, a row's
+// refusal, a comparison's failure, a panic a replica caught — name tables,
+// columns and hosts a stranger reading an answer should not see. A server
+// that keeps them in its log answers without them: every answer that can
+// hold them has `redacted()` — `Overview`, `Listing` (and `Health` and
+// `ReplicaOverview` within them) and `WishListing`. `States`, `Progress`,
+// `RowProgress`, `Loads` and `Retention` hold none.
+//
+// Every type an answer holds is taken apart field by field below, with no
+// `..`: a field added to any of them does not build until it is said here
+// whether it carries such words. The names of tables, keys, audiences and
+// versions are the answer's own, not the engine's words, and stay.
+
+impl Overview {
+    /// The answer without the engine's words for what failed: every
+    /// `last_error` and `compare_failure` is `None`, every `reason` empty.
+    /// How many failed, and when, stay.
+    #[must_use]
+    pub fn redacted(self) -> Self {
+        self.redact()
+    }
+}
+
+impl Listing {
+    /// The page without the engine's words for what failed: each replica's
+    /// `last_error` and `compare_failure` are `None`. How many failed, and
+    /// when, stay.
+    #[must_use]
+    pub fn redacted(self) -> Self {
+        self.redact()
+    }
+}
+
+impl Health {
+    /// What the engine waits on, without its words for what failed: every
+    /// `last_error` is `None`, every `reason` empty.
+    #[must_use]
+    pub fn redacted(self) -> Self {
+        self.redact()
+    }
+}
+
+impl WishListing {
+    /// The page without the words a replica's engine added to its own
+    /// reasons: a reason that is the engine's and carried a database's
+    /// error or a panic's message keeps the engine's part alone (`this
+    /// replica's database refuses it`, `its handler panicked`). Every other
+    /// reason — the engine's own sentences, and a handler's, which are the
+    /// host's words — stays as it is, as does the host's `note`.
+    #[must_use]
+    pub fn redacted(self) -> Self {
+        self.redact()
+    }
+}
+
+impl ReplicaOverview {
+    /// The replica without the engine's words for what failed:
+    /// `last_error` and `compare_failure` are `None`; `compare_failed_at`
+    /// stays.
+    #[must_use]
+    pub fn redacted(self) -> Self {
+        self.redact()
+    }
+}
+
+/// A part of an answer, without the engine's words for what failed.
+trait Redact {
+    fn redact(self) -> Self;
+}
+
+impl<T: Redact> Redact for Vec<T> {
+    fn redact(self) -> Self {
+        self.into_iter().map(Redact::redact).collect()
+    }
+}
+
+impl<T: Redact> Redact for Option<T> {
+    fn redact(self) -> Self {
+        self.map(Redact::redact)
+    }
+}
+
+impl<T: Redact> Redact for Listed<T> {
+    fn redact(self) -> Self {
+        let Listed { total, first } = self;
+        Listed {
+            total,
+            first: first.redact(),
+        }
+    }
+}
+
+impl Redact for Overview {
+    fn redact(self) -> Self {
+        let Overview {
+            contract,
+            now,
+            health,
+            states,
+            replicas,
+            tables,
+            baseline,
+        } = self;
+        Overview {
+            contract,
+            now,
+            health: health.redact(),
+            states: states.redact(),
+            replicas: replicas.redact(),
+            tables: tables.redact(),
+            baseline: baseline.redact(),
+        }
+    }
+}
+
+impl Redact for WishListing {
+    fn redact(self) -> Self {
+        let WishListing {
+            contract,
+            now,
+            state,
+            offset,
+            wishes,
+        } = self;
+        WishListing {
+            contract,
+            now,
+            state,
+            offset,
+            wishes: wishes.redact(),
+        }
+    }
+}
+
+impl Redact for WishEntry {
+    fn redact(self) -> Self {
+        let WishEntry {
+            replica,
+            table,
+            key,
+            state,
+            reason,
+            note,
+            wished_at,
+            answered_at,
+        } = self;
+        WishEntry {
+            replica,
+            table,
+            key,
+            state,
+            reason: reason.map(crate::wish::undetailed),
+            note,
+            wished_at,
+            answered_at,
+        }
+    }
+}
+
+impl Redact for Listing {
+    fn redact(self) -> Self {
+        let Listing {
+            contract,
+            now,
+            state,
+            offset,
+            replicas,
+        } = self;
+        Listing {
+            contract,
+            now,
+            state,
+            offset,
+            replicas: replicas.redact(),
+        }
+    }
+}
+
+impl Redact for Health {
+    fn redact(self) -> Self {
+        let Health {
+            healthy,
+            pending,
+            oldest,
+            parked,
+            quarantine,
+            inbox,
+            failing,
+            silent,
+        } = self;
+        Health {
+            healthy,
+            pending,
+            oldest,
+            parked: parked.redact(),
+            quarantine: quarantine.redact(),
+            inbox: inbox.redact(),
+            failing: failing.redact(),
+            silent: silent.redact(),
+        }
+    }
+}
+
+impl Redact for ReplicaOverview {
+    fn redact(self) -> Self {
+        let ReplicaOverview {
+            replica,
+            audience,
+            state,
+            lifecycle,
+            lifecycle_since,
+            marked_at,
+            pending,
+            owed,
+            parked,
+            unconfirmed,
+            quarantined,
+            unfiled,
+            awaiting_fix,
+            failures,
+            last_error: _,
+            retry_at,
+            sent_at,
+            applied_at,
+            waiting_since,
+            last_heard_at,
+            compare_failure: _,
+            compare_failed_at,
+            digests_dropped,
+            digests_dropped_at,
+            backlog,
+            filed,
+            wishes,
+            lagging,
+        } = self;
+        ReplicaOverview {
+            replica,
+            audience,
+            state,
+            lifecycle,
+            lifecycle_since,
+            marked_at,
+            pending,
+            owed,
+            parked,
+            unconfirmed,
+            quarantined,
+            unfiled,
+            awaiting_fix,
+            failures,
+            last_error: None,
+            retry_at,
+            sent_at,
+            applied_at,
+            waiting_since,
+            last_heard_at,
+            compare_failure: None,
+            compare_failed_at,
+            digests_dropped,
+            digests_dropped_at,
+            backlog: backlog.redact(),
+            filed: filed.redact(),
+            wishes: wishes.redact(),
+            lagging: lagging.redact(),
+        }
+    }
+}
+
+impl Redact for Parked {
+    fn redact(self) -> Self {
+        let Parked {
+            id,
+            kind,
+            table,
+            key,
+            replica,
+            attempts,
+            last_error: _,
+            parked_at,
+        } = self;
+        Parked {
+            id,
+            kind,
+            table,
+            key,
+            replica,
+            attempts,
+            last_error: None,
+            parked_at,
+        }
+    }
+}
+
+impl Redact for Quarantined {
+    fn redact(self) -> Self {
+        let Quarantined {
+            replica,
+            table,
+            key,
+            reason: _,
+            first_at,
+            last_at,
+            attempts,
+        } = self;
+        Quarantined {
+            replica,
+            table,
+            key,
+            reason: String::new(),
+            first_at,
+            last_at,
+            attempts,
+        }
+    }
+}
+
+impl Redact for Unfiled {
+    fn redact(self) -> Self {
+        let Unfiled {
+            id,
+            replica,
+            table,
+            reason: _,
+            first_at,
+            last_at,
+            attempts,
+        } = self;
+        Unfiled {
+            id,
+            replica,
+            table,
+            reason: String::new(),
+            first_at,
+            last_at,
+            attempts,
+        }
+    }
+}
+
+impl Redact for Failing {
+    fn redact(self) -> Self {
+        let Failing {
+            replica,
+            failures,
+            last_error: _,
+            retry_at,
+        } = self;
+        Failing {
+            replica,
+            failures,
+            last_error: None,
+            retry_at,
+        }
+    }
+}
+
+impl Redact for Silent {
+    fn redact(self) -> Self {
+        let Silent {
+            replica,
+            last_heard_at,
+        } = self;
+        Silent {
+            replica,
+            last_heard_at,
+        }
+    }
+}
+
+impl Redact for ReplicaCounts {
+    fn redact(self) -> Self {
+        let ReplicaCounts {
+            awaiting_fix,
+            unreachable,
+            silent,
+            catching_up,
+            synced,
+        } = self;
+        ReplicaCounts {
+            awaiting_fix,
+            unreachable,
+            silent,
+            catching_up,
+            synced,
+        }
+    }
+}
+
+impl Redact for TableOverview {
+    fn redact(self) -> Self {
+        let TableOverview {
+            table,
+            audience,
+            synced,
+            pending,
+            parked,
+            in_flight,
+            quarantined,
+            unfiled,
+            replicas,
+        } = self;
+        TableOverview {
+            table,
+            audience,
+            synced,
+            pending,
+            parked,
+            in_flight,
+            quarantined,
+            unfiled,
+            replicas,
+        }
+    }
+}
+
+impl Redact for Baseline {
+    fn redact(self) -> Self {
+        let Baseline {
+            done,
+            hashed,
+            missing,
+            never,
+            finishes_at,
+        } = self;
+        Baseline {
+            done,
+            hashed,
+            missing,
+            never: never.redact(),
+            finishes_at,
+        }
+    }
+}
+
+impl Redact for Unhashable {
+    fn redact(self) -> Self {
+        let Unhashable {
+            no_audience,
+            unparsable_key,
+            gone,
+            stale,
+        } = self;
+        Unhashable {
+            no_audience,
+            unparsable_key,
+            gone,
+            stale,
+        }
+    }
+}
+
+impl Redact for Backlog {
+    fn redact(self) -> Self {
+        let Backlog { tables, at } = self;
+        Backlog {
+            tables: tables.redact(),
+            at,
+        }
+    }
+}
+
+impl Redact for UpTable {
+    fn redact(self) -> Self {
+        let UpTable { progress, waits } = self;
+        UpTable {
+            progress: progress.redact(),
+            waits,
+        }
+    }
+}
+
+impl Redact for UpProgress {
+    fn redact(self) -> Self {
+        let UpProgress {
+            table,
+            unsent,
+            unfiled,
+            set_aside,
+            oldest_at,
+        } = self;
+        UpProgress {
+            table,
+            unsent,
+            unfiled,
+            set_aside,
+            oldest_at,
+        }
+    }
+}
+
+impl Redact for TableFiled {
+    fn redact(self) -> Self {
+        let TableFiled {
+            table,
+            last_filed_at,
+        } = self;
+        TableFiled {
+            table,
+            last_filed_at,
+        }
+    }
+}
+
+impl Redact for WishCounts {
+    fn redact(self) -> Self {
+        let WishCounts {
+            pending,
+            waiting,
+            refused,
+            superseded,
+        } = self;
+        WishCounts {
+            pending,
+            waiting,
+            refused,
+            superseded,
+        }
+    }
+}
+
+impl Redact for TableLagging {
+    fn redact(self) -> Self {
+        let TableLagging {
+            table,
+            declared,
+            said,
+            lagged,
+        } = self;
+        TableLagging {
+            table,
+            declared,
+            said,
+            lagged,
+        }
+    }
 }
 
 /// A row of `sync.quarantine` that waits for a fix: one a replica held back
@@ -1571,7 +2253,9 @@ impl Engine {
     /// The wishes of the settings of `scope`'s replicas in `state` (every
     /// one, when `None`): the `page` of them asked for, those that need
     /// attention first — refused, superseded, waiting, pending, then the
-    /// ones carried out — each the latest wished first.
+    /// ones carried out — each the latest wished first. A reason may hold a
+    /// replica's database error or a panic's message:
+    /// [`WishListing::redacted`] answers without them.
     ///
     /// # Errors
     ///
@@ -2018,15 +2702,10 @@ impl Engine {
             .map(|r| {
                 let notes = concern.of(scoped, r.replica);
                 let failures = r.failures.unwrap_or(0);
-                let since = now.checked_sub_signed(judging.behind_after);
-                let backlog = r.backlog.zip(r.backlog_at).map(|(tables, at)| Backlog {
-                    tables: tables
-                        .0
-                        .into_iter()
-                        .map(|t| UpTable::judged(t.progress(at), since))
-                        .collect(),
-                    at,
-                });
+                let backlog = r
+                    .backlog
+                    .zip(r.backlog_at)
+                    .map(|(tables, at)| Backlog::judged(tables.0, at, now, &judging));
                 let behind = backlog
                     .as_ref()
                     .is_some_and(|b| b.tables.iter().any(|t| t.waits));

@@ -3,11 +3,11 @@
 //! cause is gone.
 
 use super::*;
+use crate::fixtures::{from_wire, to_wire, Item, ItemRow, BUGGY};
 use crate::model::{Model, Rules, Wire};
 use crate::plan::Replicas;
 use crate::row::Table;
 use crate::status::{ReplicaState, RowState, Scope};
-use crate::testkit::{from_wire, to_wire, Item, ItemRow, BUGGY};
 use crate::wire::MapError;
 use prost::Message as _;
 use sqlx::Connection as _;
@@ -1006,7 +1006,7 @@ async fn a_row_a_replica_refuses_is_quarantined_and_sent_again_on_retry(pool: cr
         ],
         ..Up::default()
     };
-    crate::testkit::file(&world.pool, &world.codecs, &report, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &report, a, &()).await;
     let refused = "SELECT count(*) FROM sync.held WHERE refused IS NOT NULL";
     assert_eq!(world.count(refused).await, 1, "held, refused");
     let set_aside: Vec<(String, String)> =
@@ -1089,11 +1089,11 @@ async fn an_acknowledgement_the_server_did_not_seal_changes_nothing(pool: crate:
         (last, Uuid::now_v7()),
     ] {
         let up = forged(sequence, epoch);
-        crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+        crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
         assert_eq!(applied().await, before, "{sequence}");
     }
     assert_eq!(world.epoch().await, epoch, "no new epoch");
-    let real = crate::testkit::confirmation(&world.pool, a, last).await;
+    let real = crate::fixtures::confirmation(&world.pool, a, last).await;
     for mac in [
         Vec::new(),
         real.mac[..1].to_vec(),
@@ -1104,7 +1104,7 @@ async fn an_acknowledgement_the_server_did_not_seal_changes_nothing(pool: crate:
             mac,
             ..real.clone()
         };
-        crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+        crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
         assert_eq!(applied().await, before, "a seal cut short, or made longer");
     }
     world.acknowledge(a, last).await;
@@ -1146,11 +1146,11 @@ async fn a_replica_that_holds_other_than_recorded_is_provisioned_again(pool: cra
                 .execute(&world.pool)
                 .await
                 .unwrap();
-            crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+            crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
         }
     };
 
-    let confirming = |sequence: u64| crate::testkit::confirmation(&world.pool, a, sequence);
+    let confirming = |sequence: u64| crate::fixtures::confirmation(&world.pool, a, sequence);
     file(digests_of(&[("items", &[one])], confirming(last - 1).await)).await;
     assert_eq!(
         world.count(resyncs).await,
@@ -1166,7 +1166,7 @@ async fn a_replica_that_holds_other_than_recorded_is_provisioned_again(pool: cra
     .await;
     assert_eq!(world.count(resyncs).await, 0, "it holds what is recorded");
     let differing = digests_of(&[("items", &[one])], confirming(last).await);
-    crate::testkit::file(&world.pool, &world.codecs, &differing, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &differing, a, &()).await;
     assert_eq!(
         world.count(resyncs).await,
         0,
@@ -1176,12 +1176,12 @@ async fn a_replica_that_holds_other_than_recorded_is_provisioned_again(pool: cra
     let waiting = "SELECT count(*) FROM sync.digests";
     assert_eq!(world.count(waiting).await, 1, "kept");
     let same = digests_of(&[("items", &[one, two])], confirming(last).await);
-    crate::testkit::file(&world.pool, &world.codecs, &same, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &same, a, &()).await;
     sqlx::query("UPDATE sync.replicas SET compared_at = now() - interval '11 minutes'")
         .execute(&world.pool)
         .await
         .unwrap();
-    crate::testkit::compare(&world.pool, &world.codecs, a).await;
+    crate::fixtures::compare(&world.pool, &world.codecs, a).await;
     assert_eq!(world.count(waiting).await, 0, "compared once due");
     assert_eq!(world.count(resyncs).await, 0, "the latest, which agree");
 
@@ -1223,7 +1223,7 @@ async fn an_uploaded_row_the_server_cannot_file_waits_in_the_inbox_until_a_fix(
     pool: crate::DbPool,
 ) {
     use crate::envelope::{Table as WireTable, Up};
-    use crate::testkit::records::{reading_from_wire, reading_to_wire, Reading, ReadingRow};
+    use crate::fixtures::records::{reading_from_wire, reading_to_wire, Reading, ReadingRow};
     let world = world(pool).await;
     let [a, _] = world.replicas;
     sqlx::raw_sql(
@@ -1304,7 +1304,7 @@ async fn an_uploaded_row_the_server_cannot_file_waits_in_the_inbox_until_a_fix(
 /// wrote. A plain `INSERT`, so a row handed twice would fail the test.
 fn ledger<'c>(
     conn: &'c mut crate::Conn,
-    readings: &'c [crate::testkit::records::Reading],
+    readings: &'c [crate::fixtures::records::Reading],
     _: &'c (),
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'c>> {
     Box::pin(async move {
@@ -1335,13 +1335,13 @@ fn ledger<'c>(
 }
 
 /// Files a reading under the replica that sent it, whatever it says.
-fn under_its_sender(reading: &mut crate::testkit::records::Reading, sender: Uuid, _: &()) {
+fn under_its_sender(reading: &mut crate::fixtures::records::Reading, sender: Uuid, _: &()) {
     reading.replica_id = sender;
 }
 
 /// The readings table, its ledger, and the codec that files one with the other.
 async fn ledgered(world: &World) -> Vec<Codec<()>> {
-    use crate::testkit::records::{reading_from_wire, reading_to_wire, Reading, ReadingRow};
+    use crate::fixtures::records::{reading_from_wire, reading_to_wire, Reading, ReadingRow};
     sqlx::raw_sql(
         "CREATE TABLE fixture.readings (id UUID PRIMARY KEY, replica_id UUID NOT NULL, \
              value TEXT NOT NULL CHECK (value <> 'refused')); \
@@ -1362,7 +1362,7 @@ async fn ledgered(world: &World) -> Vec<Codec<()>> {
 /// another as their writer sends them.
 fn readings(rows: &[(Uuid, &str)]) -> crate::envelope::Up {
     use crate::envelope::{Key, Table as WireTable, Up};
-    use crate::testkit::records::ReadingRow;
+    use crate::fixtures::records::ReadingRow;
     let somebody = Uuid::now_v7().to_string();
     Up {
         tables: vec![WireTable {
@@ -1526,7 +1526,7 @@ async fn a_setting_is_handed_each_time_an_upload_writes_it(pool: crate::DbPool) 
         (40, 3, false),
         (40, 3, true),
     ] {
-        crate::testkit::file(
+        crate::fixtures::file(
             &world.pool,
             &codecs,
             &upload(level, revision, restated),
@@ -1876,8 +1876,8 @@ impl World {
 
     /// `replica` says it applied every message up to `sequence`.
     async fn acknowledge(&self, replica: Uuid, sequence: u64) {
-        let ack = crate::testkit::confirmation(&self.pool, replica, sequence).await;
-        crate::testkit::file(&self.pool, &self.codecs, &ack, replica, &()).await;
+        let ack = crate::fixtures::confirmation(&self.pool, replica, sequence).await;
+        crate::fixtures::file(&self.pool, &self.codecs, &ack, replica, &()).await;
     }
 
     async fn overview(&self, scope: Scope<'_>) -> crate::status::Overview {
@@ -2061,7 +2061,7 @@ impl World {
                     moved = true;
                 }
                 if let Some(up) = model.up() {
-                    crate::testkit::file(&self.pool, &self.codecs, &up, *replica, &()).await;
+                    crate::fixtures::file(&self.pool, &self.codecs, &up, *replica, &()).await;
                     model.delivered(&up);
                     moved = true;
                 }
@@ -2154,7 +2154,7 @@ impl World {
     /// What `model` of `replica` has to say, filed.
     async fn say(&self, replica: Uuid, model: &mut Model) {
         if let Some(up) = model.up() {
-            crate::testkit::file(&self.pool, &self.codecs, &up, replica, &()).await;
+            crate::fixtures::file(&self.pool, &self.codecs, &up, replica, &()).await;
             model.delivered(&up);
         }
     }
@@ -2317,7 +2317,7 @@ async fn a_server_restored_from_an_older_copy_provisions_its_replicas_again(pool
     let mut models = world.models();
     world.item("one").await;
     world.settle(&wire, &mut models).await;
-    crate::testkit::back_up(
+    crate::fixtures::back_up(
         &mut world.pool.acquire().await.unwrap(),
         &["fixture", "sync"],
     )
@@ -2327,7 +2327,7 @@ async fn a_server_restored_from_an_older_copy_provisions_its_replicas_again(pool
         world.item(&format!("lost {n}")).await;
         world.settle(&wire, &mut models).await;
     }
-    crate::testkit::restore(
+    crate::fixtures::restore(
         &mut world.pool.acquire().await.unwrap(),
         &["fixture", "sync"],
     )
@@ -2383,7 +2383,7 @@ async fn a_server_restored_that_numbers_past_what_it_lost_still_provisions_again
     let one = world.item("one").await;
     world.settle(&wire, &mut models).await;
     let mut conn = world.pool.acquire().await.unwrap();
-    crate::testkit::back_up(&mut conn, &["fixture", "sync"]).await;
+    crate::fixtures::back_up(&mut conn, &["fixture", "sync"]).await;
     let drawn = "SELECT last_value FROM sync.messages";
     let copied: i64 = world.count(drawn).await;
     for n in 0..5 {
@@ -2391,7 +2391,7 @@ async fn a_server_restored_that_numbers_past_what_it_lost_still_provisions_again
         world.settle(&wire, &mut models).await;
     }
     let lost = world.count(drawn).await - copied;
-    crate::testkit::restore(&mut conn, &["fixture", "sync"]).await;
+    crate::fixtures::restore(&mut conn, &["fixture", "sync"]).await;
     let before = world.epoch().await;
     world.rename(one, "after").await;
     world.pass(&wire).await;
@@ -2425,11 +2425,11 @@ async fn a_server_restored_that_numbers_a_message_again_is_not_taken_for_a_redel
     let one = world.item("one").await;
     world.settle(&wire, &mut models).await;
     let mut conn = world.pool.acquire().await.unwrap();
-    crate::testkit::back_up(&mut conn, &["fixture", "sync"]).await;
+    crate::fixtures::back_up(&mut conn, &["fixture", "sync"]).await;
     world.rename(one, "lost").await;
     world.settle(&wire, &mut models).await;
     let applied = models[&a].applied.clone().unwrap().1;
-    crate::testkit::restore(&mut conn, &["fixture", "sync"]).await;
+    crate::fixtures::restore(&mut conn, &["fixture", "sync"]).await;
     let before = world.epoch().await;
     sqlx::query("SELECT setval('sync.messages', $1, false)")
         .bind(i64::try_from(applied).unwrap())
@@ -2459,7 +2459,7 @@ async fn a_server_restored_from_before_its_last_epoch_provisions_its_replicas_ag
     world.item("one").await;
     world.settle(&wire, &mut models).await;
     let mut conn = world.pool.acquire().await.unwrap();
-    crate::testkit::back_up(&mut conn, &["fixture", "sync"]).await;
+    crate::fixtures::back_up(&mut conn, &["fixture", "sync"]).await;
     // Installed again: a new epoch, and every replica provisioned in it.
     sqlx::raw_sql(
         "UPDATE sync.epoch SET epoch = gen_random_uuid(); \
@@ -2473,10 +2473,10 @@ async fn a_server_restored_from_before_its_last_epoch_provisions_its_replicas_ag
     .unwrap();
     world.item("lost").await;
     world.settle(&wire, &mut models).await;
-    crate::testkit::restore(&mut conn, &["fixture", "sync"]).await;
+    crate::fixtures::restore(&mut conn, &["fixture", "sync"]).await;
     for (replica, model) in &models {
         let digests = model.digests(&["items"]);
-        crate::testkit::file(&world.pool, &world.codecs, &digests, *replica, &()).await;
+        crate::fixtures::file(&world.pool, &world.codecs, &digests, *replica, &()).await;
     }
     world.settle(&wire, &mut models).await;
 
@@ -2559,7 +2559,7 @@ async fn a_replica_restored_on_a_quiet_server_is_provisioned_again(pool: crate::
     world.settle(&wire, &mut models).await;
     models.insert(a, copy);
     let digests = models[&a].digests(&["items"]);
-    crate::testkit::file(&world.pool, &world.codecs, &digests, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &digests, a, &()).await;
     world.settle(&wire, &mut models).await;
 
     world.assert_converged(&models).await;
@@ -2619,7 +2619,7 @@ async fn an_uploaded_row_of_another_replica_is_left_out(pool: crate::DbPool) {
         protocol: envelope::PROTOCOL,
         ..Up::default()
     };
-    crate::testkit::file(&world.pool, &codecs, &upload, a, &()).await;
+    crate::fixtures::file(&world.pool, &codecs, &upload, a, &()).await;
     let filed: Vec<Uuid> = sqlx::query_scalar("SELECT replica_id FROM fixture.readings")
         .fetch_all(&world.pool)
         .await
@@ -2692,11 +2692,11 @@ async fn a_setting_is_filed_newest_unless_restated(pool: crate::DbPool) {
             .await
             .unwrap()
     };
-    crate::testkit::file(&world.pool, &codecs, &upload(70, 9, false), a, &()).await;
+    crate::fixtures::file(&world.pool, &codecs, &upload(70, 9, false), a, &()).await;
     assert_eq!(filed().await, [(70, 9)]);
-    crate::testkit::file(&world.pool, &codecs, &upload(40, 3, false), a, &()).await;
+    crate::fixtures::file(&world.pool, &codecs, &upload(40, 3, false), a, &()).await;
     assert_eq!(filed().await, [(70, 9)], "an older upload, arrived late");
-    crate::testkit::file(&world.pool, &codecs, &upload(40, 3, true), a, &()).await;
+    crate::fixtures::file(&world.pool, &codecs, &upload(40, 3, true), a, &()).await;
     assert_eq!(filed().await, [(40, 3)], "the replica's present, re-stated");
 }
 
@@ -2841,7 +2841,7 @@ impl Transport for Instant {
             up
         };
         if let Some(up) = up {
-            crate::testkit::file(&self.pool, &self.codecs, &up, replica, &()).await;
+            crate::fixtures::file(&self.pool, &self.codecs, &up, replica, &()).await;
         }
         Ok(())
     }
@@ -2913,7 +2913,7 @@ async fn digests_filed_while_a_pass_records_compare_with_what_they_were_read_at(
         epoch: refused.epoch.clone(),
         sequence: refused.sequence,
     });
-    let filing = crate::testkit::file(&world.pool, &world.codecs, &digests, a, &());
+    let filing = crate::fixtures::file(&world.pool, &world.codecs, &digests, a, &());
     let commit = async {
         // Once the filing waits on the pass's row, the pass commits.
         for _ in 0..2000 {
@@ -2959,7 +2959,7 @@ impl World {
 
     /// Files `up` from `replica`.
     async fn file(&self, replica: Uuid, up: &envelope::Up) {
-        crate::testkit::file(&self.pool, &self.codecs, up, replica, &()).await;
+        crate::fixtures::file(&self.pool, &self.codecs, up, replica, &()).await;
     }
 
     /// Files again everything the inbox keeps; answers how many parts it
@@ -3141,7 +3141,7 @@ async fn a_two_way_row_ends_as_its_newest_edit_whatever_waited_in_the_inbox(pool
         }
     };
     for seed in 0..16 {
-        let mut walk = crate::testkit::Walk(seed);
+        let mut walk = crate::fixtures::Walk(seed);
         let mut newest = 0;
         for seen in 1..=12 {
             hold(walk.below(3) > 0).await;
@@ -3240,7 +3240,7 @@ async fn a_message_numbered_again_after_a_restore_has_an_id_of_its_own(pool: cra
     let one = world.item("one").await;
     world.pass(&wire).await;
     let mut conn = world.pool.acquire().await.unwrap();
-    crate::testkit::back_up(&mut conn, &["fixture", "sync"]).await;
+    crate::fixtures::back_up(&mut conn, &["fixture", "sync"]).await;
     world
         .exec(
             "UPDATE fixture.items SET name = $3 WHERE id = $1 AND partition_id = $2",
@@ -3250,7 +3250,7 @@ async fn a_message_numbered_again_after_a_restore_has_an_id_of_its_own(pool: cra
         .await;
     world.pass(&wire).await;
     let before = std::mem::take(&mut *wire.ids.lock().unwrap());
-    crate::testkit::restore(&mut conn, &["fixture", "sync"]).await;
+    crate::fixtures::restore(&mut conn, &["fixture", "sync"]).await;
     world
         .exec(
             "UPDATE fixture.items SET name = $3 WHERE id = $1 AND partition_id = $2",
@@ -3377,7 +3377,7 @@ async fn a_replica_that_deletes_its_own_two_way_row_holds_what_is_recorded(pool:
     };
     assert_eq!((held(a).await, held(b).await), (1, 1));
 
-    let mut up = crate::testkit::confirmation(&world.pool, a, world.last_sent(a).await).await;
+    let mut up = crate::fixtures::confirmation(&world.pool, a, world.last_sent(a).await).await;
     up.tables = vec![envelope::Table {
         table: "pads".to_owned(),
         deletes: vec![envelope::Key {
@@ -3483,7 +3483,7 @@ impl World {
         model.rows.remove(pad);
         model.deleted.insert(pad.clone(), None);
         let applied = model.applied.as_ref().map_or(0, |(_, sequence)| *sequence);
-        let mut up = crate::testkit::confirmation(&self.pool, replica, applied).await;
+        let mut up = crate::fixtures::confirmation(&self.pool, replica, applied).await;
         up.tables = vec![envelope::Table {
             table: pad.0.clone(),
             deletes: vec![envelope::Key {

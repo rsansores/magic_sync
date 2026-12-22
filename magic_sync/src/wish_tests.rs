@@ -6,7 +6,7 @@ pub(super) use crate::conformance::Screen;
 use crate::envelope::{Key as WireKey, Table as WireTable, Up, Wish};
 use crate::model;
 use crate::row::Row as _;
-use crate::status::WishState;
+use crate::status::{WishListing, WishState};
 use crate::wish::{WishRow, TABLE};
 
 const SCREENS: &str = "
@@ -190,7 +190,7 @@ async fn a_wish_stands_as_its_replica_answered_it(pool: crate::DbPool) {
     assert_eq!(state().await, [(WishState::Pending, None, 70)]);
     world.catch_up(a, &mut model).await;
     let first = held_wishes(&model).remove(0);
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&first, "waiting", "away"),
@@ -202,7 +202,7 @@ async fn a_wish_stands_as_its_replica_answered_it(pool: crate::DbPool) {
         state().await,
         [(WishState::Waiting, Some("away".to_owned()), 70)]
     );
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&first, "applied", ""),
@@ -218,7 +218,7 @@ async fn a_wish_stands_as_its_replica_answered_it(pool: crate::DbPool) {
         [(WishState::Pending, None, 80)],
         "a new wish"
     );
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&first, "refused", "no"),
@@ -233,7 +233,7 @@ async fn a_wish_stands_as_its_replica_answered_it(pool: crate::DbPool) {
     );
     world.catch_up(a, &mut model).await;
     let second = held_wishes(&model).remove(0);
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&second, "applied", ""),
@@ -246,7 +246,7 @@ async fn a_wish_stands_as_its_replica_answered_it(pool: crate::DbPool) {
         [(WishState::Pending, None, 80)],
         "another replica cannot answer it"
     );
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&second, "superseded", "changed here"),
@@ -265,7 +265,7 @@ async fn a_wish_stands_as_its_replica_answered_it(pool: crate::DbPool) {
         .unwrap();
     tx.commit().await.unwrap();
     world.catch_up(a, &mut model).await;
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&second, "applied", ""),
@@ -293,7 +293,7 @@ async fn a_final_answer_stands_against_a_late_one_unless_restated(pool: crate::D
     let wish = held_wishes(&model).remove(0);
     let file = |up: Up| {
         let world = &world;
-        async move { crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await }
+        async move { crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await }
     };
     let state = || async {
         let wishes = world.wishes(std::slice::from_ref(&key)).await;
@@ -340,7 +340,7 @@ async fn a_replica_whose_settings_or_answers_differ_is_provisioned_again(pool: c
     world.catch_up(a, &mut model).await;
     holder.carry(&model, read_setting, |_| crate::model::Handled::Applied);
     let up = holder.up(write_setting).unwrap();
-    crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
     holder.filed(&up.uploads);
     let held = || async {
         sqlx::query_as::<_, (i64, i64)>("SELECT level, revision FROM fixture.screens")
@@ -363,7 +363,7 @@ async fn a_replica_whose_settings_or_answers_differ_is_provisioned_again(pool: c
             .execute(&world.pool)
             .await
             .unwrap();
-            crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+            crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
             world.count(resyncs).await
         }
     };
@@ -398,7 +398,7 @@ async fn a_replica_whose_settings_or_answers_differ_is_provisioned_again(pool: c
     }
     let up = gone.up(write_setting).expect("its delete");
     assert_eq!(up.tables[0].deletes.len(), 1, "{up:?}");
-    crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
     assert!(held().await.is_empty(), "the server lets go of it");
 }
 
@@ -413,7 +413,7 @@ async fn an_answer_that_does_not_read_is_kept_for_a_fix(pool: crate::DbPool) {
     world.desire(screen(a, 70), None).await;
     world.catch_up(a, &mut model).await;
     let wish = held_wishes(&model).remove(0);
-    crate::testkit::file(
+    crate::fixtures::file(
         &world.pool,
         &world.codecs,
         &answer(&wish, "forgotten", ""),
@@ -437,7 +437,7 @@ async fn an_answer_that_does_not_read_is_kept_for_a_fix(pool: crate::DbPool) {
         count: 1,
         fingerprint: envelope::fingerprint(vec![line]),
     }];
-    crate::testkit::file(&world.pool, &world.codecs, &up, a, &()).await;
+    crate::fixtures::file(&world.pool, &world.codecs, &up, a, &()).await;
     assert_eq!(
         world
             .count("SELECT count(*) FROM sync.notes WHERE kind = 'resync' AND done_at IS NULL")
@@ -578,16 +578,21 @@ async fn a_replica_with_a_wish_unanswered_is_catching_up(pool: crate::DbPool) {
     );
     let held = held_wishes(&at_a);
     let noted = |note: &str| held.iter().find(|w| w.note == note).unwrap();
-    for (wish, outcome) in [
-        (noted("night"), "refused"),
-        (noted(""), "applied"),
-        (noted("module"), "waiting"),
-        (noted("stale"), "superseded"),
+    // The engine's reasons that carry a database's error or a decode
+    // error, as a replica sends them with the answers it gives them,
+    // beside a handler's own; an applied wish has none.
+    let refused = "this replica's database refuses it: CHECK constraint failed: settings.value";
+    let unread = "this build cannot read the row wished: `level` is not a 64-bit integer";
+    for (wish, outcome, why) in [
+        (noted("night"), "refused", refused),
+        (noted(""), "applied", ""),
+        (noted("module"), "waiting", unread),
+        (noted("stale"), "superseded", "why"),
     ] {
-        crate::testkit::file(
+        crate::fixtures::file(
             &world.pool,
             &world.codecs,
-            &answer(wish, outcome, "why"),
+            &answer(wish, outcome, why),
             a,
             &(),
         )
@@ -632,6 +637,48 @@ async fn a_replica_with_a_wish_unanswered_is_catching_up(pool: crate::DbPool) {
         ]
     );
     assert_eq!(listing.wishes.total, 5);
+
+    // Redacted, the engine's reasons keep the engine's part alone; a
+    // handler's reason, the host's note and every other field stay.
+    let reasons = |listing: &WishListing| -> Vec<Option<String>> {
+        listing
+            .wishes
+            .first
+            .iter()
+            .map(|w| w.reason.clone())
+            .collect()
+    };
+    let redacted = listing.clone().redacted();
+    assert_eq!(
+        reasons(&listing),
+        [
+            Some(refused.to_owned()),
+            Some("why".to_owned()),
+            Some(unread.to_owned()),
+            None,
+            None,
+        ]
+    );
+    assert_eq!(
+        reasons(&redacted),
+        [
+            Some("this replica's database refuses it".to_owned()),
+            Some("why".to_owned()),
+            Some("this build cannot read the row wished".to_owned()),
+            None,
+            None,
+        ]
+    );
+    let mut unredacted = serde_json::to_value(&redacted).unwrap();
+    for (entry, reason) in unredacted["wishes"]["first"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(reasons(&listing))
+    {
+        entry["reason"] = serde_json::to_value(reason).unwrap();
+    }
+    assert_eq!(unredacted, serde_json::to_value(&listing).unwrap());
     let only_b = world
         .engine
         .wishes(&mut conn, Scope::Replicas(&[b]), None, Page::new(0, 10))
@@ -730,7 +777,7 @@ impl World {
         &self,
         wire: &Wire,
         replicas: &mut BTreeMap<Uuid, Walked>,
-        walk: &mut crate::testkit::Walk,
+        walk: &mut crate::fixtures::Walk,
     ) {
         // Time enough passes for every wait to be over: a replica that
         // asks to be provisioned again too soon is, then, and digests are
@@ -779,13 +826,13 @@ impl World {
                 for confirming in [first, !first] {
                     if confirming {
                         if let Some(up) = walked.model.up() {
-                            crate::testkit::file(&self.pool, &self.codecs, &up, *replica, &())
+                            crate::fixtures::file(&self.pool, &self.codecs, &up, *replica, &())
                                 .await;
                             walked.model.delivered(&up);
                             moved = true;
                         }
                     } else if let Some(up) = walked.holder.up(write_setting) {
-                        crate::testkit::file(&self.pool, &self.codecs, &up, *replica, &()).await;
+                        crate::fixtures::file(&self.pool, &self.codecs, &up, *replica, &()).await;
                         if walk.below(5) > 0 {
                             walked.holder.filed(&up.uploads);
                             walked.holder.forget(&walked.model);
@@ -874,7 +921,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
     ];
     let world = &provisioned(pool, codecs, replicas, partition).await;
     use crate::model::Handled;
-    let mut walk = crate::testkit::Walk(seed);
+    let mut walk = crate::fixtures::Walk(seed);
     let wire = Wire::new(seed);
     let mut walked: BTreeMap<Uuid, Walked> = world
         .replicas
@@ -986,7 +1033,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
                 // digest says so.
                 let w = walked.get_mut(&replica).unwrap();
                 if let Some(up) = w.holder.up(write_setting) {
-                    crate::testkit::file(&world.pool, &world.codecs, &up, replica, &()).await;
+                    crate::fixtures::file(&world.pool, &world.codecs, &up, replica, &()).await;
                     w.holder.filed(&up.uploads);
                     w.holder.forget(&w.model);
                     uploaded |= backed_up;
@@ -998,7 +1045,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
                 up.digests = w
                     .holder
                     .digests(&w.model, &["screens", "dials", crate::wish::TABLE]);
-                crate::testkit::file(&world.pool, &world.codecs, &up, replica, &()).await;
+                crate::fixtures::file(&world.pool, &world.codecs, &up, replica, &()).await;
             }
             53..73 => {
                 let w = walked.get_mut(&replica).unwrap();
@@ -1040,7 +1087,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
             }
             _ => {
                 if !backed_up {
-                    crate::testkit::back_up(
+                    crate::fixtures::back_up(
                         &mut world.pool.acquire().await.unwrap(),
                         &["fixture", "sync"],
                     )
@@ -1052,7 +1099,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
                         let w = walked.get_mut(&replica).unwrap();
                         w.holder.write(&row, walk.below(100) as i64 + 1);
                         let up = w.holder.up(write_setting).unwrap();
-                        crate::testkit::file(&world.pool, &world.codecs, &up, replica, &()).await;
+                        crate::fixtures::file(&world.pool, &world.codecs, &up, replica, &()).await;
                         w.holder.filed(&up.uploads);
                         w.holder.forget(&w.model);
                         uploaded = true;
@@ -1065,7 +1112,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
                     // carried out again.
                     answered.clear();
                     did.insert("the server restored");
-                    crate::testkit::restore(
+                    crate::fixtures::restore(
                         &mut world.pool.acquire().await.unwrap(),
                         &["fixture", "sync"],
                     )
@@ -1086,7 +1133,7 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
             up.digests = w
                 .holder
                 .digests(&w.model, &["screens", "dials", crate::wish::TABLE]);
-            crate::testkit::file(&world.pool, &world.codecs, &up, *replica, &()).await;
+            crate::fixtures::file(&world.pool, &world.codecs, &up, *replica, &()).await;
             let handled = w.holder.carry(&w.model, read_setting, |wish| {
                 if wish.version % 3 == 0 {
                     did.insert("refused");
@@ -1155,5 +1202,111 @@ async fn walk_wishes(pool: crate::DbPool, seed: u64) {
                 "seed {seed}: {replica}'s answer to {id}, replica and server"
             );
         }
+    }
+}
+
+/// The test kit reads every wish as the server keeps it, and answers one as
+/// filing a replica's answer does: the engine's own read says the same.
+#[cfg(feature = "testkit")]
+#[sqlx::test(migrations = false)]
+async fn the_test_kit_reads_a_wish_and_answers_it_as_a_replica_does(pool: crate::DbPool) {
+    use crate::testkit::{answer_wish, wished};
+    let world = world(pool).await;
+    let [a, b] = world.replicas;
+    let mut conn = world.pool.acquire().await.unwrap();
+    assert!(wished(&mut conn).await.unwrap().is_empty());
+    let wish = world.desire(screen(a, 70), Some("ops")).await;
+    let key = screen(a, 0).key();
+    let text = crate::row::key_text(&key);
+    let kept = wished(&mut conn).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    let kept = &kept[0];
+    assert_eq!(
+        (
+            kept.id,
+            kept.replica,
+            kept.table.as_str(),
+            kept.key.as_str()
+        ),
+        (wish.id, a, "screens", text.as_str())
+    );
+    assert_eq!(kept.wanted["level"], 70);
+    assert_eq!(kept.note.as_deref(), Some("ops"));
+    assert_eq!(kept.state, WishState::Pending);
+    assert_eq!((kept.reason.as_deref(), kept.answered_at), (None, None));
+
+    let state = || async {
+        let wishes = world.wishes(std::slice::from_ref(&key)).await;
+        wishes
+            .into_iter()
+            .map(|w| (w.state, w.reason))
+            .collect::<Vec<_>>()
+    };
+    for (answer, reason) in [
+        (WishState::Waiting, Some("away")),
+        (WishState::Refused, Some("out of range")),
+        (WishState::Superseded, None),
+        (WishState::Applied, None),
+    ] {
+        assert!(answer_wish(&mut conn, a, "screens", &text, answer, reason)
+            .await
+            .unwrap());
+        assert_eq!(state().await, [(answer, reason.map(str::to_owned))]);
+        let kept = &wished(&mut conn).await.unwrap()[0];
+        assert_eq!((kept.state, kept.reason.as_deref()), (answer, reason));
+        assert!(kept.answered_at.is_some());
+    }
+    assert!(answer_wish(
+        &mut conn,
+        a,
+        "screens",
+        &text,
+        WishState::Pending,
+        Some("ignored")
+    )
+    .await
+    .unwrap());
+    assert_eq!(state().await, [(WishState::Pending, None)]);
+    assert!(
+        !answer_wish(&mut conn, b, "screens", &text, WishState::Applied, None)
+            .await
+            .unwrap(),
+        "another replica's setting has no wish"
+    );
+    assert!(
+        !answer_wish(&mut conn, a, "items", &text, WishState::Applied, None)
+            .await
+            .unwrap()
+    );
+}
+
+/// Only the engine's own detailed reasons lose what follows them: the same
+/// words without the `: `, or within a handler's own reason, stay.
+#[test]
+fn a_redacted_reason_keeps_the_engines_part_and_every_other_whole() {
+    use crate::wish::undetailed;
+    for (said, kept) in [
+        (
+            "this replica's database refuses it: UNIQUE constraint failed: settings.id",
+            "this replica's database refuses it",
+        ),
+        (
+            "its handler panicked: at src/main.rs:3",
+            "its handler panicked",
+        ),
+        (
+            "this build cannot read the row wished: invalid type: string \"x\", expected i64",
+            "this build cannot read the row wished",
+        ),
+        ("its handler panicked", "its handler panicked"),
+        ("its handler panicked twice", "its handler panicked twice"),
+        (
+            "the module said: its handler panicked: no",
+            "the module said: its handler panicked: no",
+        ),
+        ("its handler was cancelled", "its handler was cancelled"),
+        ("unreachable", "unreachable"),
+    ] {
+        assert_eq!(undetailed(said.to_owned()), kept, "{said}");
     }
 }

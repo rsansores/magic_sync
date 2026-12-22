@@ -1,5 +1,97 @@
 # Changelog
 
+## Unreleased
+
+Schemas: server 11, replica 6 (unchanged). Protocol 2 (unchanged:
+`proto/sync.proto` gains comments only, the messages are the same bytes).
+Dashboard contract 2 (unchanged: descriptions only).
+
+- **Schemas for a host's OpenAPI** (feature `utoipa`). The answers of
+  `status` (`Overview`, `Listing`, `States`, `Progress`, `RowProgress`,
+  `Health`, `Retention`, `ReplicaOverview`…), of `lifecycle`, `bulk` and
+  the wishes derive `utoipa::ToSchema`: a host serves the engine's answers
+  as they are, with every type and field described and every field
+  required — an absent value is `null`, never left out. A test holds the
+  answers the dashboard's fixtures are made of to the schemas.
+  A replica's own `ReplicaStatus` and `Evicted`, with every type they
+  hold, derive it too, for a host that serves a replica's status.
+  API: `ToSchema` on the answers of `status`, `lifecycle`, `bulk` and
+  `replica` (`ReplicaStatus`, `Receiving`, `Refused`, `SetAside`,
+  `HeldWishes`, `Evicted`) (feature `utoipa`).
+- **Answers without the engine's words for what failed.** `redacted()` on
+  every answer that can hold them. `WishListing::redacted` cuts the words a
+  replica's engine adds to its own reasons (a database's error, a panic's
+  message, a decode error), keeping the engine's sentence (`this replica's
+  database refuses it`, `its handler panicked`, `this build cannot read the
+  row wished`), and keeps every other reason — a handler's own, the host's —
+  whole: a handler answers with words for an operator (`Outcome`'s docs say
+  so). A replica writes every reason through one type, and words not the
+  engine's only after one of those sentences, which are protocol and never
+  reworded; the text a replica sends is the same as 0.9.0's. `redacted()` on
+  `Overview`, `Listing`, `Health` and `ReplicaOverview` sets every
+  `last_error` and `compare_failure` to `None` and every `reason` empty — a
+  driver's error, a row's refusal or a failed comparison names tables,
+  columns and hosts — and keeps how many failed, and when
+  (`compare_failed_at` included): for a server that keeps those words in its
+  log. Each field of every type an answer holds is said to carry such words
+  or not, with no field left unsaid: one added fails to build until it is.
+  API: `status::{Overview, Listing, Health, ReplicaOverview,
+  WishListing}::redacted` (server).
+- **A testkit** (feature `testkit`, either side). `testkit::messages` are
+  the protocol's messages; `testkit::Replica` is a replica written from the
+  protocol, in memory, that applies what it is sent and says what it holds
+  (`held`, `kept`, `rows`, `digest`), adopting or not, lacking a row or
+  not, and says its versions; `testkit::Upload` builds what a replica
+  uploads, rows and backlog; `carried` says what a run of messages carried.
+  On the server, `testkit::Capture` is a transport that keeps what it is
+  handed, and `Replica::sync` runs the server's passes until it has nothing
+  more to send, each message applied and confirmed. A test reads and sets
+  the engine's own state through it rather than its tables: on the server
+  the changes noted (`notes`), the declarations an earlier build left
+  (`declared`, `declare_as`, `declared_as_digest`), the digests waiting
+  (`digests`), a backlog a replica said (`says_backlog`), the wishes and
+  their answers (`wished`, `answer_wish`) and the engine's tables, for a
+  test of a role's grants (`tables`); on a replica (`testkit::local`) what
+  waits to go up and since when (`waiting`, `waits`, `set_aside`,
+  `filed`), writes made as the engine applies or forgets them (`applying`,
+  `forgetting`), the last sweep (`swept_at`) and the schema a build left
+  (`schema_version`, `claim_schema_version`). The engine's own tests
+  hold it to the protocol's golden messages. For tests only: what sets the
+  engine's state loses or hides writes on a live database — enable it under
+  `[dev-dependencies]`. `testkit::messages` are the protocol's structs, not
+  non-exhaustive: a field the protocol adds breaks a literal naming every
+  field (`..Default::default()` does not break). It builds with `postgres` —
+  a server's tests need no replica's build. `Codec::declared_version` is
+  the version of its mapping a codec declares, for a test replica to say
+  what its audience declares.
+  API: `testkit` (feature `testkit`), `wire::Codec::declared_version`.
+- **A replica's own bookkeeping**: `replica::oldest_waiting` — since when
+  the oldest change not yet uploaded waits (one set aside not counted) —
+  and `replica::unfiled`, which of some rows of a table have a change not
+  yet filed by the server, set aside included.
+  API: `replica::{oldest_waiting, unfiled}` (replica).
+- **One replica's backlog**: `status::backlog_of`, what a replica said it
+  holds unsent, judged as the listing judges it, without listing.
+  API: `status::backlog_of` (server).
+- **The dashboard takes the host's words and judgements.** `translate`
+  (the composables and the components) says every message with the host's
+  translator, given the keys and their parameters raw; `formats` (`since`,
+  `until`, `lasting`) says times in place of `Intl.RelativeTimeFormat`, and
+  the sentence functions take them in `Speech`. `useSyncDashboard` takes
+  `standings` — where each replica stands, as the host's server judged it,
+  ahead of `combine` and the engine — and `counts`, the counters as the
+  host's server counted them over every replica. A tile and a cluster carry
+  a host's `payload`, and `clustersFrom` makes clusters of places the host's
+  server placed, in its order. Every function option takes a getter, as
+  before: `translate: () => t`; `translate` and `standings` refuse a bare
+  value where it is written, and take a getter or a ref.
+  Dashboard API: `translate`, `formats`, `standings`, `counts` options;
+  `Formats`, `Standings`, `Placed`, `clustersFrom`; `payload` on `Tile`,
+  `Cluster` and `tilesOf`'s options.
+- `tests/golden/declared.txt` names the engine's test row by its new path
+  (`magic_sync::fixtures::ItemRow`): the internal test fixtures moved from
+  `testkit` to `fixtures`, which the public module now names.
+
 ## 0.9.0 — 2026-12-20
 
 Schemas: server 11, replica 6 (unchanged). Protocol 2 (a replica of protocol

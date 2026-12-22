@@ -103,6 +103,11 @@ impl core::marker::Copy for magic_sync::replica::Receiving
 impl core::marker::StructuralPartialEq for magic_sync::replica::Receiving
 impl serde_core::ser::Serialize for magic_sync::replica::Receiving
 pub fn magic_sync::replica::Receiving::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::Receiving
+pub fn magic_sync::replica::Receiving::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::Receiving::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::Receiving
+pub fn magic_sync::replica::Receiving::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl core::marker::Freeze for magic_sync::replica::Receiving
 impl core::marker::Send for magic_sync::replica::Receiving
 impl core::marker::Sync for magic_sync::replica::Receiving
@@ -194,6 +199,11 @@ impl core::marker::Copy for magic_sync::replica::WishState
 impl core::marker::StructuralPartialEq for magic_sync::replica::WishState
 impl serde_core::ser::Serialize for magic_sync::replica::WishState
 pub fn magic_sync::replica::WishState::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::WishState
+pub fn magic_sync::replica::WishState::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::WishState::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::WishState
+pub fn magic_sync::replica::WishState::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl<'de> serde_core::de::Deserialize<'de> for magic_sync::replica::WishState
 pub fn magic_sync::replica::WishState::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for magic_sync::replica::WishState
@@ -263,6 +273,11 @@ pub fn magic_sync::replica::Evicted::fmt(&self, &mut core::fmt::Formatter<'_>) -
 impl core::marker::StructuralPartialEq for magic_sync::replica::Evicted
 impl serde_core::ser::Serialize for magic_sync::replica::Evicted
 pub fn magic_sync::replica::Evicted::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::Evicted
+pub fn magic_sync::replica::Evicted::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::Evicted::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::Evicted
+pub fn magic_sync::replica::Evicted::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl core::marker::Freeze for magic_sync::replica::Evicted
 impl core::marker::Send for magic_sync::replica::Evicted
 impl core::marker::Sync for magic_sync::replica::Evicted
@@ -303,6 +318,11 @@ pub fn magic_sync::replica::HeldWishes::fmt(&self, &mut core::fmt::Formatter<'_>
 impl core::marker::StructuralPartialEq for magic_sync::replica::HeldWishes
 impl serde_core::ser::Serialize for magic_sync::replica::HeldWishes
 pub fn magic_sync::replica::HeldWishes::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::HeldWishes
+pub fn magic_sync::replica::HeldWishes::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::HeldWishes::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::HeldWishes
+pub fn magic_sync::replica::HeldWishes::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl core::marker::Freeze for magic_sync::replica::HeldWishes
 impl core::marker::Send for magic_sync::replica::HeldWishes
 impl core::marker::Sync for magic_sync::replica::HeldWishes
@@ -380,6 +400,11 @@ pub fn magic_sync::replica::Refused::fmt(&self, &mut core::fmt::Formatter<'_>) -
 impl core::marker::StructuralPartialEq for magic_sync::replica::Refused
 impl serde_core::ser::Serialize for magic_sync::replica::Refused
 pub fn magic_sync::replica::Refused::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::Refused
+pub fn magic_sync::replica::Refused::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::Refused::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::Refused
+pub fn magic_sync::replica::Refused::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl core::marker::Freeze for magic_sync::replica::Refused
 impl core::marker::Send for magic_sync::replica::Refused
 impl core::marker::Sync for magic_sync::replica::Refused
@@ -413,6 +438,11 @@ pub fn magic_sync::replica::ReplicaStatus::fmt(&self, &mut core::fmt::Formatter<
 impl core::marker::StructuralPartialEq for magic_sync::replica::ReplicaStatus
 impl serde_core::ser::Serialize for magic_sync::replica::ReplicaStatus
 pub fn magic_sync::replica::ReplicaStatus::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::ReplicaStatus
+pub fn magic_sync::replica::ReplicaStatus::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::ReplicaStatus::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::ReplicaStatus
+pub fn magic_sync::replica::ReplicaStatus::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl core::marker::Freeze for magic_sync::replica::ReplicaStatus
 impl core::marker::Send for magic_sync::replica::ReplicaStatus
 impl core::marker::Sync for magic_sync::replica::ReplicaStatus
@@ -434,6 +464,11 @@ pub fn magic_sync::replica::SetAside::fmt(&self, &mut core::fmt::Formatter<'_>) 
 impl core::marker::StructuralPartialEq for magic_sync::replica::SetAside
 impl serde_core::ser::Serialize for magic_sync::replica::SetAside
 pub fn magic_sync::replica::SetAside::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::SetAside
+pub fn magic_sync::replica::SetAside::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::SetAside::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::SetAside
+pub fn magic_sync::replica::SetAside::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl core::marker::Freeze for magic_sync::replica::SetAside
 impl core::marker::Send for magic_sync::replica::SetAside
 impl core::marker::Sync for magic_sync::replica::SetAside
@@ -479,6 +514,11 @@ pub fn magic_sync::replica::UpProgress::fmt(&self, &mut core::fmt::Formatter<'_>
 impl core::marker::StructuralPartialEq for magic_sync::replica::UpProgress
 impl serde_core::ser::Serialize for magic_sync::replica::UpProgress
 pub fn magic_sync::replica::UpProgress::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::replica::UpProgress
+pub fn magic_sync::replica::UpProgress::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::replica::UpProgress::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::replica::UpProgress
+pub fn magic_sync::replica::UpProgress::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
 impl<'de> serde_core::de::Deserialize<'de> for magic_sync::replica::UpProgress
 pub fn magic_sync::replica::UpProgress::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
 impl core::marker::Freeze for magic_sync::replica::UpProgress
@@ -514,9 +554,11 @@ pub fn magic_sync::replica::OnLost::lost<'a>(&'a self, &'a mut magic_sync::Conn,
 pub async fn magic_sync::replica::check<P: core::marker::Sync + 'static>(&mut magic_sync::Conn, &[magic_sync::wire::Codec<P>]) -> core::result::Result<(), magic_sync::Error>
 pub async fn magic_sync::replica::install<P: core::marker::Sync + 'static>(&mut magic_sync::Conn, &[magic_sync::wire::Codec<P>]) -> core::result::Result<(), magic_sync::Error>
 pub fn magic_sync::replica::migration(i32) -> core::option::Option<alloc::string::String>
+pub async fn magic_sync::replica::oldest_waiting(&mut magic_sync::Conn) -> core::result::Result<core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>, magic_sync::Error>
 pub async fn magic_sync::replica::progress(&mut magic_sync::Conn) -> core::result::Result<alloc::vec::Vec<magic_sync::replica::UpProgress>, magic_sync::Error>
 pub async fn magic_sync::replica::status(&mut magic_sync::Conn) -> core::result::Result<magic_sync::replica::ReplicaStatus, magic_sync::Error>
 pub fn magic_sync::replica::triggers<P: core::marker::Sync + 'static>(&[magic_sync::wire::Codec<P>]) -> core::result::Result<alloc::string::String, magic_sync::Error>
+pub async fn magic_sync::replica::unfiled<R: magic_sync::row::Row>(&mut magic_sync::Conn, &[magic_sync::row::Key]) -> core::result::Result<std::collections::hash::set::HashSet<magic_sync::row::Key>, magic_sync::Error>
 pub mod magic_sync::row
 #[non_exhaustive] pub enum magic_sync::row::Apply
 pub magic_sync::row::Apply::Always
@@ -825,6 +867,554 @@ impl core::marker::Unpin for magic_sync::run::Backoff
 impl core::marker::UnsafeUnpin for magic_sync::run::Backoff
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::run::Backoff
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::run::Backoff
+pub mod magic_sync::testkit
+pub mod magic_sync::testkit::local
+#[non_exhaustive] pub struct magic_sync::testkit::local::Waiting
+pub magic_sync::testkit::local::Waiting::key: alloc::string::String
+pub magic_sync::testkit::local::Waiting::noted_at: core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
+pub magic_sync::testkit::local::Waiting::sent: bool
+pub magic_sync::testkit::local::Waiting::set_aside: core::option::Option<alloc::string::String>
+pub magic_sync::testkit::local::Waiting::table: alloc::string::String
+impl core::clone::Clone for magic_sync::testkit::local::Waiting
+pub fn magic_sync::testkit::local::Waiting::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::local::Waiting
+impl core::cmp::PartialEq for magic_sync::testkit::local::Waiting
+pub fn magic_sync::testkit::local::Waiting::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::testkit::local::Waiting
+pub fn magic_sync::testkit::local::Waiting::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::testkit::local::Waiting
+impl core::marker::Freeze for magic_sync::testkit::local::Waiting
+impl core::marker::Send for magic_sync::testkit::local::Waiting
+impl core::marker::Sync for magic_sync::testkit::local::Waiting
+impl core::marker::Unpin for magic_sync::testkit::local::Waiting
+impl core::marker::UnsafeUnpin for magic_sync::testkit::local::Waiting
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::local::Waiting
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::local::Waiting
+pub async fn magic_sync::testkit::local::applying<T>(&mut magic_sync::Conn, impl core::ops::async_function::AsyncFnOnce(&mut magic_sync::Conn) -> T) -> core::result::Result<T, magic_sync::Error>
+pub async fn magic_sync::testkit::local::claim_schema_version(&mut magic_sync::Conn, i32) -> core::result::Result<(), magic_sync::Error>
+pub async fn magic_sync::testkit::local::filed(&mut magic_sync::Conn, &str, &[magic_sync::row::Key]) -> core::result::Result<u64, magic_sync::Error>
+pub async fn magic_sync::testkit::local::forgetting<T>(&mut magic_sync::Conn, impl core::ops::async_function::AsyncFnOnce(&mut magic_sync::Conn) -> T) -> core::result::Result<T, magic_sync::Error>
+pub async fn magic_sync::testkit::local::schema_version(&mut magic_sync::Conn) -> core::result::Result<core::option::Option<i32>, magic_sync::Error>
+pub async fn magic_sync::testkit::local::set_aside(&mut magic_sync::Conn, &str, &magic_sync::row::Key, &str) -> core::result::Result<bool, magic_sync::Error>
+pub async fn magic_sync::testkit::local::swept_at(&mut magic_sync::Conn, chrono::datetime::DateTime<chrono::offset::utc::Utc>) -> core::result::Result<u64, magic_sync::Error>
+pub async fn magic_sync::testkit::local::waiting(&mut magic_sync::Conn) -> core::result::Result<alloc::vec::Vec<magic_sync::testkit::local::Waiting>, magic_sync::Error>
+pub async fn magic_sync::testkit::local::waits(&mut magic_sync::Conn, &str, &magic_sync::row::Key, core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>) -> core::result::Result<(), magic_sync::Error>
+pub mod magic_sync::testkit::messages
+pub mod magic_sync::testkit::messages::to_replica
+pub enum magic_sync::testkit::messages::to_replica::Body
+pub magic_sync::testkit::messages::to_replica::Body::Down(magic_sync::testkit::messages::Down)
+pub magic_sync::testkit::messages::to_replica::Body::EndSnapshot(magic_sync::testkit::messages::EndSnapshot)
+pub magic_sync::testkit::messages::to_replica::Body::Filed(magic_sync::testkit::messages::Filed)
+impl magic_sync::testkit::messages::to_replica::Body
+pub fn magic_sync::testkit::messages::to_replica::Body::encode(&self, &mut impl bytes::buf::buf_mut::BufMut)
+pub fn magic_sync::testkit::messages::to_replica::Body::encoded_len(&self) -> usize
+pub fn magic_sync::testkit::messages::to_replica::Body::merge(&mut core::option::Option<magic_sync::testkit::messages::to_replica::Body>, u32, prost::encoding::wire_type::WireType, &mut impl bytes::buf::buf_impl::Buf, prost::encoding::DecodeContext) -> core::result::Result<(), prost::error::DecodeError>
+impl core::clone::Clone for magic_sync::testkit::messages::to_replica::Body
+pub fn magic_sync::testkit::messages::to_replica::Body::clone(&self) -> Self
+impl core::cmp::PartialEq for magic_sync::testkit::messages::to_replica::Body
+pub fn magic_sync::testkit::messages::to_replica::Body::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::testkit::messages::to_replica::Body
+pub fn magic_sync::testkit::messages::to_replica::Body::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::to_replica::Body
+impl core::marker::Freeze for magic_sync::testkit::messages::to_replica::Body
+impl core::marker::Send for magic_sync::testkit::messages::to_replica::Body
+impl core::marker::Sync for magic_sync::testkit::messages::to_replica::Body
+impl core::marker::Unpin for magic_sync::testkit::messages::to_replica::Body
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::to_replica::Body
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::to_replica::Body
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::to_replica::Body
+pub struct magic_sync::testkit::messages::Backlog
+pub magic_sync::testkit::messages::Backlog::tables: alloc::vec::Vec<magic_sync::testkit::messages::TableBacklog>
+impl core::clone::Clone for magic_sync::testkit::messages::Backlog
+pub fn magic_sync::testkit::messages::Backlog::clone(&self) -> Self
+impl core::cmp::PartialEq for magic_sync::testkit::messages::Backlog
+pub fn magic_sync::testkit::messages::Backlog::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::Backlog
+pub fn magic_sync::testkit::messages::Backlog::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::Backlog
+pub fn magic_sync::testkit::messages::Backlog::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::Backlog
+impl prost::message::Message for magic_sync::testkit::messages::Backlog
+pub fn magic_sync::testkit::messages::Backlog::clear(&mut self)
+pub fn magic_sync::testkit::messages::Backlog::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::Backlog
+impl core::marker::Send for magic_sync::testkit::messages::Backlog
+impl core::marker::Sync for magic_sync::testkit::messages::Backlog
+impl core::marker::Unpin for magic_sync::testkit::messages::Backlog
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::Backlog
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::Backlog
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::Backlog
+pub struct magic_sync::testkit::messages::Digest
+pub magic_sync::testkit::messages::Digest::count: u64
+pub magic_sync::testkit::messages::Digest::fingerprint: u64
+pub magic_sync::testkit::messages::Digest::table: alloc::string::String
+impl core::clone::Clone for magic_sync::testkit::messages::Digest
+pub fn magic_sync::testkit::messages::Digest::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::messages::Digest
+impl core::cmp::PartialEq for magic_sync::testkit::messages::Digest
+pub fn magic_sync::testkit::messages::Digest::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::Digest
+pub fn magic_sync::testkit::messages::Digest::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::Digest
+pub fn magic_sync::testkit::messages::Digest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for magic_sync::testkit::messages::Digest
+pub fn magic_sync::testkit::messages::Digest::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::Digest
+impl prost::message::Message for magic_sync::testkit::messages::Digest
+pub fn magic_sync::testkit::messages::Digest::clear(&mut self)
+pub fn magic_sync::testkit::messages::Digest::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::Digest
+impl core::marker::Send for magic_sync::testkit::messages::Digest
+impl core::marker::Sync for magic_sync::testkit::messages::Digest
+impl core::marker::Unpin for magic_sync::testkit::messages::Digest
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::Digest
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::Digest
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::Digest
+pub struct magic_sync::testkit::messages::Down
+pub magic_sync::testkit::messages::Down::epoch: alloc::string::String
+pub magic_sync::testkit::messages::Down::mac: alloc::vec::Vec<u8>
+pub magic_sync::testkit::messages::Down::nonce: u64
+pub magic_sync::testkit::messages::Down::previous: u64
+pub magic_sync::testkit::messages::Down::previous_nonce: u64
+pub magic_sync::testkit::messages::Down::sequence: u64
+pub magic_sync::testkit::messages::Down::snapshot_id: alloc::string::String
+pub magic_sync::testkit::messages::Down::tables: alloc::vec::Vec<magic_sync::testkit::messages::Table>
+impl core::clone::Clone for magic_sync::testkit::messages::Down
+pub fn magic_sync::testkit::messages::Down::clone(&self) -> Self
+impl core::cmp::PartialEq for magic_sync::testkit::messages::Down
+pub fn magic_sync::testkit::messages::Down::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::Down
+pub fn magic_sync::testkit::messages::Down::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::Down
+pub fn magic_sync::testkit::messages::Down::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::Down
+impl prost::message::Message for magic_sync::testkit::messages::Down
+pub fn magic_sync::testkit::messages::Down::clear(&mut self)
+pub fn magic_sync::testkit::messages::Down::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::Down
+impl core::marker::Send for magic_sync::testkit::messages::Down
+impl core::marker::Sync for magic_sync::testkit::messages::Down
+impl core::marker::Unpin for magic_sync::testkit::messages::Down
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::Down
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::Down
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::Down
+pub struct magic_sync::testkit::messages::EndSnapshot
+pub magic_sync::testkit::messages::EndSnapshot::epoch: alloc::string::String
+pub magic_sync::testkit::messages::EndSnapshot::mac: alloc::vec::Vec<u8>
+pub magic_sync::testkit::messages::EndSnapshot::nonce: u64
+pub magic_sync::testkit::messages::EndSnapshot::previous: u64
+pub magic_sync::testkit::messages::EndSnapshot::previous_nonce: u64
+pub magic_sync::testkit::messages::EndSnapshot::sequence: u64
+pub magic_sync::testkit::messages::EndSnapshot::snapshot_id: alloc::string::String
+pub magic_sync::testkit::messages::EndSnapshot::tables: alloc::vec::Vec<alloc::string::String>
+impl core::clone::Clone for magic_sync::testkit::messages::EndSnapshot
+pub fn magic_sync::testkit::messages::EndSnapshot::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::messages::EndSnapshot
+impl core::cmp::PartialEq for magic_sync::testkit::messages::EndSnapshot
+pub fn magic_sync::testkit::messages::EndSnapshot::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::EndSnapshot
+pub fn magic_sync::testkit::messages::EndSnapshot::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::EndSnapshot
+pub fn magic_sync::testkit::messages::EndSnapshot::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for magic_sync::testkit::messages::EndSnapshot
+pub fn magic_sync::testkit::messages::EndSnapshot::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::EndSnapshot
+impl prost::message::Message for magic_sync::testkit::messages::EndSnapshot
+pub fn magic_sync::testkit::messages::EndSnapshot::clear(&mut self)
+pub fn magic_sync::testkit::messages::EndSnapshot::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::EndSnapshot
+impl core::marker::Send for magic_sync::testkit::messages::EndSnapshot
+impl core::marker::Sync for magic_sync::testkit::messages::EndSnapshot
+impl core::marker::Unpin for magic_sync::testkit::messages::EndSnapshot
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::EndSnapshot
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::EndSnapshot
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::EndSnapshot
+pub struct magic_sync::testkit::messages::Filed
+pub magic_sync::testkit::messages::Filed::uploads: alloc::vec::Vec<u64>
+impl core::clone::Clone for magic_sync::testkit::messages::Filed
+pub fn magic_sync::testkit::messages::Filed::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::messages::Filed
+impl core::cmp::PartialEq for magic_sync::testkit::messages::Filed
+pub fn magic_sync::testkit::messages::Filed::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::Filed
+pub fn magic_sync::testkit::messages::Filed::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::Filed
+pub fn magic_sync::testkit::messages::Filed::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for magic_sync::testkit::messages::Filed
+pub fn magic_sync::testkit::messages::Filed::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::Filed
+impl prost::message::Message for magic_sync::testkit::messages::Filed
+pub fn magic_sync::testkit::messages::Filed::clear(&mut self)
+pub fn magic_sync::testkit::messages::Filed::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::Filed
+impl core::marker::Send for magic_sync::testkit::messages::Filed
+impl core::marker::Sync for magic_sync::testkit::messages::Filed
+impl core::marker::Unpin for magic_sync::testkit::messages::Filed
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::Filed
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::Filed
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::Filed
+pub struct magic_sync::testkit::messages::Kept
+pub magic_sync::testkit::messages::Kept::identity: alloc::vec::Vec<u8>
+pub magic_sync::testkit::messages::Kept::key: core::option::Option<magic_sync::testkit::messages::Key>
+impl core::clone::Clone for magic_sync::testkit::messages::Kept
+pub fn magic_sync::testkit::messages::Kept::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::messages::Kept
+impl core::cmp::PartialEq for magic_sync::testkit::messages::Kept
+pub fn magic_sync::testkit::messages::Kept::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::Kept
+pub fn magic_sync::testkit::messages::Kept::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::Kept
+pub fn magic_sync::testkit::messages::Kept::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for magic_sync::testkit::messages::Kept
+pub fn magic_sync::testkit::messages::Kept::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::Kept
+impl prost::message::Message for magic_sync::testkit::messages::Kept
+pub fn magic_sync::testkit::messages::Kept::clear(&mut self)
+pub fn magic_sync::testkit::messages::Kept::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::Kept
+impl core::marker::Send for magic_sync::testkit::messages::Kept
+impl core::marker::Sync for magic_sync::testkit::messages::Kept
+impl core::marker::Unpin for magic_sync::testkit::messages::Kept
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::Kept
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::Kept
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::Kept
+pub struct magic_sync::testkit::messages::Key
+pub magic_sync::testkit::messages::Key::parts: alloc::vec::Vec<alloc::string::String>
+impl core::clone::Clone for magic_sync::testkit::messages::Key
+pub fn magic_sync::testkit::messages::Key::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::messages::Key
+impl core::cmp::PartialEq for magic_sync::testkit::messages::Key
+pub fn magic_sync::testkit::messages::Key::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::Key
+pub fn magic_sync::testkit::messages::Key::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::Key
+pub fn magic_sync::testkit::messages::Key::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for magic_sync::testkit::messages::Key
+pub fn magic_sync::testkit::messages::Key::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::Key
+impl prost::message::Message for magic_sync::testkit::messages::Key
+pub fn magic_sync::testkit::messages::Key::clear(&mut self)
+pub fn magic_sync::testkit::messages::Key::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::Key
+impl core::marker::Send for magic_sync::testkit::messages::Key
+impl core::marker::Sync for magic_sync::testkit::messages::Key
+impl core::marker::Unpin for magic_sync::testkit::messages::Key
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::Key
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::Key
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::Key
+pub struct magic_sync::testkit::messages::Rejected
+pub magic_sync::testkit::messages::Rejected::epoch: alloc::string::String
+pub magic_sync::testkit::messages::Rejected::held_back: bool
+pub magic_sync::testkit::messages::Rejected::key: core::option::Option<magic_sync::testkit::messages::Key>
+pub magic_sync::testkit::messages::Rejected::reason: alloc::string::String
+pub magic_sync::testkit::messages::Rejected::sequence: u64
+pub magic_sync::testkit::messages::Rejected::table: alloc::string::String
+impl core::clone::Clone for magic_sync::testkit::messages::Rejected
+pub fn magic_sync::testkit::messages::Rejected::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::messages::Rejected
+impl core::cmp::PartialEq for magic_sync::testkit::messages::Rejected
+pub fn magic_sync::testkit::messages::Rejected::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::Rejected
+pub fn magic_sync::testkit::messages::Rejected::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::Rejected
+pub fn magic_sync::testkit::messages::Rejected::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for magic_sync::testkit::messages::Rejected
+pub fn magic_sync::testkit::messages::Rejected::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::Rejected
+impl prost::message::Message for magic_sync::testkit::messages::Rejected
+pub fn magic_sync::testkit::messages::Rejected::clear(&mut self)
+pub fn magic_sync::testkit::messages::Rejected::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::Rejected
+impl core::marker::Send for magic_sync::testkit::messages::Rejected
+impl core::marker::Sync for magic_sync::testkit::messages::Rejected
+impl core::marker::Unpin for magic_sync::testkit::messages::Rejected
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::Rejected
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::Rejected
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::Rejected
+pub struct magic_sync::testkit::messages::Table
+pub magic_sync::testkit::messages::Table::deletes: alloc::vec::Vec<magic_sync::testkit::messages::Key>
+pub magic_sync::testkit::messages::Table::kept: alloc::vec::Vec<magic_sync::testkit::messages::Kept>
+pub magic_sync::testkit::messages::Table::keys: alloc::vec::Vec<magic_sync::testkit::messages::Key>
+pub magic_sync::testkit::messages::Table::recorded: alloc::vec::Vec<magic_sync::testkit::messages::Key>
+pub magic_sync::testkit::messages::Table::restated: bool
+pub magic_sync::testkit::messages::Table::table: alloc::string::String
+pub magic_sync::testkit::messages::Table::upserts: alloc::vec::Vec<alloc::vec::Vec<u8>>
+impl core::clone::Clone for magic_sync::testkit::messages::Table
+pub fn magic_sync::testkit::messages::Table::clone(&self) -> Self
+impl core::cmp::PartialEq for magic_sync::testkit::messages::Table
+pub fn magic_sync::testkit::messages::Table::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::Table
+pub fn magic_sync::testkit::messages::Table::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::Table
+pub fn magic_sync::testkit::messages::Table::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::Table
+impl prost::message::Message for magic_sync::testkit::messages::Table
+pub fn magic_sync::testkit::messages::Table::clear(&mut self)
+pub fn magic_sync::testkit::messages::Table::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::Table
+impl core::marker::Send for magic_sync::testkit::messages::Table
+impl core::marker::Sync for magic_sync::testkit::messages::Table
+impl core::marker::Unpin for magic_sync::testkit::messages::Table
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::Table
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::Table
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::Table
+pub struct magic_sync::testkit::messages::TableBacklog
+pub magic_sync::testkit::messages::TableBacklog::oldest_ms: u64
+pub magic_sync::testkit::messages::TableBacklog::set_aside: u64
+pub magic_sync::testkit::messages::TableBacklog::table: alloc::string::String
+pub magic_sync::testkit::messages::TableBacklog::unfiled: u64
+pub magic_sync::testkit::messages::TableBacklog::unsent: u64
+impl core::clone::Clone for magic_sync::testkit::messages::TableBacklog
+pub fn magic_sync::testkit::messages::TableBacklog::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::messages::TableBacklog
+impl core::cmp::PartialEq for magic_sync::testkit::messages::TableBacklog
+pub fn magic_sync::testkit::messages::TableBacklog::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::TableBacklog
+pub fn magic_sync::testkit::messages::TableBacklog::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::TableBacklog
+pub fn magic_sync::testkit::messages::TableBacklog::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for magic_sync::testkit::messages::TableBacklog
+pub fn magic_sync::testkit::messages::TableBacklog::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::TableBacklog
+impl prost::message::Message for magic_sync::testkit::messages::TableBacklog
+pub fn magic_sync::testkit::messages::TableBacklog::clear(&mut self)
+pub fn magic_sync::testkit::messages::TableBacklog::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::TableBacklog
+impl core::marker::Send for magic_sync::testkit::messages::TableBacklog
+impl core::marker::Sync for magic_sync::testkit::messages::TableBacklog
+impl core::marker::Unpin for magic_sync::testkit::messages::TableBacklog
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::TableBacklog
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::TableBacklog
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::TableBacklog
+pub struct magic_sync::testkit::messages::TableVersion
+pub magic_sync::testkit::messages::TableVersion::table: alloc::string::String
+pub magic_sync::testkit::messages::TableVersion::version: alloc::string::String
+impl core::clone::Clone for magic_sync::testkit::messages::TableVersion
+pub fn magic_sync::testkit::messages::TableVersion::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::messages::TableVersion
+impl core::cmp::PartialEq for magic_sync::testkit::messages::TableVersion
+pub fn magic_sync::testkit::messages::TableVersion::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::TableVersion
+pub fn magic_sync::testkit::messages::TableVersion::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::TableVersion
+pub fn magic_sync::testkit::messages::TableVersion::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for magic_sync::testkit::messages::TableVersion
+pub fn magic_sync::testkit::messages::TableVersion::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::TableVersion
+impl prost::message::Message for magic_sync::testkit::messages::TableVersion
+pub fn magic_sync::testkit::messages::TableVersion::clear(&mut self)
+pub fn magic_sync::testkit::messages::TableVersion::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::TableVersion
+impl core::marker::Send for magic_sync::testkit::messages::TableVersion
+impl core::marker::Sync for magic_sync::testkit::messages::TableVersion
+impl core::marker::Unpin for magic_sync::testkit::messages::TableVersion
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::TableVersion
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::TableVersion
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::TableVersion
+pub struct magic_sync::testkit::messages::ToReplica
+pub magic_sync::testkit::messages::ToReplica::body: core::option::Option<magic_sync::testkit::messages::to_replica::Body>
+pub magic_sync::testkit::messages::ToReplica::protocol: u32
+impl core::clone::Clone for magic_sync::testkit::messages::ToReplica
+pub fn magic_sync::testkit::messages::ToReplica::clone(&self) -> Self
+impl core::cmp::PartialEq for magic_sync::testkit::messages::ToReplica
+pub fn magic_sync::testkit::messages::ToReplica::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::ToReplica
+pub fn magic_sync::testkit::messages::ToReplica::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::ToReplica
+pub fn magic_sync::testkit::messages::ToReplica::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::ToReplica
+impl prost::message::Message for magic_sync::testkit::messages::ToReplica
+pub fn magic_sync::testkit::messages::ToReplica::clear(&mut self)
+pub fn magic_sync::testkit::messages::ToReplica::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::ToReplica
+impl core::marker::Send for magic_sync::testkit::messages::ToReplica
+impl core::marker::Sync for magic_sync::testkit::messages::ToReplica
+impl core::marker::Unpin for magic_sync::testkit::messages::ToReplica
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::ToReplica
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::ToReplica
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::ToReplica
+pub struct magic_sync::testkit::messages::Up
+pub magic_sync::testkit::messages::Up::backlog: core::option::Option<magic_sync::testkit::messages::Backlog>
+pub magic_sync::testkit::messages::Up::digests: alloc::vec::Vec<magic_sync::testkit::messages::Digest>
+pub magic_sync::testkit::messages::Up::epoch: alloc::string::String
+pub magic_sync::testkit::messages::Up::gap: u64
+pub magic_sync::testkit::messages::Up::keepalive_ms: u64
+pub magic_sync::testkit::messages::Up::mac: alloc::vec::Vec<u8>
+pub magic_sync::testkit::messages::Up::nonce: u64
+pub magic_sync::testkit::messages::Up::protocol: u32
+pub magic_sync::testkit::messages::Up::rejected: alloc::vec::Vec<magic_sync::testkit::messages::Rejected>
+pub magic_sync::testkit::messages::Up::sequence: u64
+pub magic_sync::testkit::messages::Up::tables: alloc::vec::Vec<magic_sync::testkit::messages::Table>
+pub magic_sync::testkit::messages::Up::uploads: alloc::vec::Vec<u64>
+pub magic_sync::testkit::messages::Up::versions: alloc::vec::Vec<magic_sync::testkit::messages::TableVersion>
+impl core::clone::Clone for magic_sync::testkit::messages::Up
+pub fn magic_sync::testkit::messages::Up::clone(&self) -> Self
+impl core::cmp::PartialEq for magic_sync::testkit::messages::Up
+pub fn magic_sync::testkit::messages::Up::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::Up
+pub fn magic_sync::testkit::messages::Up::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::Up
+pub fn magic_sync::testkit::messages::Up::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::Up
+impl prost::message::Message for magic_sync::testkit::messages::Up
+pub fn magic_sync::testkit::messages::Up::clear(&mut self)
+pub fn magic_sync::testkit::messages::Up::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::Up
+impl core::marker::Send for magic_sync::testkit::messages::Up
+impl core::marker::Sync for magic_sync::testkit::messages::Up
+impl core::marker::Unpin for magic_sync::testkit::messages::Up
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::Up
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::Up
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::Up
+pub struct magic_sync::testkit::messages::Wish
+pub magic_sync::testkit::messages::Wish::answered: u64
+pub magic_sync::testkit::messages::Wish::answered_at: alloc::string::String
+pub magic_sync::testkit::messages::Wish::id: alloc::string::String
+pub magic_sync::testkit::messages::Wish::if_unchanged: bool
+pub magic_sync::testkit::messages::Wish::key: core::option::Option<magic_sync::testkit::messages::Key>
+pub magic_sync::testkit::messages::Wish::note: alloc::string::String
+pub magic_sync::testkit::messages::Wish::outcome: alloc::string::String
+pub magic_sync::testkit::messages::Wish::reason: alloc::string::String
+pub magic_sync::testkit::messages::Wish::table: alloc::string::String
+pub magic_sync::testkit::messages::Wish::version: u64
+pub magic_sync::testkit::messages::Wish::wanted: alloc::vec::Vec<u8>
+impl core::clone::Clone for magic_sync::testkit::messages::Wish
+pub fn magic_sync::testkit::messages::Wish::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::messages::Wish
+impl core::cmp::PartialEq for magic_sync::testkit::messages::Wish
+pub fn magic_sync::testkit::messages::Wish::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::messages::Wish
+pub fn magic_sync::testkit::messages::Wish::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::messages::Wish
+pub fn magic_sync::testkit::messages::Wish::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for magic_sync::testkit::messages::Wish
+pub fn magic_sync::testkit::messages::Wish::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for magic_sync::testkit::messages::Wish
+impl prost::message::Message for magic_sync::testkit::messages::Wish
+pub fn magic_sync::testkit::messages::Wish::clear(&mut self)
+pub fn magic_sync::testkit::messages::Wish::encoded_len(&self) -> usize
+impl core::marker::Freeze for magic_sync::testkit::messages::Wish
+impl core::marker::Send for magic_sync::testkit::messages::Wish
+impl core::marker::Sync for magic_sync::testkit::messages::Wish
+impl core::marker::Unpin for magic_sync::testkit::messages::Wish
+impl core::marker::UnsafeUnpin for magic_sync::testkit::messages::Wish
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::messages::Wish
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::messages::Wish
+#[non_exhaustive] pub enum magic_sync::testkit::Received
+pub magic_sync::testkit::Received::Already
+pub magic_sync::testkit::Received::Applied
+pub magic_sync::testkit::Received::Ended
+pub magic_sync::testkit::Received::Filed
+pub magic_sync::testkit::Received::Gap
+pub magic_sync::testkit::Received::Malformed
+pub magic_sync::testkit::Received::Waits
+impl core::clone::Clone for magic_sync::testkit::Received
+pub fn magic_sync::testkit::Received::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::Received
+impl core::cmp::PartialEq for magic_sync::testkit::Received
+pub fn magic_sync::testkit::Received::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::testkit::Received
+pub fn magic_sync::testkit::Received::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for magic_sync::testkit::Received
+impl core::marker::StructuralPartialEq for magic_sync::testkit::Received
+impl core::marker::Freeze for magic_sync::testkit::Received
+impl core::marker::Send for magic_sync::testkit::Received
+impl core::marker::Sync for magic_sync::testkit::Received
+impl core::marker::Unpin for magic_sync::testkit::Received
+impl core::marker::UnsafeUnpin for magic_sync::testkit::Received
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::Received
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::Received
+#[non_exhaustive] pub struct magic_sync::testkit::Carried
+pub magic_sync::testkit::Carried::deletes: alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
+pub magic_sync::testkit::Carried::kept: alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
+pub magic_sync::testkit::Carried::snapshot: bool
+pub magic_sync::testkit::Carried::upserts: alloc::vec::Vec<(alloc::string::String, alloc::string::String)>
+impl core::clone::Clone for magic_sync::testkit::Carried
+pub fn magic_sync::testkit::Carried::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::Carried
+impl core::cmp::PartialEq for magic_sync::testkit::Carried
+pub fn magic_sync::testkit::Carried::eq(&self, &Self) -> bool
+impl core::default::Default for magic_sync::testkit::Carried
+pub fn magic_sync::testkit::Carried::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::Carried
+pub fn magic_sync::testkit::Carried::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::testkit::Carried
+impl core::marker::Freeze for magic_sync::testkit::Carried
+impl core::marker::Send for magic_sync::testkit::Carried
+impl core::marker::Sync for magic_sync::testkit::Carried
+impl core::marker::Unpin for magic_sync::testkit::Carried
+impl core::marker::UnsafeUnpin for magic_sync::testkit::Carried
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::Carried
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::Carried
+pub struct magic_sync::testkit::Replica
+impl magic_sync::testkit::Replica
+pub fn magic_sync::testkit::Replica::adopting(uuid::Uuid) -> Self
+pub fn magic_sync::testkit::Replica::confirmation(&self) -> magic_sync::testkit::messages::Up
+pub fn magic_sync::testkit::Replica::delivered(&mut self, &magic_sync::testkit::messages::Up)
+pub fn magic_sync::testkit::Replica::digest(&self, &str) -> magic_sync::testkit::messages::Digest
+pub fn magic_sync::testkit::Replica::held(&self, &str) -> alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<u8>>
+pub fn magic_sync::testkit::Replica::id(&self) -> uuid::Uuid
+pub fn magic_sync::testkit::Replica::kept(&self, &str) -> alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::vec::Vec<u8>>
+pub fn magic_sync::testkit::Replica::lacks(&mut self, &str, &[u8])
+pub fn magic_sync::testkit::Replica::new(uuid::Uuid) -> Self
+pub fn magic_sync::testkit::Replica::receive(&mut self, &[u8]) -> magic_sync::testkit::Received
+pub fn magic_sync::testkit::Replica::rows<M: prost::message::Message + core::default::Default>(&self, &str) -> core::result::Result<alloc::collections::btree::map::BTreeMap<alloc::string::String, M>, prost::error::DecodeError>
+pub fn magic_sync::testkit::Replica::says_versions<T: core::convert::Into<alloc::string::String>, V: core::convert::Into<alloc::string::String>>(&mut self, impl core::iter::traits::collect::IntoIterator<Item = (T, V)>)
+pub fn magic_sync::testkit::Replica::tables(&self) -> alloc::vec::Vec<alloc::string::String>
+pub fn magic_sync::testkit::Replica::up(&self) -> core::option::Option<magic_sync::testkit::messages::Up>
+impl core::clone::Clone for magic_sync::testkit::Replica
+pub fn magic_sync::testkit::Replica::clone(&self) -> Self
+impl core::fmt::Debug for magic_sync::testkit::Replica
+pub fn magic_sync::testkit::Replica::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for magic_sync::testkit::Replica
+impl core::marker::Send for magic_sync::testkit::Replica
+impl core::marker::Sync for magic_sync::testkit::Replica
+impl core::marker::Unpin for magic_sync::testkit::Replica
+impl core::marker::UnsafeUnpin for magic_sync::testkit::Replica
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::Replica
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::Replica
+#[non_exhaustive] pub struct magic_sync::testkit::Sent
+pub magic_sync::testkit::Sent::audience: alloc::string::String
+pub magic_sync::testkit::Sent::id: alloc::string::String
+pub magic_sync::testkit::Sent::message: alloc::vec::Vec<u8>
+pub magic_sync::testkit::Sent::replica: uuid::Uuid
+impl core::clone::Clone for magic_sync::testkit::Sent
+pub fn magic_sync::testkit::Sent::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::testkit::Sent
+impl core::cmp::PartialEq for magic_sync::testkit::Sent
+pub fn magic_sync::testkit::Sent::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::testkit::Sent
+pub fn magic_sync::testkit::Sent::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::testkit::Sent
+impl core::marker::Freeze for magic_sync::testkit::Sent
+impl core::marker::Send for magic_sync::testkit::Sent
+impl core::marker::Sync for magic_sync::testkit::Sent
+impl core::marker::Unpin for magic_sync::testkit::Sent
+impl core::marker::UnsafeUnpin for magic_sync::testkit::Sent
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::Sent
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::Sent
+pub struct magic_sync::testkit::Upload
+impl magic_sync::testkit::Upload
+pub fn magic_sync::testkit::Upload::encoded(self) -> alloc::vec::Vec<u8>
+pub fn magic_sync::testkit::Upload::holding(self, &str, u64, core::option::Option<core::time::Duration>) -> Self
+pub fn magic_sync::testkit::Upload::holding_nothing(self) -> Self
+pub fn magic_sync::testkit::Upload::message(self) -> magic_sync::testkit::messages::Up
+pub fn magic_sync::testkit::Upload::new() -> Self
+pub fn magic_sync::testkit::Upload::rows(self, &str, impl core::iter::traits::collect::IntoIterator<Item = (magic_sync::row::Key, alloc::vec::Vec<u8>)>) -> Self
+impl core::clone::Clone for magic_sync::testkit::Upload
+pub fn magic_sync::testkit::Upload::clone(&self) -> Self
+impl core::default::Default for magic_sync::testkit::Upload
+pub fn magic_sync::testkit::Upload::default() -> Self
+impl core::fmt::Debug for magic_sync::testkit::Upload
+pub fn magic_sync::testkit::Upload::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Freeze for magic_sync::testkit::Upload
+impl core::marker::Send for magic_sync::testkit::Upload
+impl core::marker::Sync for magic_sync::testkit::Upload
+impl core::marker::Unpin for magic_sync::testkit::Upload
+impl core::marker::UnsafeUnpin for magic_sync::testkit::Upload
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::testkit::Upload
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::testkit::Upload
+pub fn magic_sync::testkit::carried<'a>(impl core::iter::traits::collect::IntoIterator<Item = &'a magic_sync::testkit::Sent>) -> magic_sync::testkit::Carried
 pub mod magic_sync::wire
 pub struct magic_sync::wire::Codec<P>
 impl<P: core::marker::Sync + 'static> magic_sync::wire::Codec<P>
@@ -832,6 +1422,7 @@ pub fn magic_sync::wire::Codec<P>::json<R>(core::option::Option<magic_sync::wire
 pub fn magic_sync::wire::Codec<P>::new<R, M>(fn(R) -> core::result::Result<M, magic_sync::wire::MapError>, fn(M) -> core::result::Result<R, magic_sync::wire::MapError>, core::option::Option<magic_sync::wire::Place<R, P>>) -> Self where R: magic_sync::row::Row + core::clone::Clone + core::marker::Send + core::marker::Sync, M: prost::message::Message + core::default::Default + 'static
 pub fn magic_sync::wire::Codec<P>::version(self, &'static str) -> Self
 impl<P> magic_sync::wire::Codec<P>
+pub fn magic_sync::wire::Codec<P>::declared_version(&self) -> &'static str
 pub fn magic_sync::wire::Codec<P>::schema(&self) -> &'static str
 pub fn magic_sync::wire::Codec<P>::table(&self) -> &'static str
 impl<P> core::fmt::Debug for magic_sync::wire::Codec<P>
