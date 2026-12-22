@@ -23,19 +23,18 @@ Dashboard contract 2 (unchanged: descriptions only).
   replica's engine adds to its own reasons (a database's error, a panic's
   message, a decode error), keeping the engine's sentence (`this replica's
   database refuses it`, `its handler panicked`, `this build cannot read the
-  row wished`), and keeps every other reason — a handler's own, the host's
-  — whole: a handler answers with words for an operator (`Outcome`'s docs
-  say so). A replica writes every reason through one type, and words not
-  the engine's only after one of those sentences, which are protocol and
-  never reworded; the text a replica sends is the same as 0.9.0's. `redacted()` on `Overview`, `Listing`, `Health` and
-  `ReplicaOverview` sets every
+  row wished`), and keeps every other reason — a handler's own, the host's —
+  whole: a handler answers with words for an operator (`Outcome`'s docs say
+  so). A replica writes every reason through one type, and words not the
+  engine's only after one of those sentences, which are protocol and never
+  reworded; the text a replica sends is the same as 0.9.0's. `redacted()` on
+  `Overview`, `Listing`, `Health` and `ReplicaOverview` sets every
   `last_error` and `compare_failure` to `None` and every `reason` empty — a
   driver's error, a row's refusal or a failed comparison names tables,
   columns and hosts — and keeps how many failed, and when
-  (`compare_failed_at` included): for a server that keeps those words in
-  its log. Each field of every type an answer holds is said to carry such
-  words or not, with no field left unsaid: one added fails to build until
-  it is.
+  (`compare_failed_at` included): for a server that keeps those words in its
+  log. Each field of every type an answer holds is said to carry such words
+  or not, with no field left unsaid: one added fails to build until it is.
   API: `status::{Overview, Listing, Health, ReplicaOverview,
   WishListing}::redacted` (server).
 - **A testkit** (feature `testkit`, either side). `testkit::messages` are

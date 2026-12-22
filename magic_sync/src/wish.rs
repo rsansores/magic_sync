@@ -801,7 +801,9 @@ mod replica {
     #[test]
     fn every_reason_carries_words_not_the_engines_only_where_a_server_cuts_them() {
         // Each kind of reason, said to carry words not the engine's or not:
-        // a kind added does not build until it is said.
+        // a kind added does not build until it is said. Only `Detailed`,
+        // which a server cuts, and `Handler`, the host's own words, may say
+        // `true`.
         let foreign = |why: &Why| match why {
             Why::Detailed(..) | Why::Handler(_) => true,
             Why::NoCarrier(_)
@@ -866,8 +868,16 @@ mod replica {
             } else {
                 assert_eq!(why.text(), *text);
             }
-            let detailed = matches!(why, Why::Detailed(..));
-            assert_eq!(foreign(why), detailed || matches!(why, Why::Handler(_)));
+            // What carries foreign words is the host's, or begins with a
+            // sentence a server cuts at.
+            if foreign(why) {
+                let text = why.text();
+                assert!(
+                    matches!(why, Why::Handler(_))
+                        || Detailed::ALL.iter().any(|d| text.starts_with(d.sentence())),
+                    "{text}"
+                );
+            }
         }
     }
 

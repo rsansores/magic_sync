@@ -578,15 +578,15 @@ async fn a_replica_with_a_wish_unanswered_is_catching_up(pool: crate::DbPool) {
     );
     let held = held_wishes(&at_a);
     let noted = |note: &str| held.iter().find(|w| w.note == note).unwrap();
-    // The engine's reasons that carry a database's error or a panic's
-    // message, as a replica sends them, beside a handler's own.
+    // The engine's reasons that carry a database's error or a decode
+    // error, as a replica sends them with the answers it gives them,
+    // beside a handler's own; an applied wish has none.
     let refused = "this replica's database refuses it: CHECK constraint failed: settings.value";
-    let panicked = "its handler panicked: the module is gone";
     let unread = "this build cannot read the row wished: `level` is not a 64-bit integer";
     for (wish, outcome, why) in [
         (noted("night"), "refused", refused),
-        (noted(""), "applied", unread),
-        (noted("module"), "waiting", panicked),
+        (noted(""), "applied", ""),
+        (noted("module"), "waiting", unread),
         (noted("stale"), "superseded", "why"),
     ] {
         crate::fixtures::file(
@@ -654,9 +654,9 @@ async fn a_replica_with_a_wish_unanswered_is_catching_up(pool: crate::DbPool) {
         [
             Some(refused.to_owned()),
             Some("why".to_owned()),
-            Some(panicked.to_owned()),
-            None,
             Some(unread.to_owned()),
+            None,
+            None,
         ]
     );
     assert_eq!(
@@ -664,9 +664,9 @@ async fn a_replica_with_a_wish_unanswered_is_catching_up(pool: crate::DbPool) {
         [
             Some("this replica's database refuses it".to_owned()),
             Some("why".to_owned()),
-            Some("its handler panicked".to_owned()),
-            None,
             Some("this build cannot read the row wished".to_owned()),
+            None,
+            None,
         ]
     );
     let mut unredacted = serde_json::to_value(&redacted).unwrap();
