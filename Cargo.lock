@@ -805,7 +805,7 @@ dependencies = [
 
 [[package]]
 name = "magic_sync"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "chrono",
  "hmac",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "magic_sync_derive"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.1 — 2026-12-22
 
 Schemas: server 11, replica 6 (unchanged). Protocol 2 (unchanged:
 `proto/sync.proto` gains comments only, the messages are the same bytes).
