@@ -5005,9 +5005,14 @@ impl Planner {
     /// table what its rules send a replica provisioned, the rest they send,
     /// and what the replicas keep besides, each by key: read once, a page at
     /// a time, by [`Engine::next`]. A snapshot is read in the order of the
-    /// table's key, which its index gives, rather than sorted whole.
+    /// table's key, which its index gives, rather than sorted whole. Only
+    /// the tables the plan has rows of are named: the statement is planned
+    /// anew by every pass, and most change a table or two of the mirrored.
     pub(crate) async fn open_sent(&self, conn: &mut Conn) -> Result<(), Error> {
         let asked = self.asked(conn).await?;
+        let sends = self.present(conn, "sync_sends").await?;
+        let kept = self.present(conn, "sync_kept").await?;
+        let refreshed = self.present(conn, "sync_refreshed").await?;
         let mut parts = Vec::new();
         for &i in &self.order {
             let plan = &self.plans[i];
@@ -5060,33 +5065,42 @@ impl Planner {
                     "(SELECT {i}, x.key, x.replica_id FROM ({wanted} ORDER BY {by}) AS x)"
                 ));
             }
-            parts.push(format!(
-                "(SELECT {i}, s.row_key, s.replica_id FROM sync_sends s \
-                   WHERE s.rel = {i} AND {} ORDER BY s.row_key)",
-                unkept("s.replica_id", "s.row_key")
-            ));
-            parts.push(format!(
-                "(SELECT k.rel, k.row_key, k.replica_id FROM sync_kept k \
-                   WHERE k.rel = {i} AND k.sends ORDER BY k.row_key)"
-            ));
+            if sends.contains(&i) {
+                parts.push(format!(
+                    "(SELECT {i}, s.row_key, s.replica_id FROM sync_sends s \
+                       WHERE s.rel = {i} AND {} ORDER BY s.row_key)",
+                    unkept("s.replica_id", "s.row_key")
+                ));
+            }
+            if kept.contains(&i) {
+                parts.push(format!(
+                    "(SELECT k.rel, k.row_key, k.replica_id FROM sync_kept k \
+                       WHERE k.rel = {i} AND k.sends ORDER BY k.row_key)"
+                ));
+            }
             // What a refresh sends besides — a row its replica holds, sent
             // again as it is encoded now — unless the plan sends it, takes
             // it back or cannot send it, or provisions its replica.
-            parts.push(format!(
-                "(SELECT r.rel, r.row_key, r.replica_id FROM sync_refreshed r \
-                   JOIN sync_live l ON l.replica_id = r.replica_id AND NOT l.fresh \
-                  WHERE r.rel = {i} \
-                    AND NOT EXISTS (SELECT 1 FROM sync_kept k WHERE k.replica_id = r.replica_id \
-                                       AND k.rel = {i} AND k.row_key = r.row_key AND k.sends) \
-                    AND NOT EXISTS (SELECT 1 FROM sync_sends s WHERE s.replica_id = r.replica_id \
-                                       AND s.rel = {i} AND s.row_key = r.row_key) \
-                    AND NOT EXISTS (SELECT 1 FROM ({}) d WHERE d.replica_id = r.replica_id \
-                                       AND d.rel = {i} AND d.row_key = r.row_key) \
-                    AND NOT EXISTS (SELECT 1 FROM sync_blocked b WHERE b.replica_id = r.replica_id \
-                                       AND b.rel = {i} AND b.row_key = r.row_key) \
-                  ORDER BY r.row_key)",
-                Self::DROPPED
-            ));
+            if refreshed.contains(&i) {
+                parts.push(format!(
+                    "(SELECT r.rel, r.row_key, r.replica_id FROM sync_refreshed r \
+                       JOIN sync_live l ON l.replica_id = r.replica_id AND NOT l.fresh \
+                      WHERE r.rel = {i} \
+                        AND NOT EXISTS (SELECT 1 FROM sync_kept k WHERE k.replica_id = r.replica_id \
+                                           AND k.rel = {i} AND k.row_key = r.row_key AND k.sends) \
+                        AND NOT EXISTS (SELECT 1 FROM sync_sends s WHERE s.replica_id = r.replica_id \
+                                           AND s.rel = {i} AND s.row_key = r.row_key) \
+                        AND NOT EXISTS (SELECT 1 FROM ({}) d WHERE d.replica_id = r.replica_id \
+                                           AND d.rel = {i} AND d.row_key = r.row_key) \
+                        AND NOT EXISTS (SELECT 1 FROM sync_blocked b WHERE b.replica_id = r.replica_id \
+                                           AND b.rel = {i} AND b.row_key = r.row_key) \
+                      ORDER BY r.row_key)",
+                    Self::DROPPED
+                ));
+            }
+        }
+        if parts.is_empty() {
+            parts.push("SELECT rel, row_key, replica_id FROM sync_sends WHERE false".to_owned());
         }
         sqlx::Executor::execute(
             &mut *conn,

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Schemas: server 11, replica 6 (unchanged). Protocol 2 (unchanged). Dashboard
+contract 2 (unchanged). API unchanged.
+
+- **A pass costs what it sends, not what is mirrored.** The statement that
+  reads what a pass sends named every mirrored table, several times over,
+  however few had changed: with many tables, planning it — anew, every pass —
+  cost more than the rest of the pass. It names the tables the pass has rows
+  of; what is sent, and its order, are the same.
+
 ## 0.9.1 — 2026-12-22
 
 Schemas: server 11, replica 6 (unchanged). Protocol 2 (unchanged:
