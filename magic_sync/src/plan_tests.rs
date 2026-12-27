@@ -3146,6 +3146,62 @@ async fn a_note_for_a_table_no_row_declares_is_refused_not_dropped(pool: crate::
 }
 
 #[sqlx::test(migrations = false)]
+async fn what_a_pass_sends_is_read_of_the_tables_its_plan_has_rows_of(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    world.settle().await;
+    let bin = "INSERT INTO fixture.t_bins (store, slot, partition_id, name) VALUES (1, 1, $1, 'b')";
+    let delete = "DELETE FROM fixture.t_bins WHERE partition_id = $1";
+    // Each change, the tables it sends rows of and those it takes rows back
+    // of: only the first are named.
+    for (sql, sent, dropped) in [
+        (bin, vec!["t_bins"], vec![]),
+        (delete, vec![], vec!["t_bins"]),
+    ] {
+        sqlx::query(sql)
+            .bind(world.partitions[0])
+            .execute(&mut *world.conn)
+            .await
+            .expect(sql);
+        let engine = world.engine.only();
+        let mut tx = world
+            .conn
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .expect("a transaction");
+        let notes = pending(&mut tx, 10).await.expect("pending");
+        engine.plan(&mut tx, &notes).await.expect("planned");
+        let dropping: BTreeSet<String> = engine
+            .dropping(&mut tx)
+            .await
+            .expect("what it takes back")
+            .into_values()
+            .flatten()
+            .collect();
+        assert_eq!(
+            dropping,
+            dropped.into_iter().map(String::from).collect(),
+            "{sql}"
+        );
+        engine.open_sent(&mut tx).await.expect("opened");
+        let statement: String =
+            sqlx::query_scalar("SELECT statement FROM pg_cursors WHERE name = 'sync_sent'")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("the cursor");
+        let named: Vec<&str> = (0..engine.plans.len())
+            .filter(|i| statement.contains(&format!("rel = {i} ")))
+            .map(|i| engine.table(i))
+            .collect();
+        assert_eq!(named, sent, "{sql}: {statement}");
+        let rows = engine.next(&mut tx, "sync_sent", 10).await.expect("rows");
+        let tables: BTreeSet<&str> = rows.iter().map(|(i, _, _)| engine.table(*i)).collect();
+        assert_eq!(tables, sent.into_iter().collect(), "{sql}");
+        drop(tx);
+        world.settle().await;
+    }
+}
+
+#[sqlx::test(migrations = false)]
 async fn a_row_in_two_groups_of_one_replica_is_owed_once(pool: crate::DbPool) {
     let mut world = world(pool).await;
     let partition = world.partitions[0];

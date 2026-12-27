@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Schemas: server 11, replica 6 (unchanged). Protocol 2 (unchanged). Dashboard
+contract 2 (unchanged). API unchanged.
+
+- **Reading what a pass sends no longer costs a part per mirrored table.**
+  The statement that reads it, planned anew every pass, named every table
+  mirrored, however few had rows to send. Besides what a replica provisioned
+  is sent, it now names only the tables the pass has planned rows of: over 56
+  tables, opening it went from 24 ms a pass to 0.04, the three short reads
+  that ask which tables those are aside. What is sent, and its order, are the
+  same.
+
 ## 0.9.1 — 2026-12-22
 
 Schemas: server 11, replica 6 (unchanged). Protocol 2 (unchanged:
