@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.2 — 2026-12-27
 
 Schemas: server 11, replica 6 (unchanged). Protocol 2 (unchanged). Dashboard
 contract 2 (unchanged). API unchanged.
