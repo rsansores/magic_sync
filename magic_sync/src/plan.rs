@@ -5007,9 +5007,9 @@ impl Planner {
     /// a time, by [`Engine::next`]. A snapshot is read in the order of the
     /// table's key, which its index gives, rather than sorted whole.
     ///
-    /// Of each set of the plan, only the tables it has rows of are named:
-    /// the statement is planned anew every pass, however many tables are
-    /// mirrored.
+    /// Of each set it sends from, only the tables with rows are named: the
+    /// statement is planned anew every pass, at a cost that grows with the
+    /// tables it names.
     pub(crate) async fn open_sent(&self, conn: &mut Conn) -> Result<(), Error> {
         let asked = self.asked(conn).await?;
         let sends = self.present(conn, "sync_sends").await?;
