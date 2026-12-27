@@ -5005,9 +5005,11 @@ impl Planner {
     /// table what its rules send a replica provisioned, the rest they send,
     /// and what the replicas keep besides, each by key: read once, a page at
     /// a time, by [`Engine::next`]. A snapshot is read in the order of the
-    /// table's key, which its index gives, rather than sorted whole. Only
-    /// the tables the plan has rows of are named: the statement is planned
-    /// anew by every pass, and most change a table or two of the mirrored.
+    /// table's key, which its index gives, rather than sorted whole.
+    ///
+    /// Of each set of the plan, only the tables it has rows of are named:
+    /// the statement is planned anew every pass, however many tables are
+    /// mirrored.
     pub(crate) async fn open_sent(&self, conn: &mut Conn) -> Result<(), Error> {
         let asked = self.asked(conn).await?;
         let sends = self.present(conn, "sync_sends").await?;

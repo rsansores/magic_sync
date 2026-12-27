@@ -3146,15 +3146,16 @@ async fn a_note_for_a_table_no_row_declares_is_refused_not_dropped(pool: crate::
 }
 
 #[sqlx::test(migrations = false)]
-async fn what_a_pass_sends_is_read_of_the_tables_it_sends_rows_of(pool: crate::DbPool) {
+async fn what_a_pass_sends_is_read_of_the_tables_its_plan_has_rows_of(pool: crate::DbPool) {
     let mut world = world(pool).await;
     world.settle().await;
     let bin = "INSERT INTO fixture.t_bins (store, slot, partition_id, name) VALUES (1, 1, $1, 'b')";
-    // What each change sends, and the tables the statement names: a row the
-    // plan only takes back is sent to nobody.
-    for (sql, sent) in [
-        (bin, vec!["t_bins"]),
-        ("DELETE FROM fixture.t_bins WHERE partition_id = $1", vec![]),
+    let delete = "DELETE FROM fixture.t_bins WHERE partition_id = $1";
+    // Each change, the tables it sends rows of and those it takes rows back
+    // of: only the first are named.
+    for (sql, sent, dropped) in [
+        (bin, vec!["t_bins"], vec![]),
+        (delete, vec![], vec!["t_bins"]),
     ] {
         sqlx::query(sql)
             .bind(world.partitions[0])
@@ -3169,6 +3170,18 @@ async fn what_a_pass_sends_is_read_of_the_tables_it_sends_rows_of(pool: crate::D
             .expect("a transaction");
         let notes = pending(&mut tx, 10).await.expect("pending");
         engine.plan(&mut tx, &notes).await.expect("planned");
+        let dropping: BTreeSet<String> = engine
+            .dropping(&mut tx)
+            .await
+            .expect("what it takes back")
+            .into_values()
+            .flatten()
+            .collect();
+        assert_eq!(
+            dropping,
+            dropped.into_iter().map(String::from).collect(),
+            "{sql}"
+        );
         engine.open_sent(&mut tx).await.expect("opened");
         let statement: String =
             sqlx::query_scalar("SELECT statement FROM pg_cursors WHERE name = 'sync_sent'")

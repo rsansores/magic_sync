@@ -5,11 +5,12 @@
 Schemas: server 11, replica 6 (unchanged). Protocol 2 (unchanged). Dashboard
 contract 2 (unchanged). API unchanged.
 
-- **A pass costs what it sends, not what is mirrored.** The statement that
-  reads what a pass sends named every mirrored table, several times over,
-  however few had changed: with many tables, planning it — anew, every pass —
-  cost more than the rest of the pass. It names the tables the pass has rows
-  of; what is sent, and its order, are the same.
+- **Reading what a pass sends no longer costs a part per mirrored table.**
+  The statement a pass opens was planned anew every pass over every table
+  mirrored, however few had rows to send. Beside what a replica provisioned
+  is sent, it names only the tables the pass has planned rows of: over 56
+  tables, some 24 ms a pass became 0.05. What is sent, and its order, are the
+  same.
 
 ## 0.9.1 — 2026-12-22
 
