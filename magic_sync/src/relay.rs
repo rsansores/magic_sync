@@ -787,8 +787,9 @@ impl<P: Sync + 'static> Relay<'_, P> {
     /// outgrew its bound: the changes queued behind a snapshot, if it begins
     /// with one, which another would only replace. Answers them.
     async fn bound(&self, conn: &mut Conn, replicas: &[Uuid]) -> Result<Vec<Uuid>, Error> {
-        let over: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT o.replica_id FROM sync.outbox o \
+        let over: Vec<(Uuid, bool)> = sqlx::query_as(
+            "SELECT o.replica_id, coalesce(bool_or(r.failures > 0), false) FROM sync.outbox o \
+               LEFT JOIN sync.replicas r USING (replica_id) \
               WHERE o.replica_id = ANY($1) AND NOT o.snapshot GROUP BY o.replica_id \
              HAVING count(*) > $2 OR sum(o.size) > $3",
         )
@@ -797,15 +798,15 @@ impl<P: Sync + 'static> Relay<'_, P> {
         .bind(self.bound.bytes)
         .fetch_all(&mut *conn)
         .await?;
-        for replica in &over {
-            collapse(
-                conn,
-                *replica,
-                "its outbox outgrew its bound while it could not be reached: provisioned again",
-            )
-            .await?;
+        for (replica, failing) in &over {
+            let why = if self.turns.is_some() && !failing {
+                "its outbox outgrew its bound while it waited its turn: provisioned again"
+            } else {
+                "its outbox outgrew its bound while it could not be reached: provisioned again"
+            };
+            collapse(conn, *replica, why).await?;
         }
-        Ok(over)
+        Ok(over.into_iter().map(|(replica, _)| replica).collect())
     }
 
     /// Sends every replica its outbox, in order, each message within the
@@ -1459,7 +1460,9 @@ pub(crate) enum Dropped {
 /// Drops the messages of `replicas` up to `through` from their outboxes, and
 /// every body no message left carries; records them sent when the transport
 /// took them — in one statement, so a message it took is never left out of
-/// when the replica was last sent to, nor of what it has to confirm.
+/// when the replica was last sent to, nor of what it has to confirm. A
+/// replica that waited for a turn with what is replaced keeps its place
+/// (`sync.chains.waiting_since`) until it is sent something.
 pub(crate) async fn drop_outbox(
     conn: &mut Conn,
     replicas: &[Uuid],
@@ -1470,7 +1473,14 @@ pub(crate) async fn drop_outbox(
     // statement sees the outbox as it was before it.
     sqlx::query(
         "WITH gone AS (DELETE FROM sync.outbox WHERE replica_id = ANY($1) AND sequence <= $2 \
-                        RETURNING replica_id, sequence, size, body), \
+                        RETURNING replica_id, sequence, size, body, written_at), \
+              waits AS (UPDATE sync.chains c \
+                           SET waiting_since = CASE WHEN NOT $3 THEN least(c.waiting_since, g.since) END \
+                          FROM (SELECT o.replica_id, CASE WHEN t.replica_id IS NULL THEN min(o.written_at) \
+                                                          ELSE t.lapsed_at END AS since \
+                                  FROM gone o LEFT JOIN sync.turns t USING (replica_id) \
+                                 GROUP BY o.replica_id, t.replica_id) g \
+                         WHERE c.replica_id = g.replica_id AND (NOT $3 OR c.waiting_since IS NOT NULL)), \
               ahead AS (INSERT INTO sync.sent (replica_id, sequence, size) \
                         SELECT replica_id, sequence, size FROM gone WHERE $4 ON CONFLICT DO NOTHING), \
               sent AS (INSERT INTO sync.replicas (replica_id, last_sent_at) \
@@ -1688,10 +1698,10 @@ pub(crate) const UNCONFIRMED: &str = "(c.last_sequence IS NOT NULL \
 /// holds up the rest — with nothing sent to it, and nothing confirmed by it,
 /// for `after`, and no send to it failing or waiting: a transport that lost
 /// the last messages it was sent leaves nothing else to bring them back,
-/// since nothing newer goes to it while nothing changes. While it stays silent, the next time
-/// waits twice as long as the last, up to 32 times `after`, so a replica
-/// that is merely away is not sent everything over and over; one that
-/// caught up since waits `after` again. One to be provisioned by adoption is
+/// since nothing newer goes to it while nothing changes. While it stays
+/// silent, the next time waits twice as long as the last, up to 32 times
+/// `after`, so a replica that is merely away is not sent everything over and
+/// over; one that caught up since waits `after` again. One to be provisioned by adoption is
 /// left be: its provisioning is pending, and sends whole what it did not
 /// confirm. Answers how many.
 pub(crate) async fn heal(conn: &mut Conn, engine: &Engine, after: Duration) -> Result<u64, Error> {

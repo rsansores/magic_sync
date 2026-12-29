@@ -682,7 +682,12 @@ fn key_sql(alias: &str, columns: &[impl AsRef<str>]) -> String {
 /// the key texts of the array parameter `param`. Each part of the text is cast
 /// back to its column's type and compared as a row value, so the table's key
 /// index serves a composite key as well as a single one.
-fn key_in(alias: &str, columns: &[impl AsRef<str>], types: &[Column], param: &str) -> String {
+pub(crate) fn key_in(
+    alias: &str,
+    columns: &[impl AsRef<str>],
+    types: &[Column],
+    param: &str,
+) -> String {
     if let ([column], [typed]) = (columns, types) {
         return format!(
             "{alias}.{} IN (SELECT unnest({param}::text[])::{})",

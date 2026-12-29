@@ -158,6 +158,14 @@ COMMENT ON TABLE sync.sent IS
     'replica by. A row at or below what the replica applied, or from before its last snapshot, '
     'counts no more, and is let go of.';
 
+-- A replica whose outbox is replaced by a snapshot while it waits for its
+-- turn keeps its place.
+ALTER TABLE sync.chains ADD COLUMN waiting_since TIMESTAMPTZ;
+
+COMMENT ON COLUMN sync.chains.waiting_since IS
+    'Since when it waits for a turn (sync.turns), when what it waited with was replaced by a '
+    'snapshot written later. NULL once it is sent something.';
+
 -- The replicas sent a large outbox, a few at a time.
 CREATE TABLE sync.turns (
     replica_id UUID        PRIMARY KEY,
@@ -177,5 +185,6 @@ COMMENT ON COLUMN sync.turns.through IS
 COMMENT ON COLUMN sync.turns.taken_at IS
     'When the turn it has came. NULL: it has none now.';
 COMMENT ON COLUMN sync.turns.lapsed_at IS
-    'When it lost its turn: it confirmed nothing for too long, or could not be reached. '
+    'When it lost its turn: it left what it was sent unconfirmed for too long, or could not '
+    'be reached. '
     'NULL: it has one.';

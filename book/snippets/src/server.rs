@@ -278,7 +278,7 @@ pub async fn prices_everywhere(engine: &Engine, pool: &PgPool) -> Result<(), Err
             Delivery::Settled => "up to date",
             Delivery::Waiting => "waiting its turn",
             Delivery::Sending => "being sent",
-            Delivery::Stalled => "stopped confirming",
+            Delivery::Stalled => "not reached, or not confirming",
             _ => "in a state of a later version",
         };
         println!(

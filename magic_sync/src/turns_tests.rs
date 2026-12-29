@@ -19,6 +19,8 @@ struct Fleet {
     replicas: Vec<Uuid>,
     models: BTreeMap<Uuid, Model>,
     turns: Option<Turns>,
+    /// Messages an outbox may hold.
+    messages: i64,
 }
 
 fn turns(replicas: u32) -> Turns {
@@ -41,17 +43,10 @@ impl Fleet {
             replicas: world.replicas.to_vec(),
             world,
             turns: None,
+            messages: i64::MAX,
         };
         for _ in 0..2 {
-            let id = Uuid::now_v7();
-            sqlx::query("INSERT INTO fixture.t_replicas VALUES ($1, $2, true)")
-                .bind(id)
-                .bind(fleet.world.partition)
-                .execute(&fleet.world.pool)
-                .await
-                .unwrap();
-            fleet.replicas.push(id);
-            fleet.models.insert(id, Model::default());
+            fleet.join(Uuid::now_v7()).await;
         }
         fleet.pass().await;
         for replica in fleet.replicas.clone() {
@@ -61,10 +56,23 @@ impl Fleet {
         fleet
     }
 
+    /// One more replica, to be provisioned.
+    async fn join(&mut self, id: Uuid) {
+        sqlx::query("INSERT INTO fixture.t_replicas VALUES ($1, $2, true)")
+            .bind(id)
+            .bind(self.world.partition)
+            .execute(&self.world.pool)
+            .await
+            .unwrap();
+        self.replicas.push(id);
+        self.models.insert(id, Model::default());
+    }
+
     async fn pass(&self) -> usize {
         let mut relay = self.world.relay();
         relay.limits.rows = 1;
         relay.turns = self.turns;
+        relay.bound.messages = self.messages;
         self.world.pass_relay(&relay, &self.wire).await.sent
     }
 
@@ -239,6 +247,104 @@ async fn one_that_waits_its_turn_is_told_apart_from_one_being_sent(pool: crate::
         assert_eq!((c.holds, c.should), (12, 12), "{c:?}");
         assert_eq!(c.delivery, Delivery::Settled);
     }
+}
+
+/// A replica that confirmed all it was sent keeps its turn however late the
+/// relay's next pass comes; and one that did not is given its time anew by a
+/// relay that starts.
+#[sqlx::test(migrations = false)]
+async fn a_turn_does_not_lapse_for_the_time_the_relay_took(pool: crate::DbPool) {
+    let short = Turns {
+        lapse_after: Duration::from_millis(200),
+        ..turns(1)
+    };
+    let mut fleet = Fleet::new(pool, short).await;
+    fleet.items(12).await;
+    fleet.pass().await;
+    let sending = fleet.deliveries().await;
+    let first = sending.iter().position(|d| *d == Delivery::Sending);
+    let first = fleet.replicas[first.expect("one is sent to")];
+    assert!(fleet.take(first, usize::MAX).await > 0);
+    let held = fleet.holds(first);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(fleet.pass().await > 0);
+    assert!(fleet.ahead(first) > 0, "it is sent the next of its turn");
+    assert_eq!(fleet.deliveries().await, sending);
+
+    // Nothing confirmed for as long, and no relay to confirm it to.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut conn = fleet.world.pool.acquire().await.unwrap();
+    crate::turns::start(&mut conn).await.unwrap();
+    fleet.pass().await;
+    assert_eq!(fleet.deliveries().await, sending);
+    fleet.take(first, usize::MAX).await;
+    assert!(fleet.holds(first) > held);
+}
+
+/// A replica whose outbox outgrows its bound while it waits is provisioned
+/// again saying so, and keeps its place before those that came after it.
+#[sqlx::test(migrations = false)]
+async fn one_that_waited_too_long_is_provisioned_again_in_its_place(pool: crate::DbPool) {
+    let mut fleet = Fleet::new(pool, turns(1)).await;
+    fleet.messages = 20;
+    fleet.items(12).await;
+    fleet.pass().await;
+    fleet.items(10).await;
+    fleet.pass().await;
+    let why = "SELECT count(*) FROM sync.chains WHERE dropped LIKE '%waited its turn%'";
+    assert_eq!(fleet.world.count(why).await, 3);
+    let failing = "SELECT count(*) FROM sync.replicas WHERE failures > 0";
+    assert_eq!(fleet.world.count(failing).await, 0);
+
+    // Sent its snapshot in the same pass, it would go first by its id.
+    let late = Uuid::from_u128(1);
+    fleet.join(late).await;
+    let mut order = Vec::new();
+    for _ in 0..200 {
+        fleet.pass().await;
+        for replica in fleet.replicas.clone() {
+            if fleet.take(replica, usize::MAX).await > 0 && !order.contains(&replica) {
+                order.push(replica);
+            }
+        }
+    }
+    assert_eq!(order.len(), 5);
+    assert_eq!(order.last(), Some(&late), "{order:?}");
+    for c in fleet.counts().await {
+        assert_eq!((c.holds, c.delivery), (22, Delivery::Settled), "{c:?}");
+    }
+    let kept = "SELECT count(*) FROM sync.chains WHERE waiting_since IS NOT NULL";
+    assert_eq!(fleet.world.count(kept).await, 0);
+}
+
+/// A replica sending fails to is not one that waits its turn, on a relay
+/// that sends in turns and on one that does not.
+#[sqlx::test(migrations = false)]
+async fn one_that_cannot_be_reached_is_told_apart_from_one_that_waits(pool: crate::DbPool) {
+    let world = world(pool).await;
+    let [away, _] = world.replicas;
+    let wire = Fake::default();
+    wire.failing.lock().unwrap().insert(away, true);
+    let delivery = async || {
+        let mut conn = world.pool.acquire().await.unwrap();
+        let scope = [away];
+        let scope = Scope::Replicas(&scope);
+        let counts = world.engine.counts(&mut conn, scope, "items").await;
+        counts.unwrap().replicas[0].delivery
+    };
+    world.item("one").await;
+    world.pass_relay(&world.relay(), &wire).await;
+    assert_eq!(delivery().await, Delivery::Stalled);
+    let small = Relay {
+        turns: Some(Turns {
+            small: AHEAD,
+            ..turns(1)
+        }),
+        ..world.relay()
+    };
+    world.item("two").await;
+    world.pass_relay(&small, &wire).await;
+    assert_eq!(delivery().await, Delivery::Stalled);
 }
 
 /// A change of a few rows goes to every replica at once, while another's

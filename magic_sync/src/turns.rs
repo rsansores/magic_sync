@@ -8,8 +8,10 @@
 //! until they are taken. With them, an outbox larger than what goes without
 //! a turn waits for one, first come first served. The turn covers what was
 //! written by then, and is over once the replica confirms it. A replica that
-//! confirms nothing for a while, or that a send fails to, loses its turn to
-//! the next and waits for another: one that is away holds up no other. What
+//! leaves what it was sent unconfirmed for a while, or that a send fails to,
+//! loses its turn to the next and waits for another: one that is away holds
+//! up no other. One whose outbox a snapshot replaces while it waits keeps
+//! its place. What
 //! was sent it and it has not confirmed counts against its bytes all the
 //! same, so it is sent nothing more until it confirms some, or until it is
 //! provisioned again for its silence ([`crate::relay::heal`]) — a snapshot
@@ -43,9 +45,11 @@ pub struct Turns {
     /// behind the replicas being sent a large table. 0, the default: whatever
     /// a replica is owed waits for its turn.
     pub small: u64,
-    /// How long a replica may confirm nothing before it loses its turn to
-    /// the next that waits: a minute by default. Not zero, and longer than
-    /// a replica takes to apply `unconfirmed_bytes`.
+    /// How long a replica may leave what it was sent unconfirmed, with
+    /// nothing sent to it and nothing confirmed by it, before it loses its
+    /// turn to the next that waits: a minute by default. Not zero, and longer
+    /// than a replica takes to apply `unconfirmed_bytes`. A relay that starts
+    /// gives each turn that long anew.
     pub lapse_after: Duration,
 }
 
@@ -100,11 +104,23 @@ pub(crate) async fn everyone(conn: &mut Conn) -> Result<Vec<Due>, Error> {
     .await?)
 }
 
+/// Gives every turn its time anew, as a relay starts: while none ran, no
+/// replica may have been able to confirm anything.
+pub(crate) async fn start(conn: &mut Conn) -> Result<(), Error> {
+    sqlx::query("UPDATE sync.turns SET taken_at = now() WHERE taken_at IS NOT NULL")
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// What each replica is owed, and whether the next message of it may go now:
 /// `owed(replica_id, bytes, since, next, ahead, fits, reachable)`, `$1` the
-/// bytes a replica may leave unconfirmed. A message larger than that —
-/// written before the limits were lowered — goes alone.
-const OWED: &str = "owed AS (SELECT o.*, n.sequence AS next, coalesce(a.bytes, 0) AS ahead, \
+/// bytes a replica may leave unconfirmed, `since` when it began to wait: for
+/// what it is owed now, or for what a snapshot replaced meanwhile. A message
+/// larger than that — written before the limits were lowered — goes alone.
+const OWED: &str = "owed AS (SELECT o.replica_id, o.bytes, \
+            least(o.since, (SELECT waiting_since FROM sync.chains c WHERE c.replica_id = o.replica_id)) AS since, \
+            n.sequence AS next, coalesce(a.bytes, 0) AS ahead, \
             coalesce(a.bytes, 0) = 0 OR a.bytes + n.size <= $1 AS fits, \
             coalesce(r.retry_after <= now(), true) AS reachable, coalesce(r.audience, '') AS audience \
        FROM (SELECT replica_id, sum(size)::int8 AS bytes, min(written_at) AS since \
@@ -143,11 +159,15 @@ pub(crate) async fn due(conn: &mut Conn, turns: &Turns) -> Result<Vec<Due>, Erro
     )
     .execute(&mut *conn)
     .await?;
+    // Lapsed: what `sync.sent` still has is unconfirmed. A replica with
+    // nothing there waits on the relay, not the relay on it.
     sqlx::query(
         "UPDATE sync.turns t SET taken_at = NULL, lapsed_at = now() FROM sync.replicas r \
           WHERE r.replica_id = t.replica_id AND t.taken_at IS NOT NULL \
             AND (r.retry_after > now() \
-                 OR greatest(t.taken_at, r.applied_at) < now() - make_interval(secs => $1))",
+                 OR (greatest(t.taken_at, r.applied_at, r.last_sent_at) \
+                       < now() - make_interval(secs => $1) \
+                     AND EXISTS (SELECT 1 FROM sync.sent s WHERE s.replica_id = t.replica_id)))",
     )
     .bind(turns.lapse_after.as_secs_f64())
     .execute(&mut *conn)

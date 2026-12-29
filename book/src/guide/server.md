@@ -144,9 +144,10 @@ messages until they take them — a broker's stream, say — holds a copy for ea
 > **What happens:** a replica owed more than `small` bytes waits for its turn,
 > those that waited longest first. While it is its turn, it is sent no more
 > than `unconfirmed_bytes` ahead of what it confirms; its turn is over once
-> it confirms everything it was owed when the turn came. One that confirms
-> nothing for `lapse_after`, or that a send fails to, loses its turn to the
-> next and waits for another, so a replica that is away holds up no other.
+> it confirms everything it was owed when the turn came. One that leaves what
+> it was sent unconfirmed for `lapse_after`, or that a send fails to, loses its
+> turn to the next and waits for another, so a replica that is away holds up
+> no other.
 
 What was sent to a replica that went away stays with the transport, up to
 `unconfirmed_bytes` for each such replica — and what it was sent before it
@@ -156,6 +157,13 @@ pass after it confirms, so `unconfirmed_bytes` over the time a pass and a
 confirmation take is as fast as one is sent to. The server refuses to start
 with `unconfirmed_bytes` under what one message may take, or not under
 `outbox_bytes`.
+
+A replica that waits keeps its messages in its outbox, and what changes
+meanwhile joins them. Past `outbox_messages` or `outbox_bytes` they are dropped
+and the replica is provisioned again, with an alarm that says it waited its
+turn; it keeps its place among those that wait. A snapshot is the most it can
+be sent, so size both bounds for what changes in the time the last replica of
+the fleet waits, with room to spare, or give more turns at once.
 
 `Engine::counts` tells a replica that waits its turn from one being sent its
 rows ([Progress and health](progress.md#one-table-over-the-whole-fleet)).

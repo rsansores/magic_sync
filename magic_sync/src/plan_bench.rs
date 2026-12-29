@@ -521,7 +521,7 @@ async fn bench_the_counts_of_a_table_of_30k_rows_over_200_units(pool: crate::DbP
            FROM sync.chains c CROSS JOIN sync.epoch e
          ON CONFLICT (replica_id) DO UPDATE SET applied_epoch = EXCLUDED.applied_epoch,
            applied_sequence = EXCLUDED.applied_sequence, applied_at = now()";
-    for round in ["waiting", "half sent", "settled", "summed up"] {
+    for round in ["waiting", "half sent", "settled", "summed up", "set aside"] {
         match round {
             "waiting" => {}
             "half sent" => {
@@ -550,6 +550,16 @@ async fn bench_the_counts_of_a_table_of_30k_rows_over_200_units(pool: crate::DbP
                     .await
                     .expect("applied");
             }
+            "set aside" => {
+                sqlx::query(
+                    "INSERT INTO sync.quarantine (replica_id, relation, row_key, cause, reason)
+                     SELECT replica_id, relation, row_key, 'server', 'cannot be encoded' FROM sync.held
+                      WHERE relation = 't_customers'",
+                )
+                .execute(&mut *conn)
+                .await
+                .expect("set aside");
+            }
             _ => {
                 let started = Instant::now();
                 let summed = crate::relay::sum_up(&mut conn).await.expect("summed up");
@@ -573,7 +583,11 @@ async fn bench_the_counts_of_a_table_of_30k_rows_over_200_units(pool: crate::DbP
             of(Delivery::Waiting)
         );
         assert!(counts.replicas.iter().all(|c| c.should == 30_000));
-        assert!(took < Duration::from_millis(500), "{round}: {took:?}");
+        // Every row set aside is counted one by one.
+        assert!(
+            round == "set aside" || took < Duration::from_millis(500),
+            "{round}: {took:?}"
+        );
     }
 }
 

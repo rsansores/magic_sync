@@ -16,7 +16,8 @@ contract 2 (unchanged: types added, and two counts of `progress` corrected).
   table is: over 200 replicas holding 30,000 rows each, 242 ms at worst —
   every row planned and none sent — and 150 to 170 ms otherwise
   (`bench_the_counts_of_a_table_of_30k_rows_over_200_units`, an unoptimized
-  build on a 32-core workstation). Planning costs what it did: a million rows
+  build on a 32-core workstation). Only rows set aside are counted one by one:
+  with all 6 million of them set aside it took 9.3 s. Planning costs what it did: a million rows
   recorded for 100 replicas take 20 s with the counts and without them.
   API: `Engine::counts`, `status::{Counts, TableCounts, Delivery}` (server).
 - **Sending in turns.** With `Settings::turns`, the relay sends to a few
@@ -24,8 +25,10 @@ contract 2 (unchanged: types added, and two counts of `progress` corrected).
   confirmed for each: a large table given to many replicas no longer fills
   whatever holds their messages until they take them. The others wait for a
   turn, first come first served; a turn is over once the replica confirms
-  what it covered, and one that confirms nothing for `Turns::lapse_after`, or
-  that cannot be reached, loses it to the next. `Turns::small` lets a small
+  what it covered, and one that leaves what it was sent unconfirmed for
+  `Turns::lapse_after`, or that cannot be reached, loses it to the next. One
+  whose outbox outgrows its bound while it waits is provisioned again, as one
+  that is away is, and keeps its place. `Turns::small` lets a small
   change past the queue. `None`, the default, sends as before.
   API: `run::server::{Settings::turns, Turns}` (server).
 - **A removal is pending until it is confirmed.** `progress` counted a row in

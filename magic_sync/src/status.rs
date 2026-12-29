@@ -281,14 +281,15 @@ pub struct TableCounts {
 pub enum Delivery {
     /// It confirmed everything planned for it.
     Settled,
-    /// It is owed rows, and none of what waits for it has been sent: its
-    /// turn has not come.
+    /// It is owed rows, and none of what waits for it has been sent yet: on
+    /// a server that sends in turns, its turn has not come.
     Waiting,
     /// It is being sent what it is owed, or was sent all of it and has not
     /// confirmed it.
     Sending,
-    /// Its turn came and it stopped confirming, or could not be reached: it
-    /// is sent the rest when its turn comes again.
+    /// It is owed rows, and sending to it fails, or it stopped confirming
+    /// and lost its turn: it is sent the rest when it is tried again, or its
+    /// turn comes again.
     Stalled,
 }
 
@@ -2140,7 +2141,8 @@ impl Engine {
     /// has yet to let go of, and whether it is being sent it or waits its
     /// turn. Read from counts the engine keeps as it plans and as replicas
     /// confirm, so it costs the same however many rows the table has: ask it
-    /// for a whole fleet. [`Engine::progress`] counts the rows themselves,
+    /// for a whole fleet. Only the rows set aside, normally few, are counted
+    /// one by one. [`Engine::progress`] counts the rows themselves,
     /// against the rules as they are now.
     ///
     /// # Errors
@@ -2196,6 +2198,7 @@ impl Engine {
                     audience: planner.name.to_owned(),
                     delivery: match (owed, c.turn) {
                         (false, _) => Delivery::Settled,
+                        (true, _) if c.failing => Delivery::Stalled,
                         (true, Some(false)) => Delivery::Stalled,
                         (true, None) if c.unsent => Delivery::Waiting,
                         (true, _) => Delivery::Sending,
@@ -3178,42 +3181,40 @@ impl Planner {
         i: usize,
         replicas: &[Uuid],
     ) -> Result<HashMap<Uuid, (i64, i64)>, Error> {
-        let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(&format!(
-            "SELECT q.replica_id, q.row_key, NOT EXISTS (SELECT 1 FROM sync.held h \
-                      WHERE h.replica_id = q.replica_id AND h.relation = q.relation \
-                        AND h.row_key = q.row_key AND NOT {REFUSED}) \
-               FROM sync.quarantine q WHERE q.relation = $1 AND q.replica_id = ANY($2)"
+        let names: Vec<&str> = self.plans[i].key.iter().map(|c| c.name).collect();
+        let lacking = "(SELECT array_agg(DISTINCT row_key) FROM q WHERE lacking)";
+        let among = crate::plan::key_in("t", &names, &self.plans[i].key, lacking);
+        let wanted = self.wanted_among(
+            i,
+            &format!("{among} AND s.id = ANY($2)"),
+            &self.listed_sql(),
+        );
+        let (should, join) = match wanted {
+            Some(wanted) => (
+                "q.lacking AND w.key IS NOT NULL",
+                format!(
+                    "LEFT JOIN ({wanted}) w ON w.replica_id = q.replica_id AND w.key = q.row_key"
+                ),
+            ),
+            None => ("q.lacking", String::new()),
+        };
+        let rows: Vec<(Uuid, i64, i64)> = sqlx::query_as(&format!(
+            "WITH q AS MATERIALIZED (SELECT q.replica_id, q.row_key, h.replica_id IS NULL AS lacking \
+               FROM sync.quarantine q LEFT JOIN sync.held h \
+                 ON h.replica_id = q.replica_id AND h.relation = q.relation \
+                AND h.row_key = q.row_key AND NOT {REFUSED} \
+              WHERE q.relation = $1 AND q.replica_id = ANY($2)) \
+             SELECT q.replica_id, count(*), count(*) FILTER (WHERE {should}) \
+               FROM q {join} GROUP BY 1"
         ))
         .bind(self.plans[i].table)
         .bind(replicas)
         .fetch_all(&mut *conn)
         .await?;
-        let mut keys: Vec<String> = rows
-            .iter()
-            .filter(|(_, _, lacking)| *lacking)
-            .map(|(_, key, _)| key.clone())
-            .collect();
-        keys.sort_unstable();
-        keys.dedup();
-        let wanted: Option<BTreeSet<(Uuid, String)>> = match self.wanted_sql(i, "true") {
-            Some(_) if !keys.is_empty() => Some(
-                self.wanted(conn, i, Some(&keys), Some(replicas))
-                    .await?
-                    .into_iter()
-                    .collect(),
-            ),
-            _ => None,
-        };
-        let mut out: HashMap<Uuid, (i64, i64)> = HashMap::new();
-        for (replica, key, lacking) in rows {
-            let counts = out.entry(replica).or_default();
-            counts.0 += 1;
-            let should = wanted
-                .as_ref()
-                .is_none_or(|wanted| wanted.contains(&(replica, key)));
-            counts.1 += i64::from(lacking && should);
-        }
-        Ok(out)
+        Ok(rows
+            .into_iter()
+            .map(|(replica, aside, lacking)| (replica, (aside, lacking)))
+            .collect())
     }
 }
 
@@ -3231,6 +3232,8 @@ struct Counted {
     referenced_sending: i64,
     referenced_queued: i64,
     to_remove: i64,
+    /// Whether the last send to it failed.
+    failing: bool,
     /// Whether it is its turn; `None` when it was given none.
     turn: Option<bool>,
     /// Whether messages wait for it, and none sent it is unconfirmed.
@@ -3241,7 +3244,7 @@ struct Counted {
 /// replicas `$1`.
 fn counts_sql() -> String {
     format!(
-        "SELECT s.id AS replica, \
+        "SELECT s.id AS replica, coalesce(r.failures > 0, false) AS failing, \
                 CASE WHEN t.replica_id IS NOT NULL THEN t.taken_at IS NOT NULL END AS turn, \
                 c.*, \
                 o.first IS NOT NULL \

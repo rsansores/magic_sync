@@ -121,8 +121,11 @@ pub struct Settings {
     /// Notes planned per pass.
     pub batch: NonZeroU32,
     /// Messages a replica's outbox may hold — written for it and not yet
-    /// taken by the transport, while it cannot be reached — before they are
-    /// dropped and it is provisioned again instead, which is an alarm.
+    /// taken by the transport, while it cannot be reached or waits for its
+    /// turn ([`Settings::turns`]) — before they are dropped and it is
+    /// provisioned again instead, which is an alarm. A server that sends in
+    /// turns needs room for what changes while a replica waits for all those
+    /// before it.
     pub outbox_messages: NonZeroU32,
     /// Bytes its outbox may hold, likewise.
     pub outbox_bytes: NonZeroU64,
@@ -1157,6 +1160,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
             .bind(ours)
             .execute(&mut *tx)
             .await?;
+        crate::turns::start(&mut tx).await?;
         tx.commit().await?;
         Ok(true)
     }

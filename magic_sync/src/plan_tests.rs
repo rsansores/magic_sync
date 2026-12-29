@@ -682,6 +682,8 @@ struct World {
     batch: i64,
     /// How it sends in turns, if it does.
     turns: Option<crate::turns::Turns>,
+    /// Rounds taken: every third sums up what is counted.
+    rounds: usize,
     /// A writer whose transaction spans passes, and how many more it spans.
     writer: Option<(sqlx::Transaction<'static, crate::Db>, usize)>,
 }
@@ -761,6 +763,7 @@ async fn world(pool: crate::DbPool) -> World {
         lost: 0,
         batch: 100,
         turns: None,
+        rounds: 0,
         writer: None,
     }
 }
@@ -969,6 +972,12 @@ impl World {
                 self.last_steps()
             );
         }
+        self.rounds += 1;
+        if self.rounds % 3 == 0 {
+            crate::relay::sum_up(&mut self.conn)
+                .await
+                .expect("summed up");
+        }
         self.assert_tallied().await;
         let mut moved = outcome.done + sent > 0;
         let targets: Vec<Uuid> = self.wire.queues.lock().unwrap().keys().copied().collect();
@@ -1100,6 +1109,7 @@ impl World {
                 for replica in replicas {
                     self.assert_recorded(replica).await;
                 }
+                self.assert_told_apart().await;
                 return;
             }
         }
@@ -1212,10 +1222,13 @@ impl World {
         }
     }
 
-    /// What the engine keeps counted is what it records, message by message.
+    /// What the engine keeps counted is what it records, message by message,
+    /// those confirmed taken together: they are summed up now and then.
     async fn assert_tallied(&mut self) {
         let off: Vec<(Uuid, String, i64)> = sqlx::query_as(&format!(
-            "SELECT replica_id, relation, sequence FROM ( \
+            "SELECT t.replica_id, t.relation, \
+                    CASE WHEN r.applied_epoch = e.epoch AND t.sequence <= r.applied_sequence \
+                         THEN 0 ELSE t.sequence END FROM ( \
                  SELECT replica_id, relation, sequence, held, referenced, gone FROM sync.tally \
                  UNION ALL \
                  SELECT replica_id, relation, sequence, CASE WHEN referenced THEN 0 ELSE -1 END, \
@@ -1223,6 +1236,7 @@ impl World {
                    FROM sync.held h WHERE NOT {} \
                  UNION ALL \
                  SELECT replica_id, relation, sequence, 0, 0, -1 FROM sync.gone) t \
+              CROSS JOIN sync.epoch e LEFT JOIN sync.replicas r ON r.replica_id = t.replica_id \
               GROUP BY 1, 2, 3 HAVING sum(held) <> 0 OR sum(referenced) <> 0 OR sum(gone) <> 0",
             crate::plan::REFUSED
         ))
@@ -1234,6 +1248,33 @@ impl World {
             "counted other than recorded: {off:?}; last steps: {:#?}",
             self.last_steps()
         );
+    }
+
+    /// No row is marked held only through a reference that a rule sends.
+    async fn assert_told_apart(&mut self) {
+        for planner in &self.engine.audiences {
+            for (i, plan) in planner.plans.iter().enumerate() {
+                let Some(wanted) = planner.wanted_sql(i, "true") else {
+                    continue;
+                };
+                let wrong: Vec<(Uuid, String)> = sqlx::query_as(&format!(
+                    "SELECT h.replica_id, h.row_key FROM sync.held h JOIN ({wanted}) w \
+                         ON w.replica_id = h.replica_id AND w.key = h.row_key \
+                      WHERE h.relation = $1 AND h.referenced"
+                ))
+                .bind(plan.table)
+                .fetch_all(&mut *self.conn)
+                .await
+                .expect("rows marked");
+                assert!(
+                    wrong.is_empty(),
+                    "{}: marked held only through a reference, and sent by a rule: {wrong:?}; \
+                     last steps: {:#?}",
+                    plan.table,
+                    self.last_steps()
+                );
+            }
+        }
     }
 
     fn last_steps(&self) -> &[String] {
@@ -2766,7 +2807,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0x3bc9_ad49_0af0_8d39,
         0xbed5_0113_14b9_13f7,
         0xaad2_501d_ef9b_bc92,
-        0x0b00_1236_9d59_e4ad,
+        0x8989_6032_40fb_8434,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {

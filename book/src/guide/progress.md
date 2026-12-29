@@ -130,7 +130,8 @@ each of them stands with it:
 > **What happens:** the engine keeps these counts as it records what it sends
 > and as replicas confirm, so reading them costs the same however many rows
 > the table has: a quarter of a second at worst for 200 replicas holding
-> 30,000 rows of it each. They are of what the engine planned: a change it has
+> 30,000 rows of it each. Only the rows set aside, normally few, are counted
+> one by one. They are of what the engine planned: a change it has
 > not planned yet is in `pending`, and in no other number until the next pass.
 
 | Figure | Meaning |
@@ -145,10 +146,11 @@ each of them stands with it:
 | `pending` | changes not planned yet that may change these figures |
 
 `delivery` says how what it is owed is getting there: `Settled`, it confirmed
-everything planned; `Waiting`, none of what waits for it has been sent, its
-turn has not come; `Sending`, it is being sent it, or was sent all of it and has
-not confirmed it; `Stalled`, its turn came and it stopped confirming. Turns are
-the relay's, when it [sends in turns](server.md#sending-in-turns).
+everything planned; `Waiting`, none of what waits for it has been sent yet, and
+on a relay that [sends in turns](server.md#sending-in-turns) its turn has not
+come; `Sending`, it is being sent it, or was sent all of it and has not
+confirmed it; `Stalled`, sending to it fails, or it stopped confirming and lost
+its turn.
 
 Where is one row?
 

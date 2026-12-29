@@ -180,7 +180,8 @@ the new build plans once, for each audience, the rows held of the tables other
 rows point at, to mark those: it sends nothing for it, and until it is done
 such a row still reads as one the replica should not hold.
 
-It adds the size of each message waiting (`sync.outbox.size`), and two tables
+It adds the size of each message waiting (`sync.outbox.size`), since when a
+replica waits for its turn (`sync.chains.waiting_since`), and two tables
 only a relay that [sends in turns](server.md#sending-in-turns) writes to:
 `sync.sent` and `sync.turns`.
 
