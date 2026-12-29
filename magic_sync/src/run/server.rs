@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 pub use crate::filing::Filed;
 pub use crate::relay::Transport;
+pub use crate::turns::Turns;
 pub use crate::wish::{WishOf, Wished};
 
 /// What the host knows about the replicas that send something up.
@@ -120,8 +121,12 @@ pub struct Settings {
     /// Notes planned per pass.
     pub batch: NonZeroU32,
     /// Messages a replica's outbox may hold — written for it and not yet
-    /// taken by the transport, while it cannot be reached — before they are
-    /// dropped and it is provisioned again instead, which is an alarm.
+    /// taken by the transport, while it cannot be reached or, on a server
+    /// that sends in turns ([`Settings::turns`]), waits for its turn, has it
+    /// or stopped confirming — before they are dropped and it is provisioned
+    /// again instead, which is an alarm that says which. A server that sends
+    /// in turns needs room for what changes while a replica waits for all
+    /// those before it, and is then sent to.
     pub outbox_messages: NonZeroU32,
     /// Bytes its outbox may hold, likewise.
     pub outbox_bytes: NonZeroU64,
@@ -143,6 +148,12 @@ pub struct Settings {
     /// Replicas sent to at once, each its messages in order: so many sends
     /// wait on the transport side by side.
     pub concurrency: NonZeroU32,
+    /// How it sends in turns: a few replicas at a time, a bounded number of
+    /// bytes ahead of what each confirms, so that a large table given to
+    /// many replicas does not fill what holds their messages until they are
+    /// taken. `None`, the default: every replica is sent all it is owed at
+    /// once.
+    pub turns: Option<Turns>,
     /// How long a replica a send failed to waits before it is tried again.
     pub replica_backoff: Backoff,
     /// How long a replica may leave a message unconfirmed, with nothing sent
@@ -229,6 +240,7 @@ impl Default for Settings {
             backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(60)),
             send_timeout: Duration::from_secs(30),
             concurrency: NonZeroU32::new(16).expect("not zero"),
+            turns: None,
             replica_backoff: Backoff::new(Duration::from_secs(2), Duration::from_secs(15 * 60)),
             unconfirmed_after: Duration::from_secs(60 * 60),
             standby: Duration::from_secs(30),
@@ -271,6 +283,27 @@ impl Settings {
             return Err(Error::Misuse(format!(
                 "`{what}` is zero: the server would spin, or give up on what it waits for at once"
             )));
+        }
+        if let Some(turns) = &self.turns {
+            let bytes = turns.unconfirmed_bytes.get();
+            if turns.lapse_after.is_zero() {
+                return Err(Error::Misuse(
+                    "`turns.lapse_after` is zero: no replica would keep its turn".to_owned(),
+                ));
+            }
+            if usize::try_from(bytes).is_ok_and(|bytes| bytes < self.limits.bytes()) {
+                return Err(Error::Misuse(format!(
+                    "`turns.unconfirmed_bytes` is {bytes}: less than one message may take ({})",
+                    self.limits.bytes()
+                )));
+            }
+            if bytes >= self.outbox_bytes.get() {
+                return Err(Error::Misuse(format!(
+                    "`turns.unconfirmed_bytes` is {bytes}: as much as an outbox may hold ({}), \
+                     past which its replica is provisioned again",
+                    self.outbox_bytes
+                )));
+            }
         }
         // PostgreSQL bounds a statement by milliseconds in an `int`.
         if self.compare_timeout > Duration::from_millis(u64::from(i32::MAX.unsigned_abs())) {
@@ -762,6 +795,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
             concurrency: usize::try_from(self.settings.concurrency.get()).unwrap_or(usize::MAX),
             buffered: relay::BUFFERED,
             refresh_batch: i64::from(self.settings.refresh_batch.get()),
+            turns: self.settings.turns,
         }
     }
 
@@ -1127,6 +1161,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
             .bind(ours)
             .execute(&mut *tx)
             .await?;
+        crate::turns::start(&mut tx).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -1270,6 +1305,21 @@ impl<S: Senders, T: Transport> Server<S, T> {
         let swept = async { crate::relay::sweep_bodies(&mut *self.begin().await?).await }.await;
         if let Err(e) = swept {
             tracing::warn!("sync: sweeping the outbox's bodies failed: {e}");
+        }
+        let summed = async {
+            let mut tx = begin(
+                &self.pool,
+                "BEGIN ISOLATION LEVEL READ COMMITTED",
+                self.settings.role.as_deref(),
+            )
+            .await?;
+            relay::sum_up(&mut tx).await?;
+            tx.commit().await?;
+            Ok::<_, Error>(())
+        }
+        .await;
+        if let Err(e) = summed {
+            tracing::warn!("sync: summing up what replicas hold failed: {e}");
         }
         match pruned {
             Ok(0) => {}

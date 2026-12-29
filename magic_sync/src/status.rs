@@ -181,7 +181,7 @@ pub struct ReplicaProgress {
 /// applying. `holds - outdated` of `should` is how far along it is; the
 /// numbers never count a row as held that the replica has not confirmed.
 /// Every row the engine sent it is in exactly one of `holds`, `in_flight`
-/// and `to_remove`.
+/// and `to_remove`, until it confirms having let go of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -189,7 +189,8 @@ pub struct ReplicaProgress {
 pub struct TableProgress {
     /// The table.
     pub table: String,
-    /// Rows its rules say it should hold. For a table that only travels with
+    /// Rows its rules say it should hold, and those it holds because another
+    /// row it holds points at them. For a table that only travels with
     /// others, what the engine decided to send it.
     pub should: i64,
     /// Rows it should hold and has confirmed it holds.
@@ -198,7 +199,8 @@ pub struct TableProgress {
     pub outdated: i64,
     /// Rows it should hold, sent and not confirmed yet.
     pub in_flight: i64,
-    /// Rows it was sent and should no longer hold: on their way out.
+    /// Rows it was sent and should no longer hold: on their way out, until
+    /// it confirms it let go of them.
     pub to_remove: i64,
     /// Rows set aside for it until a fix.
     pub quarantined: i64,
@@ -210,6 +212,85 @@ impl TableProgress {
     pub fn up_to_date(&self) -> i64 {
         self.holds - self.outdated
     }
+}
+
+/// [`Engine::counts`]: how much of one table each replica of a scope holds
+/// and is owed.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(
+    feature = "utoipa",
+    schema(description = "How much of one table each replica of a scope holds and is owed.")
+)]
+#[non_exhaustive]
+pub struct Counts {
+    /// The contract this answer serializes as: `CONTRACT`.
+    pub contract: u32,
+    /// The table.
+    pub table: String,
+    /// Each replica of the scope whose audience holds the table.
+    pub replicas: Vec<TableCounts>,
+}
+
+/// How much of one table one replica holds and is owed, as the engine last
+/// planned it: a change it has not planned yet is in `pending` and in no
+/// other number. A row refused is in `quarantined` alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[non_exhaustive]
+pub struct TableCounts {
+    /// The replica.
+    pub replica: Uuid,
+    /// The audience it is of.
+    pub audience: String,
+    /// How what it is owed of the table is being delivered.
+    pub delivery: Delivery,
+    /// Rows its rules say it should hold: those of `holds`, `sending` and
+    /// `queued`, and those set aside that it should. For a table that only
+    /// travels with others, what the engine decided to send it.
+    pub should: i64,
+    /// Rows it should hold and has confirmed it holds, of whatever version.
+    pub holds: i64,
+    /// Rows it should hold, sent — or sent again, changed — and not
+    /// confirmed yet.
+    pub sending: i64,
+    /// Rows it should hold whose message has not been sent yet.
+    pub queued: i64,
+    /// Rows its rules do not send it, held because another row it holds
+    /// points at them: in none of the other numbers. None for a table that
+    /// only travels with others.
+    pub referenced: i64,
+    /// Rows it was sent and should no longer hold, until it confirms it let
+    /// go of them.
+    pub to_remove: i64,
+    /// Rows set aside for it until a fix.
+    pub quarantined: i64,
+    /// Changes not planned yet that may change these numbers, those that
+    /// wait for a fix included.
+    pub pending: i64,
+}
+
+/// How what a replica is owed of a table is being delivered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Delivery {
+    /// It confirmed everything planned for it.
+    Settled,
+    /// It is owed rows, and none of what waits for it has been sent yet: on
+    /// a server that sends in turns, its turn has not come.
+    Waiting,
+    /// It is being sent what it is owed, or was sent all of it and has not
+    /// confirmed it.
+    Sending,
+    /// It is owed rows, and sending to it fails, or it stopped confirming
+    /// and lost its turn: it is sent the rest when it is tried again, or its
+    /// turn comes again.
+    Stalled,
 }
 
 /// [`Engine::row_progress`]: where one row stands on each replica of a scope
@@ -260,7 +341,8 @@ pub enum RowState {
     OnItsWay,
     /// It should hold the row and does not yet.
     Missing,
-    /// It was sent the row and should no longer hold it.
+    /// It was sent the row and should no longer hold it, and has not
+    /// confirmed that it let go of it.
     Leaving,
     /// Set aside for it until a fix.
     Quarantined,
@@ -2055,6 +2137,92 @@ impl Engine {
         })
     }
 
+    /// How much of `table` each replica of `scope` holds, has on its way and
+    /// has yet to let go of, and whether it is being sent it or waits its
+    /// turn. Read from counts the engine keeps as it plans and as replicas
+    /// confirm, so it costs the same however many rows the table has: ask it
+    /// for a whole fleet. Only the rows set aside, normally few, are counted
+    /// one by one. [`Engine::progress`] counts the rows themselves,
+    /// against the rules as they are now.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::progress`], and besides: [`Error::Misuse`] when no
+    /// audience holds `table`.
+    pub async fn counts(
+        &self,
+        conn: &mut Conn,
+        scope: Scope<'_>,
+        table: &str,
+    ) -> Result<Counts, Error> {
+        if self.audiences.iter().all(|p| p.index(table).is_none()) {
+            return Err(Error::Misuse(format!("`{table}` is not mirrored")));
+        }
+        let mut tx = snapshot(conn).await?;
+        let scoped = self.scoped(&mut tx, scope).await?;
+        let notes = self.notes(&mut tx, &scoped).await?;
+        let partition_of: HashMap<Uuid, Option<Uuid>> = scoped.replicas.iter().copied().collect();
+        let mut replicas = Vec::new();
+        for &a in &scoped.audiences {
+            let planner = &self.audiences[a];
+            let ids = scoped.ids_of(a);
+            let Some(i) = planner.index(table).filter(|_| !ids.is_empty()) else {
+                continue;
+            };
+            let ruled = planner.wanted_sql(i, "true").is_some();
+            let folded = Folded::of(
+                notes.iter().filter(|n| {
+                    n.table.as_deref().is_none_or(|t| planner.concerns(i, t)) || self.nobodys(n)
+                }),
+                &partition_of,
+            );
+            let mut set_aside = planner.set_aside(&mut tx, i, &ids).await?;
+            let counted: Vec<Counted> = sqlx::query_as(&counts_sql())
+                .bind(&ids)
+                .bind(table)
+                .fetch_all(&mut *tx)
+                .await?;
+            for c in counted {
+                let (quarantined, lacking) = set_aside.remove(&c.replica).unwrap_or_default();
+                let referenced = c.referenced_held + c.referenced_sending + c.referenced_queued;
+                let of = |sent: i64, pointed: i64| if ruled { sent } else { sent + pointed };
+                let holds = of(c.held, c.referenced_held);
+                let sending = of(c.sending, c.referenced_sending);
+                let queued = of(c.queued, c.referenced_queued);
+                let owed = sending + queued + c.to_remove > 0
+                    || c.referenced_sending + c.referenced_queued > 0;
+                let notes =
+                    folded.count(c.replica, partition_of.get(&c.replica).copied().flatten());
+                replicas.push(TableCounts {
+                    replica: c.replica,
+                    audience: planner.name.to_owned(),
+                    delivery: match (owed, c.turn) {
+                        (false, _) => Delivery::Settled,
+                        (true, _) if c.failing => Delivery::Stalled,
+                        (true, Some(false)) => Delivery::Stalled,
+                        (true, None) if c.unsent => Delivery::Waiting,
+                        (true, _) => Delivery::Sending,
+                    },
+                    should: holds + sending + queued + lacking,
+                    holds,
+                    sending,
+                    queued,
+                    referenced: if ruled { referenced } else { 0 },
+                    to_remove: c.to_remove,
+                    quarantined,
+                    pending: notes.pending + notes.parked,
+                });
+            }
+        }
+        tx.commit().await?;
+        replicas.sort_by_key(|r| r.replica);
+        Ok(Counts {
+            contract: CONTRACT,
+            table: table.to_owned(),
+            replicas,
+        })
+    }
+
     /// Where one row stands on every replica of `scope` that holds it,
     /// should, or is owed it — the replicas of every audience that holds
     /// its table. `key` is the row's key as text, in the form
@@ -2099,8 +2267,8 @@ impl Engine {
                 .map(|(r, _)| r)
                 .collect();
             let ruled = planner.wanted_sql(i, "true").is_some();
-            let held: Vec<(Uuid, bool, bool)> = sqlx::query_as(&format!(
-                "SELECT h.replica_id, {CONFIRMED}, {} \
+            let held: Vec<(Uuid, bool, bool, bool)> = sqlx::query_as(&format!(
+                "SELECT h.replica_id, {CONFIRMED}, {}, h.referenced \
                    FROM sync.held h CROSS JOIN sync.epoch e \
                    LEFT JOIN sync.replicas r ON r.replica_id = h.replica_id {PENDING} \
                   WHERE h.relation = $1 AND h.row_key = $2 AND h.replica_id = ANY($3)",
@@ -2111,21 +2279,31 @@ impl Engine {
             .bind(&ids)
             .fetch_all(&mut *tx)
             .await?;
-            let quarantined: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT replica_id FROM sync.quarantine \
-                  WHERE relation = $1 AND row_key = $2 AND replica_id = ANY($3)",
-            )
-            .bind(table)
-            .bind(key)
-            .bind(&ids)
-            .fetch_all(&mut *tx)
-            .await?;
-            let mut out: BTreeMap<Uuid, RowState> = wanted
-                .iter()
-                .map(|replica| (*replica, RowState::Missing))
+            let [leaving, quarantined] = ["sync.gone", "sync.quarantine"].map(|from| {
+                format!(
+                    "SELECT replica_id FROM {from} \
+                      WHERE relation = $1 AND row_key = $2 AND replica_id = ANY($3)"
+                )
+            });
+            let leaving: Vec<Uuid> = sqlx::query_scalar(&leaving)
+                .bind(table)
+                .bind(key)
+                .bind(&ids)
+                .fetch_all(&mut *tx)
+                .await?;
+            let quarantined: Vec<Uuid> = sqlx::query_scalar(&quarantined)
+                .bind(table)
+                .bind(key)
+                .bind(&ids)
+                .fetch_all(&mut *tx)
+                .await?;
+            let mut out: BTreeMap<Uuid, RowState> = leaving
+                .into_iter()
+                .map(|replica| (replica, RowState::Leaving))
+                .chain(wanted.iter().map(|replica| (*replica, RowState::Missing)))
                 .collect();
-            for (replica, confirmed, outdated) in held {
-                let state = if ruled && !wanted.contains(&replica) {
+            for (replica, confirmed, outdated, referenced) in held {
+                let state = if ruled && !referenced && !wanted.contains(&replica) {
                     RowState::Leaving
                 } else if !confirmed {
                     RowState::OnItsWay
@@ -2971,22 +3149,130 @@ impl Planner {
         let sql = format!(
             "WITH w AS (SELECT replica_id, key FROM ({wanted}) x WHERE replica_id = ANY($2)), \
              h AS (SELECT h.replica_id, h.row_key AS key, {CONFIRMED} AS confirmed, \
-                          {} AS outdated \
+                          {} AS outdated, NOT $3 OR h.referenced AS stays, false AS gone \
                      FROM sync.held h CROSS JOIN sync.epoch e \
                      LEFT JOIN sync.replicas r ON r.replica_id = h.replica_id {PENDING} \
-                    WHERE h.relation = $1 AND h.replica_id = ANY($2) AND NOT {REFUSED}) \
-             SELECT coalesce(w.replica_id, h.replica_id), \
-                    count(w.key) + CASE WHEN $3 THEN 0 ELSE count(h.key) END, \
-                    count(*) FILTER (WHERE (NOT $3 OR w.key IS NOT NULL) AND h.confirmed), \
-                    count(*) FILTER (WHERE (NOT $3 OR w.key IS NOT NULL) AND h.confirmed AND h.outdated), \
-                    count(*) FILTER (WHERE (NOT $3 OR w.key IS NOT NULL) AND NOT h.confirmed), \
-                    count(*) FILTER (WHERE $3 AND w.key IS NULL AND h.key IS NOT NULL) \
-               FROM w FULL JOIN h ON w.replica_id = h.replica_id AND w.key = h.key \
-              GROUP BY 1",
+                    WHERE h.relation = $1 AND h.replica_id = ANY($2) AND NOT {REFUSED} \
+                   UNION ALL \
+                   SELECT g.replica_id, g.row_key, false, false, false, true FROM sync.gone g \
+                    WHERE g.relation = $1 AND g.replica_id = ANY($2)), \
+             j AS (SELECT coalesce(w.replica_id, h.replica_id) AS replica_id, h.confirmed, h.outdated, \
+                          coalesce(h.gone, false) AS gone, \
+                          w.key IS NOT NULL OR h.stays AS stays, \
+                          h.key IS NOT NULL AND NOT h.gone AS held \
+                     FROM w FULL JOIN h ON w.replica_id = h.replica_id AND w.key = h.key) \
+             SELECT replica_id, \
+                    count(*) FILTER (WHERE stays), \
+                    count(*) FILTER (WHERE stays AND held AND confirmed), \
+                    count(*) FILTER (WHERE stays AND held AND confirmed AND outdated), \
+                    count(*) FILTER (WHERE stays AND held AND NOT confirmed), \
+                    count(*) FILTER (WHERE gone OR (held AND NOT stays)) \
+               FROM j GROUP BY 1",
             stale("p.noted")
         );
         (sql, ruled)
     }
+
+    /// The rows of the table `i` set aside for each of `replicas`: how many,
+    /// and how many of them it should hold and is not recorded holding.
+    async fn set_aside(
+        &self,
+        conn: &mut Conn,
+        i: usize,
+        replicas: &[Uuid],
+    ) -> Result<HashMap<Uuid, (i64, i64)>, Error> {
+        let names: Vec<&str> = self.plans[i].key.iter().map(|c| c.name).collect();
+        let lacking = "(SELECT array_agg(DISTINCT row_key) FROM q WHERE lacking)";
+        let among = crate::plan::key_in("t", &names, &self.plans[i].key, lacking);
+        let wanted = self.wanted_among(
+            i,
+            &format!("{among} AND s.id = ANY($2)"),
+            &self.listed_sql(),
+        );
+        let (should, join) = match wanted {
+            Some(wanted) => (
+                "q.lacking AND w.key IS NOT NULL",
+                format!(
+                    "LEFT JOIN ({wanted}) w ON w.replica_id = q.replica_id AND w.key = q.row_key"
+                ),
+            ),
+            None => ("q.lacking", String::new()),
+        };
+        let rows: Vec<(Uuid, i64, i64)> = sqlx::query_as(&format!(
+            "WITH q AS MATERIALIZED (SELECT q.replica_id, q.row_key, h.replica_id IS NULL AS lacking \
+               FROM sync.quarantine q LEFT JOIN sync.held h \
+                 ON h.replica_id = q.replica_id AND h.relation = q.relation \
+                AND h.row_key = q.row_key AND NOT {REFUSED} \
+              WHERE q.relation = $1 AND q.replica_id = ANY($2)) \
+             SELECT q.replica_id, count(*), count(*) FILTER (WHERE {should}) \
+               FROM q {join} GROUP BY 1"
+        ))
+        .bind(self.plans[i].table)
+        .bind(replicas)
+        .fetch_all(&mut *conn)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(replica, aside, lacking)| (replica, (aside, lacking)))
+            .collect())
+    }
+}
+
+/// What the engine keeps counted of a table for one replica.
+#[derive(sqlx::FromRow)]
+struct Counted {
+    replica: Uuid,
+    /// Rows a rule sends it, or of a table without rules: confirmed, sent
+    /// and not, and not sent.
+    held: i64,
+    sending: i64,
+    queued: i64,
+    /// Rows held only because another points at them, likewise.
+    referenced_held: i64,
+    referenced_sending: i64,
+    referenced_queued: i64,
+    to_remove: i64,
+    /// Whether the last send to it failed.
+    failing: bool,
+    /// Whether it is its turn; `None` when it was given none.
+    turn: Option<bool>,
+    /// Whether messages wait for it, and none sent it is unconfirmed.
+    unsent: bool,
+}
+
+/// What is kept counted (`sync.tally`) of the table `$2` for each of the
+/// replicas `$1`.
+fn counts_sql() -> String {
+    format!(
+        "SELECT s.id AS replica, coalesce(r.failures > 0, false) AS failing, \
+                CASE WHEN t.replica_id IS NOT NULL THEN t.taken_at IS NOT NULL END AS turn, \
+                c.*, \
+                o.first IS NOT NULL \
+                  AND NOT EXISTS (SELECT 1 FROM sync.held x WHERE x.replica_id = s.id \
+                                     AND x.sequence > a.applied AND x.sequence < o.first) \
+                  AND NOT EXISTS (SELECT 1 FROM sync.gone x WHERE x.replica_id = s.id \
+                                     AND x.sequence > a.applied AND x.sequence < o.first) AS unsent \
+           FROM unnest($1::uuid[]) AS s(id) CROSS JOIN sync.epoch e \
+           LEFT JOIN sync.replicas r ON r.replica_id = s.id \
+           LEFT JOIN sync.turns t ON t.replica_id = s.id \
+          CROSS JOIN LATERAL (SELECT CASE WHEN r.applied_epoch = e.epoch \
+                                     THEN coalesce(r.applied_sequence, 0) ELSE 0 END AS applied) a \
+          CROSS JOIN LATERAL (SELECT min(sequence) AS first FROM sync.outbox \
+                               WHERE replica_id = s.id) o \
+          CROSS JOIN LATERAL ( \
+             SELECT coalesce(sum(h.held) FILTER (WHERE h.confirmed), 0)::int8 AS held, \
+                    coalesce(sum(h.held) FILTER (WHERE NOT h.confirmed AND NOT h.unsent), 0)::int8 AS sending, \
+                    coalesce(sum(h.held) FILTER (WHERE NOT h.confirmed AND h.unsent), 0)::int8 AS queued, \
+                    coalesce(sum(h.referenced) FILTER (WHERE h.confirmed), 0)::int8 AS referenced_held, \
+                    coalesce(sum(h.referenced) FILTER (WHERE NOT h.confirmed AND NOT h.unsent), 0)::int8 \
+                      AS referenced_sending, \
+                    coalesce(sum(h.referenced) FILTER (WHERE NOT h.confirmed AND h.unsent), 0)::int8 \
+                      AS referenced_queued, \
+                    coalesce(sum(h.gone), 0)::int8 AS to_remove \
+               FROM (SELECT h.held, h.referenced, h.gone, {CONFIRMED} AS confirmed, \
+                            coalesce(h.sequence >= o.first, false) AS unsent \
+                       FROM sync.tally h WHERE h.replica_id = s.id AND h.relation = $2) h) c"
+    )
 }
 
 #[cfg(test)]
@@ -3046,6 +3332,9 @@ pub(crate) mod tests {
             (TableProgress::docs(), TableProgress::decl(&cfg)),
             (ReplicaProgress::docs(), ReplicaProgress::decl(&cfg)),
             (Progress::docs(), Progress::decl(&cfg)),
+            (Delivery::docs(), Delivery::decl(&cfg)),
+            (TableCounts::docs(), TableCounts::decl(&cfg)),
+            (Counts::docs(), Counts::decl(&cfg)),
             (RowPlace::docs(), RowPlace::decl(&cfg)),
             (RowProgress::docs(), RowProgress::decl(&cfg)),
             (WishState::docs(), WishState::decl(&cfg)),

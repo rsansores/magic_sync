@@ -130,6 +130,48 @@ without it. Change what you need of the defaults:
 {{#include ../../snippets/src/server.rs:settings}}
 ```
 
+## Sending in turns
+
+A pass writes what every replica is owed at once, and by default sends it at
+once too. When a large table is given to many replicas, whatever holds their
+messages until they take them — a broker's stream, say — holds a copy for each.
+`Settings::turns` bounds it:
+
+```rust,ignore
+{{#include ../../snippets/src/server.rs:turns}}
+```
+
+> **What happens:** a replica owed more than `small` bytes waits for its turn,
+> those that waited longest first. While it is its turn, it is sent no more
+> than `unconfirmed_bytes` ahead of what it confirms; its turn is over once
+> it confirms everything it was owed when the turn came. One that leaves what
+> it was sent unconfirmed for `lapse_after`, or that a send fails to, loses its
+> turn to the next and waits for another, so a replica that is away holds up
+> no other.
+
+What was sent to a replica that went away stays with the transport, up to
+`unconfirmed_bytes` for each such replica. When it is provisioned again — for
+its silence, or because its outbox outgrew its bound — it is sent as many
+anew, and what it was sent before stays there too, until the transport drops
+it. A replica in the middle of its turn is sent more on the relay's next
+pass after it confirms, so `unconfirmed_bytes` over the time a pass and a
+confirmation take is as fast as one is sent to. The server refuses to start
+with `unconfirmed_bytes` under what one message may take, or not under
+`outbox_bytes`.
+
+A replica that waits keeps its messages in its outbox, and what changes
+meanwhile joins them, as it does while it is sent them. Past `outbox_messages`
+or `outbox_bytes` they are dropped and the replica is provisioned again, with
+an alarm that says why they piled up: it waited its turn, it was being sent to,
+it stopped confirming, or it could not be reached. It keeps its place among
+those that wait; one whose turn it was goes behind those that waited when the
+turn came. A snapshot is the most it can be sent, so size both bounds for what
+changes in the time the last replica of the fleet waits and is sent to, with
+room to spare, or give more turns at once.
+
+`Engine::counts` tells a replica that waits its turn from one being sent its
+rows ([Progress and health](progress.md#one-table-over-the-whole-fleet)).
+
 ## What replicas send up
 
 > **You write** a route that hands every message from a replica to the server,

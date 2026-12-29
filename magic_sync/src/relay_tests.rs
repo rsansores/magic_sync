@@ -272,6 +272,7 @@ impl World {
             concurrency: 4,
             buffered: BUFFERED,
             refresh_batch: crate::refresh::BATCH,
+            turns: None,
         }
     }
 
@@ -2741,6 +2742,9 @@ mod wishes;
 #[path = "compare_tests.rs"]
 mod compare;
 
+#[path = "turns_tests.rs"]
+mod turns;
+
 #[path = "lifecycle_tests.rs"]
 mod lifecycle;
 
@@ -3283,8 +3287,15 @@ async fn a_message_taken_is_recorded_sent_as_it_leaves_the_outbox(pool: crate::D
     let epoch = world.epoch().await;
     let mut conn = world.pool.acquire().await.unwrap();
     let shared = tokio::sync::Mutex::new(&mut *conn);
+    let due = Due {
+        replica_id: a,
+        audience: "test".to_owned(),
+        through: i64::MAX,
+        room: None,
+        ahead: 0,
+    };
     let (sent, failed) = relay
-        .send(&shared, &Fake::default(), "test", a, epoch)
+        .send(&shared, &Fake::default(), &due, epoch)
         .await
         .unwrap();
     assert_eq!((sent, failed.is_none()), (1, true));

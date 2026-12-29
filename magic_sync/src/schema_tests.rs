@@ -26,6 +26,7 @@ fn schemas() -> Map<String, Value> {
         add::<Listing>(&mut all);
         add::<States>(&mut all);
         add::<Progress>(&mut all);
+        add::<Counts>(&mut all);
         add::<RowProgress>(&mut all);
         add::<WishListing>(&mut all);
         add::<Loads>(&mut all);

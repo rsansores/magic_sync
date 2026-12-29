@@ -642,6 +642,7 @@ fn relay<'a>(
     engine: &'a Engine,
     codecs: &'a [Codec<()>],
     batch: i64,
+    turns: Option<crate::turns::Turns>,
 ) -> crate::relay::Relay<'a, ()> {
     crate::relay::Relay {
         engine,
@@ -660,6 +661,7 @@ fn relay<'a>(
         concurrency: 4,
         buffered: 1,
         refresh_batch: crate::refresh::BATCH,
+        turns,
     }
 }
 
@@ -678,6 +680,10 @@ struct World {
     lost: i64,
     /// Notes a pass plans.
     batch: i64,
+    /// How it sends in turns, if it does.
+    turns: Option<crate::turns::Turns>,
+    /// Rounds taken: every third sums up what is counted.
+    rounds: usize,
     /// A writer whose transaction spans passes, and how many more it spans.
     writer: Option<(sqlx::Transaction<'static, crate::Db>, usize)>,
 }
@@ -756,6 +762,8 @@ async fn world(pool: crate::DbPool) -> World {
         history: Vec::new(),
         lost: 0,
         batch: 100,
+        turns: None,
+        rounds: 0,
         writer: None,
     }
 }
@@ -812,7 +820,7 @@ impl World {
             .expect("live")
             .into_iter()
             .collect();
-        let relay = relay(&self.engine, &self.codecs, self.batch);
+        let relay = relay(&self.engine, &self.codecs, self.batch, self.turns);
         let mut tx = self
             .conn
             .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
@@ -940,8 +948,9 @@ impl World {
                     "WITH body AS (INSERT INTO sync.bodies (id, bytes) \
                                    SELECT $5, $6 WHERE $5 IS NOT NULL ON CONFLICT DO NOTHING) \
                      INSERT INTO sync.outbox \
-                       (replica_id, sequence, nonce, head, body, tail, snapshot) \
-                     VALUES ($1, $2, $3, $4, $5, $7, $8) ON CONFLICT DO NOTHING",
+                       (replica_id, sequence, nonce, head, body, tail, snapshot, size) \
+                     VALUES ($1, $2, $3, $4, $5, $7, $8, \
+                             length($4) + coalesce(length($6), 0) + length($7)) ON CONFLICT DO NOTHING",
                 )
                 .bind(message.replica_id)
                 .bind(message.sequence)
@@ -963,6 +972,13 @@ impl World {
                 self.last_steps()
             );
         }
+        self.rounds += 1;
+        if self.rounds % 3 == 0 {
+            crate::relay::sum_up(&mut self.conn)
+                .await
+                .expect("summed up");
+        }
+        self.assert_tallied().await;
         let mut moved = outcome.done + sent > 0;
         let targets: Vec<Uuid> = self.wire.queues.lock().unwrap().keys().copied().collect();
         for replica in targets {
@@ -1093,6 +1109,7 @@ impl World {
                 for replica in replicas {
                     self.assert_recorded(replica).await;
                 }
+                self.assert_told_apart().await;
                 return;
             }
         }
@@ -1159,7 +1176,8 @@ impl World {
             .progress(&mut self.conn, crate::status::Scope::Replicas(&[replica]))
             .await
             .expect("progress");
-        for table in progress.replicas.iter().flat_map(|r| &r.tables) {
+        let turn = self.history.len();
+        for (n, table) in progress.replicas.iter().flat_map(|r| &r.tables).enumerate() {
             let took = held.iter().filter(|(t, _)| *t == table.table).count();
             assert_eq!(
                 (table.holds + table.to_remove, table.in_flight),
@@ -1168,6 +1186,94 @@ impl World {
                 table.table,
                 self.last_steps(),
             );
+            // One table in five each time: over a walk, every one.
+            if (n + turn) % 5 != 0 {
+                continue;
+            }
+            let counts = self
+                .engine
+                .counts(
+                    &mut self.conn,
+                    crate::status::Scope::Replicas(&[replica]),
+                    &table.table,
+                )
+                .await
+                .expect("counts");
+            let counts = &counts.replicas[0];
+            assert_eq!(
+                (
+                    counts.holds + counts.referenced,
+                    counts.sending + counts.queued + counts.to_remove,
+                    counts.quarantined,
+                ),
+                (i64::try_from(took).expect("rows"), 0, table.quarantined),
+                "{replica}: {counts:?} counts {} other than it took; last steps: {:#?}",
+                table.table,
+                self.last_steps(),
+            );
+            if counts.pending == 0 {
+                assert_eq!(
+                    (counts.should + counts.referenced, table.to_remove),
+                    (table.should, 0),
+                    "{replica}: {counts:?} and {table:?}; last steps: {:#?}",
+                    self.last_steps(),
+                );
+            }
+        }
+    }
+
+    /// What the engine keeps counted is what it records, message by message,
+    /// those confirmed taken together: they are summed up now and then.
+    async fn assert_tallied(&mut self) {
+        let off: Vec<(Uuid, String, i64)> = sqlx::query_as(&format!(
+            "SELECT t.replica_id, t.relation, \
+                    CASE WHEN r.applied_epoch = e.epoch AND t.sequence <= r.applied_sequence \
+                         THEN 0 ELSE t.sequence END FROM ( \
+                 SELECT replica_id, relation, sequence, held, referenced, gone FROM sync.tally \
+                 UNION ALL \
+                 SELECT replica_id, relation, sequence, CASE WHEN referenced THEN 0 ELSE -1 END, \
+                        CASE WHEN referenced THEN -1 ELSE 0 END, 0 \
+                   FROM sync.held h WHERE NOT {} \
+                 UNION ALL \
+                 SELECT replica_id, relation, sequence, 0, 0, -1 FROM sync.gone) t \
+              CROSS JOIN sync.epoch e LEFT JOIN sync.replicas r ON r.replica_id = t.replica_id \
+              GROUP BY 1, 2, 3 HAVING sum(held) <> 0 OR sum(referenced) <> 0 OR sum(gone) <> 0",
+            crate::plan::REFUSED
+        ))
+        .fetch_all(&mut *self.conn)
+        .await
+        .expect("the tally");
+        assert!(
+            off.is_empty(),
+            "counted other than recorded: {off:?}; last steps: {:#?}",
+            self.last_steps()
+        );
+    }
+
+    /// No row is marked held only through a reference that a rule sends.
+    async fn assert_told_apart(&mut self) {
+        for planner in &self.engine.audiences {
+            for (i, plan) in planner.plans.iter().enumerate() {
+                let Some(wanted) = planner.wanted_sql(i, "true") else {
+                    continue;
+                };
+                let wrong: Vec<(Uuid, String)> = sqlx::query_as(&format!(
+                    "SELECT h.replica_id, h.row_key FROM sync.held h JOIN ({wanted}) w \
+                         ON w.replica_id = h.replica_id AND w.key = h.row_key \
+                      WHERE h.relation = $1 AND h.referenced"
+                ))
+                .bind(plan.table)
+                .fetch_all(&mut *self.conn)
+                .await
+                .expect("rows marked");
+                assert!(
+                    wrong.is_empty(),
+                    "{}: marked held only through a reference, and sent by a rule: {wrong:?}; \
+                     last steps: {:#?}",
+                    plan.table,
+                    self.last_steps()
+                );
+            }
         }
     }
 
@@ -2082,6 +2188,7 @@ async fn every_replica_holds_exactly_what_its_strategies_say(pool: crate::DbPool
         // Every other walk plans in batches that split what was written
         // together.
         world.batch = [100, 3, 1][n % 3];
+        world.turns = turns(n);
         walk_from(&mut world, *seed, None).await;
     }
 }
@@ -2099,6 +2206,7 @@ async fn whatever_fails_on_the_way_every_replica_ends_holding_what_it_should(poo
     let mut world = world(pool).await;
     for (n, seed) in seeds(3).iter().enumerate() {
         world.batch = [100, 5, 2][n % 3];
+        world.turns = turns(n);
         let faults = Faults {
             fail: 20,
             refuse_one_in: 4,
@@ -2111,6 +2219,20 @@ async fn whatever_fails_on_the_way_every_replica_ends_holding_what_it_should(poo
         "the storms were none: {failed} failed, {refused} refused, {} lost",
         world.lost
     );
+}
+
+/// How the relay of the walk `n` sends: every other one in turns, a replica
+/// at a time and little ahead of it — one after the other, a turn that
+/// lapses at once and one that never does.
+fn turns(n: usize) -> Option<crate::turns::Turns> {
+    (n % 2 == 1).then(|| crate::turns::Turns {
+        small: [0, 700][n / 2 % 2],
+        lapse_after: Duration::from_secs([0, 3_600][n / 2 % 2]),
+        ..crate::turns::Turns::new(
+            std::num::NonZeroU32::MIN,
+            std::num::NonZeroU64::new(2_000).expect("not zero"),
+        )
+    })
 }
 
 /// The seeds a walk takes: `count` of [`SEEDS`], or what
@@ -2319,6 +2441,126 @@ async fn a_changed_row_goes_again_to_every_replica_holding_it(pool: crate::DbPoo
         renamed, 2,
         "both live holdings of the partition get the new name"
     );
+}
+
+/// A customer no list of the replica has, held because an order of its own
+/// points at it, is one it holds — not one on its way out — and is counted
+/// apart from those its lists send it, whichever of the two comes first.
+#[sqlx::test(migrations = false)]
+async fn a_row_held_only_through_a_reference_is_told_apart(pool: crate::DbPool) {
+    let mut world = world(pool).await;
+    let partition = world.partitions[0];
+    let replica: Uuid = sqlx::query_scalar(
+        "SELECT id FROM fixture.t_replicas WHERE partition_id = $1 AND live ORDER BY id LIMIT 1",
+    )
+    .bind(partition)
+    .fetch_one(&mut *world.conn)
+    .await
+    .expect("a replica");
+    let [listed, pointed, list] = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    let run = async |world: &mut World, sql: &str| {
+        for statement in sql.split(';') {
+            let sql = statement
+                .replace("$listed", &format!("'{listed}'"))
+                .replace("$pointed", &format!("'{pointed}'"))
+                .replace("$list", &format!("'{list}'"))
+                .replace("$replica", &format!("'{replica}'"))
+                .replace("$partition", &format!("'{partition}'"));
+            sqlx::query(&sql)
+                .execute(&mut *world.conn)
+                .await
+                .expect(&sql);
+        }
+        world.settle().await;
+    };
+    // (should, holds, referenced, to_remove) as counted, (should, holds,
+    // to_remove) of the rows themselves, and where the row pointed at is.
+    let stands = async |world: &mut World| {
+        let scope = [replica];
+        let scope = crate::status::Scope::Replicas(&scope);
+        let counts = world
+            .engine
+            .counts(&mut world.conn, scope, "t_customers")
+            .await
+            .expect("counts");
+        let c = counts.replicas[0].clone();
+        assert_eq!(c.delivery, crate::status::Delivery::Settled);
+        let progress = world
+            .engine
+            .progress(&mut world.conn, scope)
+            .await
+            .expect("progress");
+        let p = progress.replicas[0]
+            .tables
+            .iter()
+            .find(|t| t.table == "t_customers")
+            .expect("the table")
+            .clone();
+        let place = world
+            .engine
+            .row_progress(&mut world.conn, scope, "t_customers", &pointed.to_string())
+            .await
+            .expect("the row")
+            .places
+            .first()
+            .map(|p| p.state);
+        (
+            (c.should, c.holds, c.referenced, c.to_remove),
+            (p.should, p.holds, p.to_remove),
+            place,
+        )
+    };
+    let holds = Some(crate::status::RowState::Holds);
+
+    run(
+        &mut world,
+        "INSERT INTO fixture.t_customers (id, partition_id, name) \
+           VALUES ($listed, $partition, 'l'), ($pointed, $partition, 'p');\
+         INSERT INTO fixture.t_lists (id, partition_id) VALUES ($list, $partition);\
+         INSERT INTO fixture.t_list_members (list_id, customer_id, partition_id) \
+           VALUES ($list, $listed, $partition);\
+         INSERT INTO fixture.t_replica_lists (list_id, replica_id, partition_id) \
+           VALUES ($list, $replica, $partition);\
+         INSERT INTO fixture.t_orders (id, partition_id, replica_id, customer_id) \
+           VALUES (gen_random_uuid(), $partition, $replica, $pointed)",
+    )
+    .await;
+    assert_eq!(stands(&mut world).await, ((1, 1, 1, 0), (2, 2, 0), holds));
+
+    // Its list has it too: a rule sends it.
+    run(
+        &mut world,
+        "INSERT INTO fixture.t_list_members (list_id, customer_id, partition_id) \
+           VALUES ($list, $pointed, $partition)",
+    )
+    .await;
+    assert_eq!(stands(&mut world).await, ((2, 2, 0, 0), (2, 2, 0), holds));
+
+    // The whole list taken from the replica: only the order keeps it.
+    run(&mut world, "DELETE FROM fixture.t_replica_lists").await;
+    assert_eq!(stands(&mut world).await, ((0, 0, 1, 0), (1, 1, 0), holds));
+
+    // The rows held before the engine told them apart: the first relay
+    // does, and sends nothing for it.
+    sqlx::raw_sql(
+        "UPDATE sync.held SET referenced = false; UPDATE sync.audiences SET marked = false",
+    )
+    .execute(&mut *world.conn)
+    .await
+    .expect("held by an earlier version");
+    let drawn = async |world: &mut World| -> i64 {
+        sqlx::query_scalar("SELECT last_value FROM sync.messages")
+            .fetch_one(&mut *world.conn)
+            .await
+            .expect("the last message")
+    };
+    let before = drawn(&mut world).await;
+    world.settle().await;
+    assert_eq!(stands(&mut world).await, ((0, 0, 1, 0), (1, 1, 0), holds));
+    assert_eq!(drawn(&mut world).await, before, "nothing was sent");
+
+    run(&mut world, "DELETE FROM fixture.t_orders").await;
+    assert_eq!(stands(&mut world).await, ((0, 0, 0, 0), (0, 0, 0), None));
 }
 
 /// The fixture's tables and the engine's schema, and no trigger yet.
@@ -2565,6 +2807,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0x3bc9_ad49_0af0_8d39,
         0xbed5_0113_14b9_13f7,
         0xaad2_501d_ef9b_bc92,
+        0x700d_6001_8e8c_5e8c,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -2592,6 +2835,58 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
     }
     assert_eq!(migration(0), None);
     assert_eq!(migration(crate::SERVER_SCHEMA_VERSION + 1), None);
+}
+
+/// A database of version 11 is brought to 12 with what it records counted,
+/// and each message that waits measured.
+#[sqlx::test(migrations = false)]
+async fn a_schema_of_version_11_is_upgraded_counting_what_it_records(pool: crate::DbPool) {
+    let mut conn = pool.acquire().await.expect("a connection");
+    sqlx::raw_sql("DROP SCHEMA IF EXISTS sync CASCADE")
+        .execute(&mut *conn)
+        .await
+        .expect("drop the schema");
+    for step in 1..=11 {
+        sqlx::raw_sql(&migration(step).expect("a released step"))
+            .execute(&mut *conn)
+            .await
+            .expect("the step");
+    }
+    sqlx::raw_sql(
+        "INSERT INTO sync.held (replica_id, relation, row_key, noted, sequence, refused)
+         SELECT '0192f6a0-0000-7000-8000-0000000000aa', 't', n::text, 0, 1 + n % 2,
+                CASE WHEN n = 1 THEN 2 WHEN n = 2 THEN 0 END
+           FROM generate_series(1, 5) n;
+         INSERT INTO sync.gone (replica_id, relation, row_key, sequence, noted)
+         VALUES ('0192f6a0-0000-7000-8000-0000000000aa', 't', '9', 3, 0);
+         INSERT INTO sync.bodies (id, bytes) VALUES (7, '\\x010203');
+         INSERT INTO sync.outbox (replica_id, sequence, nonce, head, body, tail, snapshot)
+         VALUES ('0192f6a0-0000-7000-8000-0000000000aa', 3, 1, '\\x01', 7, '\\x0102', false),
+                ('0192f6a0-0000-7000-8000-0000000000aa', 4, 1, '\\x01', NULL, '\\x', false);",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("what version 11 records");
+    let mut tx = conn.begin().await.expect("a transaction");
+    migrate(&mut tx).await.expect("upgraded");
+    tx.commit().await.expect("commit");
+    let tally: Vec<(i64, i64, i64, i64)> = sqlx::query_as(
+        "SELECT sequence, sum(held)::int8, sum(referenced)::int8, sum(gone)::int8 \
+           FROM sync.tally GROUP BY 1 ORDER BY 1",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .expect("the tally");
+    assert_eq!(
+        tally,
+        [(1, 2, 0, 0), (2, 2, 0, 0), (3, 0, 0, 1)],
+        "every row but the one refused"
+    );
+    let sizes: Vec<i64> = sqlx::query_scalar("SELECT size FROM sync.outbox ORDER BY sequence")
+        .fetch_all(&mut *conn)
+        .await
+        .expect("sizes");
+    assert_eq!(sizes, [6, 1]);
 }
 
 /// A database of version 4 is brought to 5 keeping what it records of its
@@ -4251,7 +4546,7 @@ async fn a_replica_live_again_before_it_was_seen_gone_misses_nothing(pool: crate
             .await
             .expect("a write");
     }
-    let relay = relay(&world.engine, &world.codecs, world.batch);
+    let relay = relay(&world.engine, &world.codecs, world.batch, world.turns);
     let mut tx = world
         .conn
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")

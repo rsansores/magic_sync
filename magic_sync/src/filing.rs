@@ -1037,11 +1037,16 @@ async fn acknowledge(
     .bind(nonce)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("DELETE FROM sync.gone WHERE replica_id = $1 AND sequence <= $2")
-        .bind(replica)
-        .bind(sequence)
-        .execute(&mut *conn)
-        .await?;
+    for sql in [
+        "DELETE FROM sync.gone WHERE replica_id = $1 AND sequence <= $2",
+        "DELETE FROM sync.sent WHERE replica_id = $1 AND sequence <= $2",
+    ] {
+        sqlx::query(sql)
+            .bind(replica)
+            .bind(sequence)
+            .execute(&mut *conn)
+            .await?;
+    }
     // A row it refused is taken once it applied a later message carrying it.
     sqlx::query(
         "UPDATE sync.held SET refused = NULL \

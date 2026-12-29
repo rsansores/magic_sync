@@ -224,6 +224,7 @@ async fn refresh(
         concurrency: 8,
         buffered: BUFFERED,
         refresh_batch: batch,
+        turns: None,
     };
     let sink = Sink::default();
     // Live edits, every few milliseconds, each with when it was made.
@@ -381,6 +382,7 @@ async fn bench_refresh_batch(pool: crate::DbPool) {
         concurrency: 8,
         buffered: BUFFERED,
         refresh_batch: 5_000,
+        turns: None,
     };
     loop {
         let mut tx = pool.begin().await.expect("a transaction");
