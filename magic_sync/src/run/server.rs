@@ -121,11 +121,12 @@ pub struct Settings {
     /// Notes planned per pass.
     pub batch: NonZeroU32,
     /// Messages a replica's outbox may hold — written for it and not yet
-    /// taken by the transport, while it cannot be reached or waits for its
-    /// turn ([`Settings::turns`]) — before they are dropped and it is
-    /// provisioned again instead, which is an alarm. A server that sends in
-    /// turns needs room for what changes while a replica waits for all those
-    /// before it.
+    /// taken by the transport, while it cannot be reached or, on a server
+    /// that sends in turns ([`Settings::turns`]), waits for its turn, has it
+    /// or stopped confirming — before they are dropped and it is provisioned
+    /// again instead, which is an alarm that says which. A server that sends
+    /// in turns needs room for what changes while a replica waits for all
+    /// those before it, and is then sent to.
     pub outbox_messages: NonZeroU32,
     /// Bytes its outbox may hold, likewise.
     pub outbox_bytes: NonZeroU64,

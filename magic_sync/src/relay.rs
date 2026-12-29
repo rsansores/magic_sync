@@ -787,26 +787,36 @@ impl<P: Sync + 'static> Relay<'_, P> {
     /// outgrew its bound: the changes queued behind a snapshot, if it begins
     /// with one, which another would only replace. Answers them.
     async fn bound(&self, conn: &mut Conn, replicas: &[Uuid]) -> Result<Vec<Uuid>, Error> {
-        let over: Vec<(Uuid, bool)> = sqlx::query_as(
-            "SELECT o.replica_id, coalesce(bool_or(r.failures > 0), false) FROM sync.outbox o \
+        let over: Vec<Over> = sqlx::query_as(&format!(
+            "SELECT o.replica_id, coalesce(r.failures > 0, false) AS failing, \
+                    CASE WHEN t.replica_id IS NOT NULL THEN t.taken_at IS NOT NULL END AS turn, \
+                    EXISTS (SELECT 1 FROM sync.sent s WHERE s.replica_id = o.replica_id AND {AHEAD}) AS ahead \
+               FROM (SELECT replica_id FROM sync.outbox \
+                      WHERE replica_id = ANY($1) AND NOT snapshot GROUP BY 1 \
+                     HAVING count(*) > $2 OR sum(size) > $3) o \
+              CROSS JOIN sync.epoch e \
                LEFT JOIN sync.replicas r USING (replica_id) \
-              WHERE o.replica_id = ANY($1) AND NOT o.snapshot GROUP BY o.replica_id \
-             HAVING count(*) > $2 OR sum(o.size) > $3",
-        )
+               LEFT JOIN sync.chains c USING (replica_id) \
+               LEFT JOIN sync.turns t USING (replica_id)"
+        ))
         .bind(replicas)
         .bind(self.bound.messages)
         .bind(self.bound.bytes)
         .fetch_all(&mut *conn)
         .await?;
-        for (replica, failing) in &over {
-            let why = if self.turns.is_some() && !failing {
-                "its outbox outgrew its bound while it waited its turn: provisioned again"
-            } else {
-                "its outbox outgrew its bound while it could not be reached: provisioned again"
+        for over in &over {
+            let during = match (self.turns, over.turn) {
+                (None, _) => "it could not be reached",
+                _ if over.failing => "it could not be reached",
+                (_, Some(true)) => "it was being sent to, in its turn",
+                (_, Some(false)) => "it left what it was sent unconfirmed",
+                (_, None) if over.ahead => "it left what it was sent unconfirmed",
+                (_, None) => "it waited its turn",
             };
-            collapse(conn, *replica, why).await?;
+            let why = format!("its outbox outgrew its bound while {during}: provisioned again");
+            collapse(conn, over.replica_id, &why).await?;
         }
-        Ok(over.into_iter().map(|(replica, _)| replica).collect())
+        Ok(over.into_iter().map(|over| over.replica_id).collect())
     }
 
     /// Sends every replica its outbox, in order, each message within the
@@ -1447,6 +1457,17 @@ impl Outboxed {
     }
 }
 
+/// A replica whose outbox outgrew its bound, and how sending to it stands.
+#[derive(sqlx::FromRow)]
+struct Over {
+    replica_id: Uuid,
+    failing: bool,
+    /// Whether it is its turn, or it lost it: `None`, it had none.
+    turn: Option<bool>,
+    /// Whether it has not confirmed something it was sent.
+    ahead: bool,
+}
+
 /// Why messages leave an outbox.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dropped {
@@ -1461,8 +1482,10 @@ pub(crate) enum Dropped {
 /// every body no message left carries; records them sent when the transport
 /// took them — in one statement, so a message it took is never left out of
 /// when the replica was last sent to, nor of what it has to confirm. A
-/// replica that waited for a turn with what is replaced keeps its place
-/// (`sync.chains.waiting_since`) until it is sent something.
+/// replica that waited for a turn with what is replaced, or whose turn it
+/// was, keeps its place (`sync.chains.waiting_since`) until it is sent
+/// something: the place of one in its turn is when that came, behind those
+/// that waited by then.
 pub(crate) async fn drop_outbox(
     conn: &mut Conn,
     replicas: &[Uuid],
@@ -1477,7 +1500,7 @@ pub(crate) async fn drop_outbox(
               waits AS (UPDATE sync.chains c \
                            SET waiting_since = CASE WHEN NOT $3 THEN least(c.waiting_since, g.since) END \
                           FROM (SELECT o.replica_id, CASE WHEN t.replica_id IS NULL THEN min(o.written_at) \
-                                                          ELSE t.lapsed_at END AS since \
+                                                          ELSE coalesce(t.lapsed_at, t.taken_at) END AS since \
                                   FROM gone o LEFT JOIN sync.turns t USING (replica_id) \
                                  GROUP BY o.replica_id, t.replica_id) g \
                          WHERE c.replica_id = g.replica_id AND (NOT $3 OR c.waiting_since IS NOT NULL)), \
@@ -1701,9 +1724,9 @@ pub(crate) const UNCONFIRMED: &str = "(c.last_sequence IS NOT NULL \
 /// since nothing newer goes to it while nothing changes. While it stays
 /// silent, the next time waits twice as long as the last, up to 32 times
 /// `after`, so a replica that is merely away is not sent everything over and
-/// over; one that caught up since waits `after` again. One to be provisioned by adoption is
-/// left be: its provisioning is pending, and sends whole what it did not
-/// confirm. Answers how many.
+/// over; one that caught up since waits `after` again. One to be provisioned
+/// by adoption is left be: its provisioning is pending, and sends whole what
+/// it did not confirm. Answers how many.
 pub(crate) async fn heal(conn: &mut Conn, engine: &Engine, after: Duration) -> Result<u64, Error> {
     let healed: i64 = sqlx::query_scalar(&format!(
         "WITH silent AS ( \

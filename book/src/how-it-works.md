@@ -337,8 +337,8 @@ order, while every other one is sent to: nothing is planned again for it. So
 does one that waits for its turn, on a relay that sends in turns.
 Should its outbox outgrow `outbox_messages` or `outbox_bytes` behind any
 snapshot it begins with, it is dropped and the replica provisioned again
-instead — an alarm, in its `last_error`. One that waited for its turn keeps its
-place (`sync.chains.waiting_since`).
+instead — an alarm, in its `last_error`. One that waited for its turn, or had
+it, keeps its place (`sync.chains.waiting_since`).
 
 ### 4.5 Applying, on the replica, and saying so
 

@@ -159,12 +159,13 @@ COMMENT ON TABLE sync.sent IS
     'counts no more, and is let go of.';
 
 -- A replica whose outbox is replaced by a snapshot while it waits for its
--- turn keeps its place.
+-- turn, or has it, keeps its place.
 ALTER TABLE sync.chains ADD COLUMN waiting_since TIMESTAMPTZ;
 
 COMMENT ON COLUMN sync.chains.waiting_since IS
     'Since when it waits for a turn (sync.turns), when what it waited with was replaced by a '
-    'snapshot written later. NULL once it is sent something.';
+    'snapshot written later; of one whose turn it was, since that came. NULL once it is sent '
+    'something.';
 
 -- The replicas sent a large outbox, a few at a time.
 CREATE TABLE sync.turns (

@@ -10,12 +10,12 @@
 //! written by then, and is over once the replica confirms it. A replica that
 //! leaves what it was sent unconfirmed for a while, or that a send fails to,
 //! loses its turn to the next and waits for another: one that is away holds
-//! up no other. One whose outbox a snapshot replaces while it waits keeps
-//! its place. What
-//! was sent it and it has not confirmed counts against its bytes all the
-//! same, so it is sent nothing more until it confirms some, or until it is
-//! provisioned again for its silence ([`crate::relay::heal`]) — a snapshot
-//! replaces what was sent before it, which counts no more.
+//! up no other. One whose outbox a snapshot replaces while it waits, or in
+//! its turn, keeps its place. What was sent it and it has not confirmed
+//! counts against its bytes all the same, so it is sent nothing more until it
+//! confirms some, or until it is provisioned again: for its silence
+//! ([`crate::relay::heal`]), or because its outbox outgrew its bound. A
+//! snapshot replaces what was sent before it, which counts no more.
 //!
 //! [`Settings::turns`]: crate::run::server::Settings::turns
 
@@ -38,7 +38,9 @@ pub struct Turns {
     /// (`Settings::outbox_bytes`). The replicas whose turn it is have no more
     /// than this many each on their way, and one that lost its turn no more
     /// than it had: what the transport holds is bounded by it, times the
-    /// replicas that do not confirm.
+    /// replicas that do not confirm. One provisioned again — for its
+    /// silence, or because its outbox outgrew its bound — is sent as many
+    /// anew, whatever the transport still holds for it.
     pub unconfirmed_bytes: NonZeroU64,
     /// Bytes an outbox may hold and be sent without a turn, within
     /// `unconfirmed_bytes` all the same: a change of a few rows does not wait

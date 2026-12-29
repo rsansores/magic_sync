@@ -132,6 +132,17 @@ impl Fleet {
             .collect()
     }
 
+    /// The replicas whose outbox outgrew its bound, and while what.
+    async fn dropped(&self) -> Vec<(Uuid, String)> {
+        sqlx::query_as(
+            "SELECT replica_id, substring(dropped FROM 'bound while (.*): provisioned again') \
+               FROM sync.chains WHERE dropped IS NOT NULL ORDER BY replica_id",
+        )
+        .fetch_all(&self.world.pool)
+        .await
+        .unwrap()
+    }
+
     async fn deliveries(&self) -> Vec<Delivery> {
         self.counts().await.iter().map(|c| c.delivery).collect()
     }
@@ -291,8 +302,9 @@ async fn one_that_waited_too_long_is_provisioned_again_in_its_place(pool: crate:
     fleet.pass().await;
     fleet.items(10).await;
     fleet.pass().await;
-    let why = "SELECT count(*) FROM sync.chains WHERE dropped LIKE '%waited its turn%'";
-    assert_eq!(fleet.world.count(why).await, 3);
+    let dropped = fleet.dropped().await;
+    assert_eq!(dropped.len(), 3);
+    assert!(dropped.iter().all(|(_, why)| why == "it waited its turn"));
     let failing = "SELECT count(*) FROM sync.replicas WHERE failures > 0";
     assert_eq!(fleet.world.count(failing).await, 0);
 
@@ -315,6 +327,79 @@ async fn one_that_waited_too_long_is_provisioned_again_in_its_place(pool: crate:
     }
     let kept = "SELECT count(*) FROM sync.chains WHERE waiting_since IS NOT NULL";
     assert_eq!(fleet.world.count(kept).await, 0);
+}
+
+/// A replica that takes what it is sent and never confirms it is dropped,
+/// once its outbox outgrows its bound, for its silence and not for waiting.
+#[sqlx::test(migrations = false)]
+async fn one_that_stopped_confirming_is_dropped_saying_so(pool: crate::DbPool) {
+    let mut fleet = Fleet::new(pool, turns(4)).await;
+    fleet.items(12).await;
+    fleet.pass().await;
+    fleet.turns = Some(Turns {
+        lapse_after: Duration::from_millis(1),
+        ..turns(4)
+    });
+    let silent = fleet.replicas[0];
+    for _ in 0..30 {
+        for replica in fleet.replicas.clone().into_iter().skip(1) {
+            fleet.take(replica, usize::MAX).await;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        fleet.pass().await;
+    }
+    assert_eq!(fleet.deliveries().await[0], Delivery::Stalled);
+
+    fleet.messages = 20;
+    fleet.items(15).await;
+    fleet.pass().await;
+    assert_eq!(
+        fleet.dropped().await,
+        [(silent, "it left what it was sent unconfirmed".to_owned())]
+    );
+}
+
+/// A replica dropped in its turn, for changes that come faster than it is
+/// sent them, is dropped saying so, and goes behind those that waited when
+/// its turn came, before those that came after.
+#[sqlx::test(migrations = false)]
+async fn one_dropped_in_its_turn_keeps_a_place(pool: crate::DbPool) {
+    let mut fleet = Fleet::new(pool, turns(1)).await;
+    fleet.items(12).await;
+    fleet.pass().await;
+    let sending = fleet.deliveries().await;
+    let first = sending.iter().position(|d| *d == Delivery::Sending);
+    let first = fleet.replicas[first.expect("one is sent to")];
+    assert!(fleet.take(first, usize::MAX).await > 0);
+
+    let mut conn = fleet.world.pool.acquire().await.unwrap();
+    let came: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT taken_at FROM sync.turns WHERE replica_id = $1")
+            .bind(first)
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+    fleet.messages = 20;
+    fleet.items(15).await;
+    fleet.pass().await;
+    let dropped: BTreeMap<_, _> = fleet.dropped().await.into_iter().collect();
+    assert_eq!(dropped.len(), 4);
+    for (replica, why) in &dropped {
+        let expected = if *replica == first {
+            "it was being sent to, in its turn"
+        } else {
+            "it waited its turn"
+        };
+        assert_eq!(why, expected);
+    }
+    let waiting: Vec<(Uuid, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT replica_id, waiting_since FROM sync.chains \
+          WHERE waiting_since IS NOT NULL ORDER BY waiting_since",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(waiting.last(), Some(&(first, came)), "{waiting:?}");
 }
 
 /// A replica sending fails to is not one that waits its turn, on a relay
