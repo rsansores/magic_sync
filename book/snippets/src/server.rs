@@ -8,14 +8,15 @@ use crate::rows::RegisterSetting;
 use magic_sync::bulk;
 use magic_sync::envelope::Limits;
 use magic_sync::plan::{Audience, Engine};
-use magic_sync::run::server::{Senders, Server, Settings, Transport, Wished};
-use magic_sync::status::{ReplicaState, RowState, Scope, WishState};
+use magic_sync::run::server::{Senders, Server, Settings, Transport, Turns, Wished};
+use magic_sync::status::{Delivery, ReplicaState, RowState, Scope, WishState};
 use magic_sync::wire::{Codec, Identity};
 use magic_sync::Error;
 use magic_sync::Row;
 use shop_rows::{codecs, Product, REGISTERS};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::fmt::Display;
+use std::num::{NonZeroU32, NonZeroU64};
 use uuid::Uuid;
 
 // ANCHOR: triggers
@@ -52,6 +53,16 @@ pub fn settings() -> Result<Settings, Error> {
     Ok(settings)
 }
 // ANCHOR_END: settings
+
+// ANCHOR: turns
+pub fn in_turns(settings: &mut Settings) {
+    let at_once = NonZeroU32::new(5).expect("not zero");
+    let ahead = NonZeroU64::new(16 << 20).expect("not zero"); // 16 MiB each
+    let mut turns = Turns::new(at_once, ahead);
+    turns.small = 256 << 10; // a few changed rows wait for no turn
+    settings.turns = Some(turns);
+}
+// ANCHOR_END: turns
 
 // ANCHOR: senders
 /// What the server knows of a register that sends something up: its company.
@@ -257,6 +268,27 @@ pub async fn progress(engine: &Engine, pool: &PgPool, register: Uuid) -> Result<
     Ok(())
 }
 // ANCHOR_END: progress
+
+// ANCHOR: counts
+pub async fn prices_everywhere(engine: &Engine, pool: &PgPool) -> Result<(), Error> {
+    let mut conn = pool.acquire().await?;
+    let counts = engine.counts(&mut conn, Scope::All, "prices").await?;
+    for register in counts.replicas {
+        let how = match register.delivery {
+            Delivery::Settled => "up to date",
+            Delivery::Waiting => "waiting its turn",
+            Delivery::Sending => "being sent",
+            Delivery::Stalled => "stopped confirming",
+            _ => "in a state of a later version",
+        };
+        println!(
+            "{}: {} of {} prices, {} to remove — {how}",
+            register.replica, register.holds, register.should, register.to_remove
+        );
+    }
+    Ok(())
+}
+// ANCHOR_END: counts
 
 // ANCHOR: row
 pub async fn who_holds(engine: &Engine, pool: &PgPool, product: &Product) -> Result<(), Error> {

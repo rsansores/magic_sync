@@ -800,11 +800,11 @@ table:
 
 | Figure | Meaning |
 |---|---|
-| `should` | rows its rules say it should hold |
+| `should` | rows its rules say it should hold, and those it holds because another row points at them |
 | `holds` | rows it should hold and **confirmed** it holds |
 | `outdated` | of those, rows changed since (a newer version is on its way or owed) |
 | `in_flight` | rows it should hold, sent and not confirmed yet |
-| `to_remove` | rows it was sent and should no longer hold |
+| `to_remove` | rows it was sent and should no longer hold, until it confirms it let go of them |
 | `quarantined` | rows set aside for it until a fix |
 
 `holds - outdated` of `should` is the replica's progress bar, the way a music
@@ -813,6 +813,14 @@ replica, because nothing counts until the replica says it applied it.
 [`plan::Engine::row_progress`] answers the other question, "where is this
 row?": per replica, whether it holds it, holds an older version, has it on
 its way, lacks it, is letting it go, or has it set aside.
+
+[`plan::Engine::counts`] answers how one table stands on every replica of a
+fleet, without counting its rows: triggers on `sync.held` and `sync.gone`
+write each statement's difference to `sync.tally`, by replica, table and
+message. A count is their sum, split by what the replica confirmed and what
+the outbox still holds. The rows are only ever added, so a pass and a filing
+never wait for each other there; the relay sums up the confirmed ones when it
+prunes.
 
 The replica answers the opposite direction with [`replica::progress`]: per
 table, rows it wrote that are not sent yet, and rows sent the server has not
@@ -967,6 +975,7 @@ through `DATABASE_URL`; each test gets a database of its own) and
 [`plan::Engine::overview`]: api/server/magic_sync/plan/struct.Engine.html#method.overview
 [`plan::Engine::health`]: api/server/magic_sync/plan/struct.Engine.html#method.health
 [`plan::Engine::progress`]: api/server/magic_sync/plan/struct.Engine.html#method.progress
+[`plan::Engine::counts`]: api/server/magic_sync/plan/struct.Engine.html#method.counts
 [`plan::Engine::listing`]: api/server/magic_sync/plan/struct.Engine.html#method.listing
 [`plan::Engine::row_progress`]: api/server/magic_sync/plan/struct.Engine.html#method.row_progress
 [`plan::Replicas`]: api/server/magic_sync/plan/struct.Replicas.html

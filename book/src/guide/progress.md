@@ -111,10 +111,44 @@ The overview says *whether*; progress says *how far*: "holds 480 of 500".
 
 > **What happens:** a row counts as held only once the replica *confirmed* it
 > applied the message that carried it. Until then it is `in_flight`; a row it
-> was sent and should no longer hold is `to_remove`, confirmed or not. So the
+> was sent and should no longer hold is `to_remove` until it confirms it let
+> go of it. A row no rule sends it, which it holds because another row it
+> holds points at it, is one it should hold. So the
 > numbers never run ahead of the replica: "holds 480 of 500" means 480 are on
 > it, now. Counting what a replica should hold reads its rules over the
 > tables: ask it of a few replicas at a time, not of a fleet.
+
+## One table over the whole fleet
+
+A page about one table — a price list just given to 200 registers — asks how
+each of them stands with it:
+
+```rust,ignore
+{{#include ../../snippets/src/server.rs:counts}}
+```
+
+> **What happens:** the engine keeps these counts as it records what it sends
+> and as replicas confirm, so reading them costs the same however many rows
+> the table has: a quarter of a second at worst for 200 replicas holding
+> 30,000 rows of it each. They are of what the engine planned: a change it has
+> not planned yet is in `pending`, and in no other number until the next pass.
+
+| Figure | Meaning |
+|---|---|
+| `should` | rows its rules say it should hold: `holds`, `sending`, `queued`, and those set aside that it should |
+| `holds` | of those, rows it confirmed it holds, of whatever version |
+| `sending` | rows sent, or sent again changed, and not confirmed yet |
+| `queued` | rows whose message has not been sent yet |
+| `referenced` | rows no rule sends it, held because another row points at them: in no other figure |
+| `to_remove` | rows it should no longer hold, until it confirms it let go of them |
+| `quarantined` | rows set aside for it until a fix |
+| `pending` | changes not planned yet that may change these figures |
+
+`delivery` says how what it is owed is getting there: `Settled`, it confirmed
+everything planned; `Waiting`, none of what waits for it has been sent, its
+turn has not come; `Sending`, it is being sent it, or was sent all of it and has
+not confirmed it; `Stalled`, its turn came and it stopped confirming. Turns are
+the relay's, when it [sends in turns](server.md#sending-in-turns).
 
 Where is one row?
 

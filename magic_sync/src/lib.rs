@@ -86,6 +86,8 @@ mod schema_tests;
 pub mod status;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+#[cfg(feature = "postgres")]
+mod turns;
 pub mod wire;
 mod wish;
 
@@ -209,7 +211,7 @@ pub type Conn = sqlx::SqliteConnection;
 /// refuses to run against a database that installed another. It counts the
 /// server's own steps, independent of the replicas' version.
 #[cfg(feature = "postgres")]
-pub const SERVER_SCHEMA_VERSION: i32 = 11;
+pub const SERVER_SCHEMA_VERSION: i32 = 12;
 
 /// The version of the engine's tables on a replica: the replica refuses to
 /// run against a database that installed another. It counts the replica's own

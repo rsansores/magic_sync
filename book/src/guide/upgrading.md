@@ -169,6 +169,32 @@ said), and how each bulk load ended
 before the step counts as one a replica at any mark may lack). Nothing
 changes for a replica until it is resumed, or held and made live.
 
+### Server schema 12: counts kept, and turns
+
+Step 12 keeps how many rows of each table each replica holds and has yet to
+let go of (`sync.tally`), written by triggers on the engine's own tables —
+not on yours: the ones you printed do not change — and which rows are held
+only because another points at them (`sync.held.referenced`). The step counts
+what is recorded already, reading `sync.held` whole once. The first relay of
+the new build plans once, for each audience, the rows held of the tables other
+rows point at, to mark those: it sends nothing for it, and until it is done
+such a row still reads as one the replica should not hold.
+
+It adds the size of each message waiting (`sync.outbox.size`), and two tables
+only a relay that [sends in turns](server.md#sending-in-turns) writes to:
+`sync.sent` and `sync.turns`.
+
+A host that grants roles table by table grants:
+
+- the engine's role, `SELECT`, `INSERT`, `UPDATE` and `DELETE` on `sync.tally`,
+  `sync.sent` and `sync.turns`, and `USAGE` on the sequence
+  `sync.tally_id_seq`;
+- the role your `Senders::filing` transactions run as, `INSERT` on
+  `sync.tally`, `SELECT` and `DELETE` on `sync.sent`, and `USAGE` on
+  `sync.tally_id_seq`: filing what a replica confirms changes what is counted;
+- a role that reads a status, `SELECT` on `sync.tally`, `sync.turns` and
+  `sync.gone`.
+
 ## Your declarations
 
 What decides which rows each replica holds, and what a row carries, is

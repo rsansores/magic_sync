@@ -507,6 +507,7 @@ const MIGRATIONS: [&str; crate::SERVER_SCHEMA_VERSION as usize] = [
     include_str!("../sql/postgres/9.sql"),
     include_str!("../sql/postgres/10.sql"),
     include_str!("../sql/postgres/11.sql"),
+    include_str!("../sql/postgres/12.sql"),
 ];
 
 /// The engine's step to `version` of its schema on the server, as one SQL
@@ -1063,7 +1064,8 @@ impl LiveTrigger {
 }
 
 /// Every trigger whose function is in the engine's schema, but those a
-/// partition inherits from its partitioned table.
+/// partition inherits from its partitioned table, and those that keep its
+/// counts, which its steps write.
 async fn live_triggers(conn: &mut Conn) -> Result<Vec<LiveTrigger>, Error> {
     Ok(sqlx::query_as(
         "SELECT n.nspname::text AS schema, c.relname::text AS table, t.tgname::text AS name, \
@@ -1075,7 +1077,8 @@ async fn live_triggers(conn: &mut Conn) -> Result<Vec<LiveTrigger>, Error> {
            JOIN pg_namespace n ON n.oid = c.relnamespace \
            JOIN pg_proc p ON p.oid = t.tgfoid \
            JOIN pg_namespace pn ON pn.oid = p.pronamespace \
-          WHERE pn.nspname = 'sync' AND NOT t.tgisinternal AND t.tgparentid = 0",
+          WHERE pn.nspname = 'sync' AND p.proname NOT IN ('tally_held', 'tally_gone') AND NOT t.tgisinternal \
+            AND t.tgparentid = 0",
     )
     .fetch_all(&mut *conn)
     .await?)
@@ -2929,6 +2932,22 @@ impl Planner {
             || !self.groups_through(table, |g| &g.assigned).is_empty()
     }
 
+    /// Whether a change of `table` may change who holds what of the table
+    /// `i`: that one itself, a group table of it, a parent it copies, or a
+    /// table the view routing it reads.
+    pub(crate) fn concerns(&self, i: usize, table: &str) -> bool {
+        self.index(table) == Some(i)
+            || self.plans[i].depends.iter().any(|d| d.parent.name == table)
+            || self.routed_through(table).contains(&i)
+            || [
+                self.groups_through(table, |g| &g.members),
+                self.groups_through(table, |g| &g.assigned),
+            ]
+            .iter()
+            .flatten()
+            .any(|(of, _)| *of == i)
+    }
+
     pub(crate) fn index(&self, table: &str) -> Option<usize> {
         self.by_name.get(table).copied()
     }
@@ -3088,7 +3107,8 @@ impl Planner {
         .bind(declared)
         .fetch_one(&mut *conn)
         .await?;
-        self.redeclared(conn, claimed > 0).await
+        self.redeclared(conn, claimed > 0).await?;
+        self.mark_held(conn).await
     }
 
     /// Compares what decides which rows the audience's replicas hold and
@@ -5184,6 +5204,115 @@ impl Planner {
             .execute(&mut *conn)
             .await?;
         }
+        Ok(())
+    }
+
+    /// The tables a row of which a replica may hold though their rules do
+    /// not send it: those with rules that a row of another points at.
+    fn ruled_parents(&self) -> BTreeSet<usize> {
+        self.references()
+            .map(|(_, r)| r.parent)
+            .filter(|&i| self.wanted_sql(i, "true").is_some())
+            .collect()
+    }
+
+    /// Tells apart, of the rows the batch asked about that a replica holds
+    /// now, those its tables' rules send it and those it holds only because
+    /// another row points at them (`sync.held.referenced`): once what the
+    /// plan sends is recorded.
+    pub(crate) async fn tell_apart(&self, conn: &mut Conn) -> Result<(), Error> {
+        let parents = self.ruled_parents();
+        if parents.is_empty() {
+            return Ok(());
+        }
+        let kept = self.present(conn, "sync_kept").await?;
+        let asked = self.asked(conn).await?;
+        for i in parents {
+            let table = literal(self.plans[i].table);
+            let sent_by_rule = |rows: &str| {
+                self.wanted_sql(i, &self.key_among(i, rows, true))
+                    .map(|wanted| format!("SELECT w.replica_id, w.key FROM ({wanted}) w"))
+                    .unwrap_or_default()
+            };
+            let mut held = Vec::new();
+            for (asks, of) in [
+                (&asked.changed, "sync_changed"),
+                (&asked.regrouped, "sync_regrouped"),
+            ] {
+                if asks.contains(&i) {
+                    held.push(format!(
+                        "SELECT h.replica_id, h.row_key FROM sync.held h \
+                          WHERE h.referenced AND h.relation = {table} \
+                            AND h.row_key IN (SELECT row_key FROM {of} WHERE rel = {i})"
+                    ));
+                }
+            }
+            if asked.reassigned.contains(&i) {
+                held.push(format!(
+                    "SELECT h.replica_id, h.row_key FROM sync.held h \
+                      WHERE h.referenced AND h.relation = {table} \
+                        AND h.replica_id IN (SELECT replica_id FROM sync_reassigned WHERE rel = {i})"
+                ));
+            }
+            if !held.is_empty() {
+                sqlx::query(&format!(
+                    "WITH f AS MATERIALIZED ({}), q AS MATERIALIZED ({}) \
+                     UPDATE sync.held h SET referenced = false FROM q \
+                      WHERE h.replica_id = q.replica_id AND h.relation = {table} \
+                        AND h.row_key = q.key AND h.referenced",
+                    held.join(" UNION "),
+                    sent_by_rule("SELECT replica_id, row_key FROM f"),
+                ))
+                .execute(&mut *conn)
+                .await?;
+            }
+            if kept.contains(&i) {
+                let rows = format!("SELECT replica_id, row_key FROM sync_kept WHERE rel = {i}");
+                sqlx::query(&format!(
+                    "WITH q AS MATERIALIZED ({rows} EXCEPT {}) \
+                     UPDATE sync.held h SET referenced = true FROM q \
+                      WHERE h.replica_id = q.replica_id AND h.relation = {table} \
+                        AND h.row_key = q.row_key AND NOT h.referenced",
+                    sent_by_rule(&rows),
+                ))
+                .execute(&mut *conn)
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes, once for the audience, the rows its replicas held before the
+    /// engine told apart those a rule sends from those only pointed at, to
+    /// be compared again: the pass that plans it sends nothing for it, and
+    /// tells them apart ([`Planner::tell_apart`]).
+    async fn mark_held(&self, conn: &mut Conn) -> Result<(), Error> {
+        let marked =
+            sqlx::query("UPDATE sync.audiences SET marked = true WHERE name = $1 AND NOT marked")
+                .bind(self.name)
+                .execute(&mut *conn)
+                .await?;
+        if marked.rows_affected() == 0 {
+            return Ok(());
+        }
+        let tables: Vec<&str> = self
+            .order
+            .iter()
+            .filter(|i| self.ruled_parents().contains(i))
+            .map(|&i| self.plans[i].table)
+            .collect();
+        sqlx::query(&format!(
+            "INSERT INTO sync.notes (kind, relation, audience, partition_id) \
+             SELECT DISTINCT 'reruled', t.name, $2, s.partition \
+               FROM unnest($1::text[]) AS t(name) CROSS JOIN {} \
+              WHERE EXISTS (SELECT 1 FROM sync.held h \
+                             WHERE h.replica_id = s.id AND h.relation = t.name)",
+            self.replicas_sql()
+        ))
+        .bind(&tables)
+        .bind(self.name)
+        .execute(&mut *conn)
+        .await?;
         Ok(())
     }
 

@@ -32,12 +32,17 @@ impl std::fmt::Display for Drained {
 /// Drains the notes as the relay would — planned, loaded, recorded and
 /// written to the outboxes, never sent — timing it.
 async fn drain(pool: &crate::DbPool, engine: &Engine) -> Drained {
+    drain_by(pool, engine, 500).await
+}
+
+/// As [`drain`], in messages of `rows` rows at most.
+async fn drain_by(pool: &crate::DbPool, engine: &Engine, rows: usize) -> Drained {
     let codecs = codecs();
     let relay = crate::relay::Relay {
         engine,
         codecs: vec![&codecs],
         limits: crate::envelope::Limits {
-            rows: 500,
+            rows,
             bytes: 512 * 1024,
         },
         batch: BATCH,
@@ -50,6 +55,7 @@ async fn drain(pool: &crate::DbPool, engine: &Engine) -> Drained {
         concurrency: 4,
         buffered: crate::relay::BUFFERED,
         refresh_batch: crate::refresh::BATCH,
+        turns: None,
     };
     let mut out = Drained {
         notes: 0,
@@ -473,6 +479,101 @@ async fn bench_the_dashboard_over_200_units_holding_3m_rows(pool: crate::DbPool)
         .execute(&mut *conn)
         .await
         .expect("renames");
+    }
+}
+
+/// What the counts of one table cost over 200 replicas holding 30k rows of it
+/// each: while every one of them waits, while half were sent all of it and
+/// confirmed half, and once each confirmed all — summed up and not.
+#[sqlx::test(migrations = false)]
+#[ignore = "a benchmark: see CONTRIBUTING.md"]
+async fn bench_the_counts_of_a_table_of_30k_rows_over_200_units(pool: crate::DbPool) {
+    use crate::status::{Delivery, Scope};
+    let (mut conn, engine, partition, replicas) = fleet(&pool, 200).await;
+    drain(&pool, &engine).await;
+    let list = Uuid::now_v7();
+    exec(
+        &mut conn,
+        "INSERT INTO fixture.t_lists (id, partition_id) VALUES ($1, $2)",
+        &[list, partition],
+    )
+    .await;
+    exec(
+        &mut conn,
+        "WITH made AS (
+             INSERT INTO fixture.t_customers (id, partition_id, name)
+             SELECT uuidv7(), $1, 'c' || n FROM generate_series(1, 30000) n
+             RETURNING id)
+         INSERT INTO fixture.t_list_members (list_id, customer_id, partition_id)
+         SELECT $2, id, $1 FROM made",
+        &[partition, list],
+    )
+    .await;
+    drain(&pool, &engine).await;
+    for replica in &replicas {
+        assign(&mut conn, partition, list, *replica).await;
+    }
+    let drained = drain_by(&pool, &engine, 70).await;
+    println!("set up: {drained}");
+    assert_eq!(drained.upserts, 6_000_000);
+    let applied = "INSERT INTO sync.replicas AS x (replica_id, applied_epoch, applied_sequence, applied_at)
+         SELECT c.replica_id, e.epoch, (c.snapshot_sequence + (c.last_sequence - c.snapshot_sequence) * $1)::int8, now()
+           FROM sync.chains c CROSS JOIN sync.epoch e
+         ON CONFLICT (replica_id) DO UPDATE SET applied_epoch = EXCLUDED.applied_epoch,
+           applied_sequence = EXCLUDED.applied_sequence, applied_at = now()";
+    for round in ["waiting", "half sent", "settled", "summed up"] {
+        match round {
+            "waiting" => {}
+            "half sent" => {
+                sqlx::query(
+                    "DELETE FROM sync.outbox WHERE replica_id IN
+                       (SELECT replica_id FROM sync.chains ORDER BY replica_id LIMIT 100)",
+                )
+                .execute(&mut *conn)
+                .await
+                .expect("sent");
+                sqlx::query(&applied.replace("CROSS JOIN sync.epoch e", "CROSS JOIN sync.epoch e
+                      WHERE NOT EXISTS (SELECT 1 FROM sync.outbox o WHERE o.replica_id = c.replica_id)"))
+                    .bind(0.5_f64)
+                    .execute(&mut *conn)
+                    .await
+                    .expect("half applied");
+            }
+            "settled" => {
+                sqlx::raw_sql("DELETE FROM sync.outbox")
+                    .execute(&mut *conn)
+                    .await
+                    .expect("sent");
+                sqlx::query(applied)
+                    .bind(1.0_f64)
+                    .execute(&mut *conn)
+                    .await
+                    .expect("applied");
+            }
+            _ => {
+                let started = Instant::now();
+                let summed = crate::relay::sum_up(&mut conn).await.expect("summed up");
+                println!("{summed} counts summed up: {:?}", started.elapsed());
+            }
+        }
+        let started = Instant::now();
+        let counts = engine
+            .counts(&mut conn, Scope::Partition(partition), "t_customers")
+            .await
+            .expect("counts");
+        let took = started.elapsed();
+        let of = |delivery| {
+            let all = counts.replicas.iter();
+            all.filter(|c| c.delivery == delivery).count()
+        };
+        println!(
+            "{round}: counts of 200 replicas × 30k rows: {took:?} ({} settled, {} sending, {} waiting)",
+            of(Delivery::Settled),
+            of(Delivery::Sending),
+            of(Delivery::Waiting)
+        );
+        assert!(counts.replicas.iter().all(|c| c.should == 30_000));
+        assert!(took < Duration::from_millis(500), "{round}: {took:?}");
     }
 }
 

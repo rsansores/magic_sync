@@ -39,6 +39,7 @@
 
 use crate::envelope::{self, Body, EndSnapshot, Limits, Packer};
 use crate::plan::{pending, Delta, Engine, Note, Planner, Unsent, RECORD_CHUNK};
+use crate::turns::{Due, Turns, AHEAD};
 use crate::wire::Codec;
 use crate::Conn;
 use crate::Error;
@@ -124,6 +125,9 @@ pub(crate) struct Relay<'a, P> {
     pub(crate) buffered: usize,
     /// Keys of a table a refresh goes past per pass ([`crate::refresh`]).
     pub(crate) refresh_batch: i64,
+    /// How it sends in turns ([`crate::turns`]): `None`, every replica at
+    /// once.
+    pub(crate) turns: Option<Turns>,
 }
 
 /// What recording a pass did.
@@ -451,6 +455,7 @@ impl<P: Sync + 'static> Relay<'_, P> {
         recorded.quarantined = unsent.len();
         quarantine(conn, &unsent).await?;
         planner.settle(conn).await?;
+        planner.tell_apart(conn).await?;
         let replicas: Vec<Uuid> = planner.touched(conn).await?.into_iter().collect();
         recorded.collapsed = self.bound(conn, &replicas).await?;
         Ok((parked, recorded))
@@ -574,7 +579,7 @@ impl<P: Sync + 'static> Relay<'_, P> {
                     .execute(&mut *conn)
                     .await?;
             }
-            drop_outbox(conn, &snapshots, i64::MAX, false).await?;
+            drop_outbox(conn, &snapshots, i64::MAX, Dropped::Replaced).await?;
         }
         let mut dropping = planner.dropping(conn).await?;
         let ids: BTreeMap<Uuid, String> = snapshots
@@ -783,10 +788,9 @@ impl<P: Sync + 'static> Relay<'_, P> {
     /// with one, which another would only replace. Answers them.
     async fn bound(&self, conn: &mut Conn, replicas: &[Uuid]) -> Result<Vec<Uuid>, Error> {
         let over: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT o.replica_id FROM sync.outbox o LEFT JOIN sync.bodies b ON b.id = o.body \
+            "SELECT o.replica_id FROM sync.outbox o \
               WHERE o.replica_id = ANY($1) AND NOT o.snapshot GROUP BY o.replica_id \
-             HAVING count(*) > $2 \
-                 OR sum(length(o.head) + coalesce(length(b.bytes), 0) + length(o.tail)) > $3",
+             HAVING count(*) > $2 OR sum(o.size) > $3",
         )
         .bind(replicas)
         .bind(self.bound.messages)
@@ -810,7 +814,9 @@ impl<P: Sync + 'static> Relay<'_, P> {
     /// `concurrency` replicas are sent to at once, each its messages one
     /// after the other, so one slow replica holds back no other. A replica a
     /// send fails to keeps the rest, and waits out its backoff before it is
-    /// sent to again; one that is waiting is not sent to.
+    /// sent to again; one that is waiting is not sent to. A server that
+    /// sends in turns sends to those whose turn it is, and no further ahead
+    /// of what each confirms than it may ([`crate::turns`]).
     pub(crate) async fn publish<T: Transport>(
         &self,
         conn: &mut Conn,
@@ -819,17 +825,13 @@ impl<P: Sync + 'static> Relay<'_, P> {
         let epoch: Uuid = sqlx::query_scalar("SELECT epoch FROM sync.epoch")
             .fetch_one(&mut *conn)
             .await?;
-        let due: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT DISTINCT o.replica_id, coalesce(r.audience, '') FROM sync.outbox o \
-               LEFT JOIN sync.replicas r USING (replica_id) \
-              WHERE r.retry_after IS NULL OR r.retry_after <= now() ORDER BY 1",
-        )
-        .fetch_all(&mut *conn)
-        .await?;
+        let due = match &self.turns {
+            Some(turns) => crate::turns::due(conn, turns).await?,
+            None => crate::turns::everyone(conn).await?,
+        };
         let conn = tokio::sync::Mutex::new(conn);
-        let jobs = due.into_iter().map(|(replica, audience)| {
-            let job: Job<'_, _> =
-                Box::pin(self.publish_to(&conn, transport, audience, replica, epoch));
+        let jobs = due.into_iter().map(|due| {
+            let job: Job<'_, _> = Box::pin(self.publish_to(&conn, transport, due, epoch));
             job
         });
         let mut published = Published::default();
@@ -841,19 +843,17 @@ impl<P: Sync + 'static> Relay<'_, P> {
         Ok(published)
     }
 
-    /// Sends `replica` its outbox and records how that went: how many
-    /// messages went, and why a send failed, if one did.
+    /// Sends a replica what is `due` of its outbox and records how that
+    /// went: how many messages went, and why a send failed, if one did.
     async fn publish_to<T: Transport>(
         &self,
         conn: &tokio::sync::Mutex<&mut Conn>,
         transport: &T,
-        audience: String,
-        replica: Uuid,
+        due: Due,
         epoch: Uuid,
     ) -> Result<(usize, Option<(Uuid, String)>), Error> {
-        let (sent, failure) = self
-            .send(conn, transport, &audience, replica, epoch)
-            .await?;
+        let replica = due.replica_id;
+        let (sent, failure) = self.send(conn, transport, &due, epoch).await?;
         let mut conn = conn.lock().await;
         let conn: &mut Conn = &mut conn;
         let Some(e) = failure else {
@@ -919,17 +919,19 @@ impl<P: Sync + 'static> Relay<'_, P> {
         Ok((sent, Some((replica, why))))
     }
 
-    /// Sends `replica` its outbox in order until a send fails: how many
-    /// went, and the failure. The connection is taken only to read and
-    /// trim the outbox, never across a send.
+    /// Sends a replica what is `due` of its outbox in order until a send
+    /// fails: how many went, and the failure. The connection is taken only
+    /// to read and trim the outbox, never across a send.
     async fn send<T: Transport>(
         &self,
         conn: &tokio::sync::Mutex<&mut Conn>,
         transport: &T,
-        audience: &str,
-        replica: Uuid,
+        due: &Due,
         epoch: Uuid,
     ) -> Result<(usize, Option<Error>), Error> {
+        let replica = due.replica_id;
+        let at_once = i64::try_from(SENT_AT_ONCE).unwrap_or(i64::MAX);
+        let mut room = due.room;
         let mut sent = 0;
         let mut after = 0_i64;
         loop {
@@ -938,28 +940,38 @@ impl<P: Sync + 'static> Relay<'_, P> {
             let page: Vec<(i64, i64, Vec<u8>)> = sqlx::query_as(
                 "SELECT sequence, nonce, message FROM ( \
                      SELECT o.sequence, o.nonce, o.head || coalesce(b.bytes, '') || o.tail AS message, \
-                            sum(length(o.head) + coalesce(length(b.bytes), 0) + length(o.tail)) \
-                              OVER (ORDER BY o.sequence) AS through \
+                            sum(o.size) OVER (ORDER BY o.sequence) AS through \
                        FROM sync.outbox o LEFT JOIN sync.bodies b ON b.id = o.body \
-                      WHERE o.replica_id = $1 AND o.sequence > $2 \
+                      WHERE o.replica_id = $1 AND o.sequence > $2 AND o.sequence <= $4 \
                       ORDER BY o.sequence LIMIT 64) AS page \
                   WHERE through - length(message) < $3 ORDER BY sequence",
             )
             .bind(replica)
             .bind(after)
-            .bind(i64::try_from(SENT_AT_ONCE).unwrap_or(i64::MAX))
+            .bind(room.map_or(at_once, |room| room.clamp(1, at_once)))
+            .bind(due.through)
             .fetch_all(&mut **conn.lock().await)
             .await?;
             if page.is_empty() {
                 return Ok((sent, None));
             }
             let mut failure = None;
+            let mut full = false;
             let start = after;
             for (sequence, nonce, message) in page {
+                if let Some(room) = &mut room {
+                    let size = i64::try_from(message.len()).unwrap_or(i64::MAX);
+                    // One larger than all it may be ahead by goes alone.
+                    if size > *room && (due.ahead > 0 || sent > 0) {
+                        full = true;
+                        break;
+                    }
+                    *room -= size;
+                }
                 let id = format!("{epoch}-{sequence}-{nonce}");
                 let went = tokio::time::timeout(
                     self.timeout,
-                    transport.send(audience, replica, message, &id),
+                    transport.send(&due.audience, replica, message, &id),
                 )
                 .await
                 .unwrap_or_else(|_| {
@@ -976,9 +988,12 @@ impl<P: Sync + 'static> Relay<'_, P> {
                 sent += 1;
             }
             if after > start {
-                drop_outbox(&mut **conn.lock().await, &[replica], after, true).await?;
+                let dropped = Dropped::Taken {
+                    counted: self.turns.is_some(),
+                };
+                drop_outbox(&mut **conn.lock().await, &[replica], after, dropped).await?;
             }
-            if failure.is_some() {
+            if full || failure.is_some() {
                 return Ok((sent, failure));
             }
         }
@@ -1254,10 +1269,13 @@ impl Writer {
         outbox.write(conn).await?;
         // Each version recorded with the newest note of its row the pass
         // sees, looked up once per row however many replicas it goes to,
-        // and the fingerprint of what was sent.
+        // and the fingerprint of what was sent. One taken back and sent
+        // again before the replica confirmed it leaves no more.
         sqlx::query(
             "WITH u AS (SELECT * FROM unnest($1::uuid[], $2::text[], $3::text[], $4::bigint[], \
                                              $5::bigint[], $6::bool[]) AS u(r, t, k, s, h, l)), \
+                  back AS (DELETE FROM sync.gone g USING u \
+                            WHERE g.replica_id = u.r AND g.relation = u.t AND g.row_key = u.k), \
                   n AS MATERIALIZED (SELECT t, k, (SELECT max(id) FROM sync.notes n \
                                        WHERE n.kind = 'row' AND n.relation = r.t AND n.row_key = r.k) AS noted \
                           FROM (SELECT DISTINCT t, k FROM u) AS r) \
@@ -1355,6 +1373,7 @@ struct Outboxed {
     carries: Vec<Option<usize>>,
     tails: Vec<Vec<u8>>,
     snapshots: Vec<bool>,
+    sizes: Vec<i64>,
     bodies: Vec<Vec<u8>>,
     /// The bodies by a hash of their bytes.
     found: std::collections::HashMap<u64, Vec<usize>>,
@@ -1368,6 +1387,8 @@ impl Outboxed {
             _ => true,
         });
         let envelope::Parts { head, body, tail } = body.parts();
+        self.sizes
+            .push(i64::try_from(head.len() + body.len() + tail.len()).unwrap_or(i64::MAX));
         let carries = (!body.is_empty()).then(|| {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             body.hash(&mut hasher);
@@ -1407,9 +1428,9 @@ impl Outboxed {
         let carries: Vec<Option<i64>> =
             self.carries.iter().map(|at| at.map(|at| ids[at])).collect();
         sqlx::query(
-            "INSERT INTO sync.outbox (replica_id, sequence, nonce, head, body, tail, snapshot) \
+            "INSERT INTO sync.outbox (replica_id, sequence, nonce, head, body, tail, snapshot, size) \
              SELECT * FROM unnest($1::uuid[], $2::int8[], $3::int8[], $4::bytea[], $5::int8[], \
-                                  $6::bytea[], $7::boolean[])",
+                                  $6::bytea[], $7::boolean[], $8::int8[])",
         )
         .bind(&self.replicas)
         .bind(&self.sequences)
@@ -1418,27 +1439,40 @@ impl Outboxed {
         .bind(&carries)
         .bind(&self.tails)
         .bind(&self.snapshots)
+        .bind(&self.sizes)
         .execute(&mut *conn)
         .await?;
         Ok(())
     }
 }
 
+/// Why messages leave an outbox.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Dropped {
+    /// A provisioning sends whole what they carried.
+    Replaced,
+    /// The transport took them — `counted` until their replica confirms
+    /// them, by a relay that sends in turns.
+    Taken { counted: bool },
+}
+
 /// Drops the messages of `replicas` up to `through` from their outboxes, and
-/// every body no message left carries; records them sent when `sent` — in
-/// one statement, so a message the transport took is never left out of
-/// when the replica was last sent to.
+/// every body no message left carries; records them sent when the transport
+/// took them — in one statement, so a message it took is never left out of
+/// when the replica was last sent to, nor of what it has to confirm.
 pub(crate) async fn drop_outbox(
     conn: &mut Conn,
     replicas: &[Uuid],
     through: i64,
-    sent: bool,
+    why: Dropped,
 ) -> Result<(), Error> {
     // What a message it drops shares with one it keeps stays: the
     // statement sees the outbox as it was before it.
     sqlx::query(
         "WITH gone AS (DELETE FROM sync.outbox WHERE replica_id = ANY($1) AND sequence <= $2 \
-                        RETURNING body), \
+                        RETURNING replica_id, sequence, size, body), \
+              ahead AS (INSERT INTO sync.sent (replica_id, sequence, size) \
+                        SELECT replica_id, sequence, size FROM gone WHERE $4 ON CONFLICT DO NOTHING), \
               sent AS (INSERT INTO sync.replicas (replica_id, last_sent_at) \
                        SELECT r, now() FROM unnest($1::uuid[]) AS r WHERE $3 \
                        ON CONFLICT (replica_id) DO UPDATE SET last_sent_at = now()) \
@@ -1448,7 +1482,8 @@ pub(crate) async fn drop_outbox(
     )
     .bind(replicas)
     .bind(through)
-    .bind(sent)
+    .bind(why != Dropped::Replaced)
+    .bind(why == Dropped::Taken { counted: true })
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -1504,7 +1539,7 @@ impl Place {
 /// whole instead.
 async fn collapse(conn: &mut Conn, replica: Uuid, why: &str) -> Result<(), Error> {
     tracing::error!(%replica, why, "sync ALARM: a replica's messages dropped — it is provisioned again");
-    drop_outbox(conn, &[replica], i64::MAX, false).await?;
+    drop_outbox(conn, &[replica], i64::MAX, Dropped::Replaced).await?;
     for sql in [
         "DELETE FROM sync.held WHERE replica_id = $1",
         "DELETE FROM sync.gone WHERE replica_id = $1",
@@ -1586,6 +1621,31 @@ async fn quarantine(conn: &mut Conn, unsent: &[Unsent]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Sums up the counts kept of what each replica confirmed (`sync.tally`):
+/// one row a table for all of it, and one for each message on its way. What
+/// a pass or a filing adds meanwhile is summed up the next time. Answers how
+/// many rows went.
+pub(crate) async fn sum_up(conn: &mut Conn) -> Result<u64, Error> {
+    let done = sqlx::query(
+        "WITH t AS (SELECT t.id, t.replica_id, t.relation, \
+                           CASE WHEN r.applied_epoch = e.epoch AND t.sequence <= r.applied_sequence \
+                                THEN 0 ELSE t.sequence END AS bucket \
+                      FROM sync.tally t CROSS JOIN sync.epoch e \
+                      LEFT JOIN sync.replicas r USING (replica_id)), \
+              many AS (SELECT replica_id, relation, bucket, array_agg(id) AS ids FROM t \
+                        GROUP BY 1, 2, 3 HAVING count(*) > 1), \
+              gone AS (DELETE FROM sync.tally t USING many m WHERE t.id = ANY(m.ids) \
+                       RETURNING t.*, m.bucket) \
+         INSERT INTO sync.tally (replica_id, relation, sequence, held, referenced, gone) \
+         SELECT replica_id, relation, max(sequence), sum(held), sum(referenced), sum(gone) \
+           FROM gone GROUP BY replica_id, relation, bucket \
+         HAVING sum(held) <> 0 OR sum(referenced) <> 0 OR sum(gone) <> 0",
+    )
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
+}
+
 /// Lets the parked notes be planned again; answers how many. For when the
 /// relay starts — after a deploy, which may have fixed what they failed on —
 /// and on a timer.
@@ -1624,10 +1684,11 @@ pub(crate) const UNCONFIRMED: &str = "(c.last_sequence IS NOT NULL \
           OR coalesce(r.applied_sequence, 0) < c.last_sequence))";
 
 /// Provisions again every live replica that has left a message unconfirmed
-/// with nothing sent to it, and nothing confirmed by it, for `after`, and
-/// no send to it failing or waiting: a transport that lost the last messages
-/// it was sent leaves nothing else to bring them back, since nothing newer
-/// goes to it while nothing changes. While it stays silent, the next time
+/// — the last written for it, or, of a relay that sends in turns, one that
+/// holds up the rest — with nothing sent to it, and nothing confirmed by it,
+/// for `after`, and no send to it failing or waiting: a transport that lost
+/// the last messages it was sent leaves nothing else to bring them back,
+/// since nothing newer goes to it while nothing changes. While it stays silent, the next time
 /// waits twice as long as the last, up to 32 times `after`, so a replica
 /// that is merely away is not sent everything over and over; one that
 /// caught up since waits `after` again. One to be provisioned by adoption is
@@ -1638,9 +1699,10 @@ pub(crate) async fn heal(conn: &mut Conn, engine: &Engine, after: Duration) -> R
         "WITH silent AS ( \
              SELECT r.replica_id AS id, s.partition FROM sync.replicas r \
                JOIN sync.chains c USING (replica_id) \
-               JOIN {} ON s.id = r.replica_id \
+               JOIN {} ON s.id = r.replica_id CROSS JOIN sync.epoch e \
               WHERE {UNCONFIRMED} AND r.failures = 0 AND r.adopting IS NULL \
-                AND NOT EXISTS (SELECT 1 FROM sync.outbox o WHERE o.replica_id = r.replica_id) \
+                AND (NOT EXISTS (SELECT 1 FROM sync.outbox o WHERE o.replica_id = r.replica_id) \
+                     OR EXISTS (SELECT 1 FROM sync.sent s WHERE s.replica_id = r.replica_id AND {AHEAD})) \
                 AND greatest(r.last_sent_at, r.applied_at) \
                     < now() - make_interval(secs => $1 * power(2, least(r.heals, 5)))), \
          noted AS ({} RETURNING replica_id), \

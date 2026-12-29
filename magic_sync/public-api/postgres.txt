@@ -263,13 +263,7 @@ impl<P> !core::panic::unwind_safe::RefUnwindSafe for magic_sync::plan::Audience<
 impl<P> !core::panic::unwind_safe::UnwindSafe for magic_sync::plan::Audience<P>
 pub struct magic_sync::plan::Engine
 impl magic_sync::plan::Engine
-pub async fn magic_sync::plan::Engine::forget(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>) -> core::result::Result<alloc::vec::Vec<uuid::Uuid>, magic_sync::Error>
-pub async fn magic_sync::plan::Engine::hold(&self, &mut magic_sync::Conn, uuid::Uuid, core::option::Option<uuid::Uuid>, magic_sync::lifecycle::Mark) -> core::result::Result<(), magic_sync::Error>
-pub async fn magic_sync::plan::Engine::mark(&self, &mut magic_sync::Conn) -> core::result::Result<magic_sync::lifecycle::Mark, magic_sync::Error>
-pub async fn magic_sync::plan::Engine::resume(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>) -> core::result::Result<alloc::vec::Vec<uuid::Uuid>, magic_sync::Error>
-pub async fn magic_sync::plan::Engine::retention(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>) -> core::result::Result<magic_sync::lifecycle::Retention, magic_sync::Error>
-pub async fn magic_sync::plan::Engine::suspend(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>) -> core::result::Result<alloc::vec::Vec<uuid::Uuid>, magic_sync::Error>
-impl magic_sync::plan::Engine
+pub async fn magic_sync::plan::Engine::counts(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>, &str) -> core::result::Result<magic_sync::status::Counts, magic_sync::Error>
 pub async fn magic_sync::plan::Engine::health(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>, u32) -> core::result::Result<magic_sync::status::Health, magic_sync::Error>
 pub async fn magic_sync::plan::Engine::listing(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>, core::option::Option<magic_sync::status::ReplicaState>, magic_sync::status::Page) -> core::result::Result<magic_sync::status::Listing, magic_sync::Error>
 pub async fn magic_sync::plan::Engine::overview(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>, u32) -> core::result::Result<magic_sync::status::Overview, magic_sync::Error>
@@ -277,6 +271,13 @@ pub async fn magic_sync::plan::Engine::progress(&self, &mut magic_sync::Conn, ma
 pub async fn magic_sync::plan::Engine::row_progress(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>, &str, &str) -> core::result::Result<magic_sync::status::RowProgress, magic_sync::Error>
 pub async fn magic_sync::plan::Engine::states(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>) -> core::result::Result<magic_sync::status::States, magic_sync::Error>
 pub async fn magic_sync::plan::Engine::wishes(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>, core::option::Option<magic_sync::status::WishState>, magic_sync::status::Page) -> core::result::Result<magic_sync::status::WishListing, magic_sync::Error>
+impl magic_sync::plan::Engine
+pub async fn magic_sync::plan::Engine::forget(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>) -> core::result::Result<alloc::vec::Vec<uuid::Uuid>, magic_sync::Error>
+pub async fn magic_sync::plan::Engine::hold(&self, &mut magic_sync::Conn, uuid::Uuid, core::option::Option<uuid::Uuid>, magic_sync::lifecycle::Mark) -> core::result::Result<(), magic_sync::Error>
+pub async fn magic_sync::plan::Engine::mark(&self, &mut magic_sync::Conn) -> core::result::Result<magic_sync::lifecycle::Mark, magic_sync::Error>
+pub async fn magic_sync::plan::Engine::resume(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>) -> core::result::Result<alloc::vec::Vec<uuid::Uuid>, magic_sync::Error>
+pub async fn magic_sync::plan::Engine::retention(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>) -> core::result::Result<magic_sync::lifecycle::Retention, magic_sync::Error>
+pub async fn magic_sync::plan::Engine::suspend(&self, &mut magic_sync::Conn, magic_sync::status::Scope<'_>) -> core::result::Result<alloc::vec::Vec<uuid::Uuid>, magic_sync::Error>
 impl magic_sync::plan::Engine
 pub async fn magic_sync::plan::Engine::indexes<P: core::marker::Sync + 'static>(&mut magic_sync::Conn, &[magic_sync::plan::Audience<P>]) -> core::result::Result<alloc::string::String, magic_sync::Error>
 pub async fn magic_sync::plan::Engine::triggers<P: core::marker::Sync + 'static>(&mut magic_sync::Conn, &[magic_sync::plan::Audience<P>]) -> core::result::Result<alloc::string::String, magic_sync::Error>
@@ -547,6 +548,7 @@ pub magic_sync::run::server::Settings::send_timeout: core::time::Duration
 pub magic_sync::run::server::Settings::silent_after_keepalives: core::num::nonzero::NonZeroU32
 pub magic_sync::run::server::Settings::standby: core::time::Duration
 pub magic_sync::run::server::Settings::stuck_after: core::time::Duration
+pub magic_sync::run::server::Settings::turns: core::option::Option<magic_sync::run::server::Turns>
 pub magic_sync::run::server::Settings::unconfirmed_after: core::time::Duration
 pub magic_sync::run::server::Settings::watch_every: core::time::Duration
 impl core::clone::Clone for magic_sync::run::server::Settings
@@ -562,6 +564,29 @@ impl core::marker::Unpin for magic_sync::run::server::Settings
 impl core::marker::UnsafeUnpin for magic_sync::run::server::Settings
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::run::server::Settings
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::run::server::Settings
+#[non_exhaustive] pub struct magic_sync::run::server::Turns
+pub magic_sync::run::server::Turns::lapse_after: core::time::Duration
+pub magic_sync::run::server::Turns::replicas: core::num::nonzero::NonZeroU32
+pub magic_sync::run::server::Turns::small: u64
+pub magic_sync::run::server::Turns::unconfirmed_bytes: core::num::nonzero::NonZeroU64
+impl magic_sync::run::server::Turns
+pub const fn magic_sync::run::server::Turns::new(core::num::nonzero::NonZeroU32, core::num::nonzero::NonZeroU64) -> Self
+impl core::clone::Clone for magic_sync::run::server::Turns
+pub fn magic_sync::run::server::Turns::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::run::server::Turns
+impl core::cmp::PartialEq for magic_sync::run::server::Turns
+pub fn magic_sync::run::server::Turns::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::run::server::Turns
+pub fn magic_sync::run::server::Turns::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for magic_sync::run::server::Turns
+impl core::marker::StructuralPartialEq for magic_sync::run::server::Turns
+impl core::marker::Freeze for magic_sync::run::server::Turns
+impl core::marker::Send for magic_sync::run::server::Turns
+impl core::marker::Sync for magic_sync::run::server::Turns
+impl core::marker::Unpin for magic_sync::run::server::Turns
+impl core::marker::UnsafeUnpin for magic_sync::run::server::Turns
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::run::server::Turns
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::run::server::Turns
 #[non_exhaustive] pub struct magic_sync::run::server::WishOf<R>
 pub magic_sync::run::server::WishOf::answered_at: core::option::Option<chrono::datetime::DateTime<chrono::offset::utc::Utc>>
 pub magic_sync::run::server::WishOf::key: magic_sync::row::Key
@@ -636,6 +661,38 @@ impl core::marker::UnsafeUnpin for magic_sync::run::Backoff
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::run::Backoff
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::run::Backoff
 pub mod magic_sync::status
+#[non_exhaustive] pub enum magic_sync::status::Delivery
+pub magic_sync::status::Delivery::Sending
+pub magic_sync::status::Delivery::Settled
+pub magic_sync::status::Delivery::Stalled
+pub magic_sync::status::Delivery::Waiting
+impl core::clone::Clone for magic_sync::status::Delivery
+pub fn magic_sync::status::Delivery::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::status::Delivery
+impl core::cmp::Ord for magic_sync::status::Delivery
+pub fn magic_sync::status::Delivery::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for magic_sync::status::Delivery
+pub fn magic_sync::status::Delivery::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for magic_sync::status::Delivery
+pub fn magic_sync::status::Delivery::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for magic_sync::status::Delivery
+pub fn magic_sync::status::Delivery::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for magic_sync::status::Delivery
+impl core::marker::StructuralPartialEq for magic_sync::status::Delivery
+impl serde_core::ser::Serialize for magic_sync::status::Delivery
+pub fn magic_sync::status::Delivery::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::status::Delivery
+pub fn magic_sync::status::Delivery::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::status::Delivery::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::status::Delivery
+pub fn magic_sync::status::Delivery::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
+impl core::marker::Freeze for magic_sync::status::Delivery
+impl core::marker::Send for magic_sync::status::Delivery
+impl core::marker::Sync for magic_sync::status::Delivery
+impl core::marker::Unpin for magic_sync::status::Delivery
+impl core::marker::UnsafeUnpin for magic_sync::status::Delivery
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::status::Delivery
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::status::Delivery
 #[non_exhaustive] pub enum magic_sync::status::Lifecycle
 pub magic_sync::status::Lifecycle::Forgotten
 pub magic_sync::status::Lifecycle::Pending
@@ -884,6 +941,28 @@ impl core::marker::Unpin for magic_sync::status::Baseline
 impl core::marker::UnsafeUnpin for magic_sync::status::Baseline
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::status::Baseline
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::status::Baseline
+#[non_exhaustive] pub struct magic_sync::status::Counts
+pub magic_sync::status::Counts::contract: u32
+pub magic_sync::status::Counts::replicas: alloc::vec::Vec<magic_sync::status::TableCounts>
+pub magic_sync::status::Counts::table: alloc::string::String
+impl core::clone::Clone for magic_sync::status::Counts
+pub fn magic_sync::status::Counts::clone(&self) -> Self
+impl core::fmt::Debug for magic_sync::status::Counts
+pub fn magic_sync::status::Counts::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl serde_core::ser::Serialize for magic_sync::status::Counts
+pub fn magic_sync::status::Counts::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::status::Counts
+pub fn magic_sync::status::Counts::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::status::Counts::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::status::Counts
+pub fn magic_sync::status::Counts::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
+impl core::marker::Freeze for magic_sync::status::Counts
+impl core::marker::Send for magic_sync::status::Counts
+impl core::marker::Sync for magic_sync::status::Counts
+impl core::marker::Unpin for magic_sync::status::Counts
+impl core::marker::UnsafeUnpin for magic_sync::status::Counts
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::status::Counts
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::status::Counts
 #[non_exhaustive] pub struct magic_sync::status::Failing
 pub magic_sync::status::Failing::failures: i32
 pub magic_sync::status::Failing::last_error: core::option::Option<alloc::string::String>
@@ -1386,6 +1465,40 @@ impl core::marker::Unpin for magic_sync::status::States
 impl core::marker::UnsafeUnpin for magic_sync::status::States
 impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::status::States
 impl core::panic::unwind_safe::UnwindSafe for magic_sync::status::States
+#[non_exhaustive] pub struct magic_sync::status::TableCounts
+pub magic_sync::status::TableCounts::audience: alloc::string::String
+pub magic_sync::status::TableCounts::delivery: magic_sync::status::Delivery
+pub magic_sync::status::TableCounts::holds: i64
+pub magic_sync::status::TableCounts::pending: i64
+pub magic_sync::status::TableCounts::quarantined: i64
+pub magic_sync::status::TableCounts::queued: i64
+pub magic_sync::status::TableCounts::referenced: i64
+pub magic_sync::status::TableCounts::replica: uuid::Uuid
+pub magic_sync::status::TableCounts::sending: i64
+pub magic_sync::status::TableCounts::should: i64
+pub magic_sync::status::TableCounts::to_remove: i64
+impl core::clone::Clone for magic_sync::status::TableCounts
+pub fn magic_sync::status::TableCounts::clone(&self) -> Self
+impl core::cmp::Eq for magic_sync::status::TableCounts
+impl core::cmp::PartialEq for magic_sync::status::TableCounts
+pub fn magic_sync::status::TableCounts::eq(&self, &Self) -> bool
+impl core::fmt::Debug for magic_sync::status::TableCounts
+pub fn magic_sync::status::TableCounts::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for magic_sync::status::TableCounts
+impl serde_core::ser::Serialize for magic_sync::status::TableCounts
+pub fn magic_sync::status::TableCounts::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl utoipa::ToSchema for magic_sync::status::TableCounts
+pub fn magic_sync::status::TableCounts::name() -> alloc::borrow::Cow<'static, str>
+pub fn magic_sync::status::TableCounts::schemas(&mut alloc::vec::Vec<(alloc::string::String, utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>)>)
+impl utoipa::__dev::ComposeSchema for magic_sync::status::TableCounts
+pub fn magic_sync::status::TableCounts::compose(alloc::vec::Vec<utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>>) -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>
+impl core::marker::Freeze for magic_sync::status::TableCounts
+impl core::marker::Send for magic_sync::status::TableCounts
+impl core::marker::Sync for magic_sync::status::TableCounts
+impl core::marker::Unpin for magic_sync::status::TableCounts
+impl core::marker::UnsafeUnpin for magic_sync::status::TableCounts
+impl core::panic::unwind_safe::RefUnwindSafe for magic_sync::status::TableCounts
+impl core::panic::unwind_safe::UnwindSafe for magic_sync::status::TableCounts
 #[non_exhaustive] pub struct magic_sync::status::TableFiled
 pub magic_sync::status::TableFiled::last_filed_at: chrono::datetime::DateTime<chrono::offset::utc::Utc>
 pub magic_sync::status::TableFiled::table: alloc::string::String

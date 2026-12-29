@@ -731,7 +731,7 @@ replicas: Array<StateEntry>, };
  * applying. `holds - outdated` of `should` is how far along it is; the
  * numbers never count a row as held that the replica has not confirmed.
  * Every row the engine sent it is in exactly one of `holds`, `in_flight`
- * and `to_remove`.
+ * and `to_remove`, until it confirms having let go of it.
  */
 export type TableProgress = { 
 /**
@@ -739,7 +739,8 @@ export type TableProgress = {
  */
 table: string, 
 /**
- * Rows its rules say it should hold. For a table that only travels with
+ * Rows its rules say it should hold, and those it holds because another
+ * row it holds points at them. For a table that only travels with
  * others, what the engine decided to send it.
  */
 should: number, 
@@ -756,7 +757,8 @@ outdated: number,
  */
 in_flight: number, 
 /**
- * Rows it was sent and should no longer hold: on their way out.
+ * Rows it was sent and should no longer hold: on their way out, until
+ * it confirms it let go of them.
  */
 to_remove: number, 
 /**
@@ -794,6 +796,87 @@ contract: number,
  * Each replica of the scope.
  */
 replicas: Array<ReplicaProgress>, };
+
+/**
+ * How what a replica is owed of a table is being delivered.
+ */
+export type Delivery = "settled" | "waiting" | "sending" | "stalled";
+
+/**
+ * How much of one table one replica holds and is owed, as the engine last
+ * planned it: a change it has not planned yet is in `pending` and in no
+ * other number. A row refused is in `quarantined` alone.
+ */
+export type TableCounts = { 
+/**
+ * The replica.
+ */
+replica: string, 
+/**
+ * The audience it is of.
+ */
+audience: string, 
+/**
+ * How what it is owed of the table is being delivered.
+ */
+delivery: Delivery, 
+/**
+ * Rows its rules say it should hold: those of `holds`, `sending` and
+ * `queued`, and those set aside that it should. For a table that only
+ * travels with others, what the engine decided to send it.
+ */
+should: number, 
+/**
+ * Rows it should hold and has confirmed it holds, of whatever version.
+ */
+holds: number, 
+/**
+ * Rows it should hold, sent — or sent again, changed — and not
+ * confirmed yet.
+ */
+sending: number, 
+/**
+ * Rows it should hold whose message has not been sent yet.
+ */
+queued: number, 
+/**
+ * Rows its rules do not send it, held because another row it holds
+ * points at them: in none of the other numbers. None for a table that
+ * only travels with others.
+ */
+referenced: number, 
+/**
+ * Rows it was sent and should no longer hold, until it confirms it let
+ * go of them.
+ */
+to_remove: number, 
+/**
+ * Rows set aside for it until a fix.
+ */
+quarantined: number, 
+/**
+ * Changes not planned yet that may change these numbers, those that
+ * wait for a fix included.
+ */
+pending: number, };
+
+/**
+ * `Engine::counts`: how much of one table each replica of a scope holds
+ * and is owed.
+ */
+export type Counts = { 
+/**
+ * The contract this answer serializes as: `CONTRACT`.
+ */
+contract: number, 
+/**
+ * The table.
+ */
+table: string, 
+/**
+ * Each replica of the scope whose audience holds the table.
+ */
+replicas: Array<TableCounts>, };
 
 /**
  * Where one row stands on one replica.

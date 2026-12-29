@@ -1,5 +1,55 @@
 # Changelog
 
+## Unreleased
+
+Schemas: server 12, replica 6 (unchanged). Protocol 2 (unchanged). Dashboard
+contract 2 (unchanged: types added, and two counts of `progress` corrected).
+
+- **The counts of one table over a fleet.** `Engine::counts(&mut conn, scope,
+  table)` answers, per replica, how many rows of the table it should hold,
+  holds, is being sent (`sending`), has still to be sent (`queued`), holds
+  only because another row points at them (`referenced`) and has yet to let
+  go of (`to_remove`), with the changes not planned yet, and how it is being
+  delivered: `Settled`, `Waiting`, `Sending` or `Stalled`. The engine keeps the
+  counts as it records what each replica holds (`sync.tally`, written by
+  triggers on its own tables), so reading them does not depend on how large the
+  table is: over 200 replicas holding 30,000 rows each, 242 ms at worst —
+  every row planned and none sent — and 150 to 170 ms otherwise
+  (`bench_the_counts_of_a_table_of_30k_rows_over_200_units`, an unoptimized
+  build on a 32-core workstation). Planning costs what it did: a million rows
+  recorded for 100 replicas take 20 s with the counts and without them.
+  API: `Engine::counts`, `status::{Counts, TableCounts, Delivery}` (server).
+- **Sending in turns.** With `Settings::turns`, the relay sends to a few
+  replicas at once, and leaves no more than so many bytes sent and not
+  confirmed for each: a large table given to many replicas no longer fills
+  whatever holds their messages until they take them. The others wait for a
+  turn, first come first served; a turn is over once the replica confirms
+  what it covered, and one that confirms nothing for `Turns::lapse_after`, or
+  that cannot be reached, loses it to the next. `Turns::small` lets a small
+  change past the queue. `None`, the default, sends as before.
+  API: `run::server::{Settings::turns, Turns}` (server).
+- **A removal is pending until it is confirmed.** `progress` counted a row in
+  `to_remove` only until its removal was planned; it now counts it until the
+  replica confirms it let go of it, and `row_progress` answers `Leaving` until
+  then.
+- **A row held through a reference is held.** A row its table's rules do not
+  send, which a replica holds because another row it holds points at it, was
+  counted in `to_remove` and answered `Leaving` for as long as it stayed. It
+  now counts in `should` and `holds`, and answers `Holds`.
+
+A host that runs the engine's steps in migrations of its own runs step 12
+(`plan::migration(12)`); the triggers it printed do not change. The step
+counts every row recorded once, so it takes a while on a large `sync.held`.
+The first relay of this build compares once more the rows held of the tables
+other rows point at, to tell apart those held only so, and sends nothing for
+it. A host that grants roles table by table grants the engine's role
+`SELECT`, `INSERT`, `UPDATE` and `DELETE` on `sync.tally`, `sync.sent` and
+`sync.turns` and `USAGE` on the sequence `sync.tally_id_seq`; the role a
+replica's uploads are filed with, `INSERT` on `sync.tally`, `SELECT` and
+`DELETE` on `sync.sent` and that same `USAGE`; and a role that reads a
+status, `SELECT` on `sync.tally`, `sync.turns` and `sync.gone`
+([Upgrading](book/src/guide/upgrading.md)).
+
 ## 0.9.2 — 2026-12-27
 
 Schemas: server 11, replica 6 (unchanged). Protocol 2 (unchanged). Dashboard

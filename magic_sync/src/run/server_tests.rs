@@ -1525,7 +1525,25 @@ async fn a_server_refuses_settings_it_cannot_run_with(pool: PgPool) {
     world(&pool).await;
     /// A setting made zero, or too long.
     type Zeroed = (&'static str, fn(&mut Settings));
-    let cases: [Zeroed; 12] = [
+    fn turns(bytes: u64) -> Option<Turns> {
+        Some(Turns::new(
+            NonZeroU32::MIN,
+            std::num::NonZeroU64::new(bytes).unwrap(),
+        ))
+    }
+    let cases: [Zeroed; 15] = [
+        ("turns.lapse_after", |s| {
+            s.turns = turns(1 << 24).map(|turns| Turns {
+                lapse_after: Duration::ZERO,
+                ..turns
+            });
+        }),
+        ("turns.unconfirmed_bytes", |s| {
+            s.turns = turns(s.limits.bytes() as u64 - 1);
+        }),
+        ("turns.unconfirmed_bytes", |s| {
+            s.turns = turns(s.outbox_bytes.get());
+        }),
         ("idle", |s| s.idle = Duration::ZERO),
         ("send_timeout", |s| s.send_timeout = Duration::ZERO),
         ("unconfirmed_after", |s| {
