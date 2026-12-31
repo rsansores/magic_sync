@@ -1288,6 +1288,8 @@ mod server {
             sqlx::raw_sql(sql).execute(&pool).await.unwrap();
             *kept.takes.lock().unwrap() = *takes;
             if *step == "filed" {
+                file_from_former(&filer, &pool, &uploads).await;
+                assert!(kept.sent.lock().unwrap().is_empty(), "nothing sent");
                 file_uploads(&filer, &pool, &uploads).await;
             }
             loop {
@@ -1537,6 +1539,62 @@ mod server {
         bytes.extend(body);
         bytes.extend(UNKNOWN);
         bytes
+    }
+
+    /// Files the golden uploads as sent by a former holder of the replica's
+    /// id: its records are filed, and nothing else the server has changes —
+    /// not the setting and the answer they carry, nor what it records of the
+    /// replica. The receipt is, byte for byte, the golden answer of this step,
+    /// which the sqlite side's suite hands to a replica that then has nothing
+    /// left to send.
+    async fn file_from_former(server: &Server<Anyone, Kept>, pool: &crate::DbPool, uploads: &str) {
+        let recorded = || async {
+            let mut all = Vec::new();
+            for table in [
+                "sync.replicas",
+                "sync.chains",
+                "sync.held",
+                "sync.gone",
+                "sync.quarantine",
+                "sync.notes",
+                "sync.digests",
+                "sync.accepted",
+                "sync.inbox",
+                "sync.sync_wishes",
+                "fixture.screens",
+                "fixture.tasks",
+            ] {
+                let rows: Vec<String> =
+                    sqlx::query_scalar(&format!("SELECT t::text FROM {table} t ORDER BY 1"))
+                        .fetch_all(pool)
+                        .await
+                        .unwrap();
+                all.push((table, rows));
+            }
+            all
+        };
+        let replica: Uuid = REPLICA.parse().unwrap();
+        let before = recorded().await;
+        let mut receipts = Vec::new();
+        for (name, _, bytes) in golden(uploads) {
+            let taken = server.receive_from_former(replica, &bytes).await.unwrap();
+            let tables: Vec<&str> = taken.filed.iter().map(|f| f.table.as_str()).collect();
+            if name == "upload" {
+                assert_eq!(tables, ["readings", "events"], "the records, and no more");
+                assert!(taken.filed.iter().all(|f| f.written.len() == 1));
+            } else {
+                assert!(tables.is_empty(), "{name}: {tables:?}");
+            }
+            receipts.extend(taken.receipt);
+        }
+        assert_eq!(recorded().await, before, "nothing else taken");
+        let sent = std::fs::read_to_string(GOLDEN).expect("the golden messages");
+        let answers: Vec<Vec<u8>> = golden(&sent)
+            .into_iter()
+            .filter(|(step, outcome, _)| step == "filed" && outcome == "filed")
+            .map(|(_, _, bytes)| bytes)
+            .collect();
+        assert_eq!(receipts, answers);
     }
 
     /// Files each golden upload, and holds the server to what its line says

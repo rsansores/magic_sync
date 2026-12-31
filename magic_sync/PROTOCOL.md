@@ -1000,6 +1000,20 @@ unanswered, so it waits on the replica until a server that takes it runs. A
 replica's limits are the server's, or less. So is an upload from a sender that
 is no replica of the server's.
 
+A device that was the replica and is not any more — another took its place
+under the same UUID, or none has yet — may still have rows of its own to hand
+in. The transport says which of the two an upload came from: nothing in it
+does. From a former holder the server files the rows of the tables a replica
+only sends up, under the replica and by the rules above, and keeps what it
+cannot file apart from what the present holder sent: of a row both sent,
+neither replaces the other's. It leaves out rows of settings and of tables
+written on both sides, and every delete, and takes nothing the upload says of
+the replica: those are of another copy than the one it records, and would have
+the present holder provisioned again. It answers `Filed` naming the upload,
+what it left out included, to that device alone: two devices number their
+uploads each on its own, so the present holder **must not** be sent it (4.4: it
+would forget rows nobody filed).
+
 The server keeps the last backlog it was told, with the time, and shows the
 replica as catching up while a row of it has waited longer than the server
 lets one wait, reckoned from the age the replica said, or cannot go as it

@@ -1145,6 +1145,330 @@ async fn a_delete_the_server_refuses_is_kept_and_the_rest_filed(pool: PgPool) {
     assert_eq!(wire.filed(a), [3]);
 }
 
+/// An upload of `rows` of `replica`'s logs, and of its deletes of others.
+fn logs(number: u64, replica: Uuid, rows: &[(Uuid, &str)], deletes: &[Uuid]) -> Vec<u8> {
+    let key = |id: &Uuid| envelope::Key {
+        parts: vec![replica.to_string(), id.to_string()],
+    };
+    envelope::Up {
+        tables: vec![WireTable {
+            table: "logs".to_owned(),
+            upserts: rows
+                .iter()
+                .map(|(id, value)| {
+                    LogRow {
+                        replica_id: replica.to_string(),
+                        id: id.to_string(),
+                        value: (*value).to_owned(),
+                    }
+                    .encode_to_vec()
+                })
+                .collect(),
+            keys: rows.iter().map(|(id, _)| key(id)).collect(),
+            deletes: deletes.iter().map(key).collect(),
+            ..WireTable::default()
+        }],
+        uploads: vec![number],
+        protocol: envelope::PROTOCOL,
+        ..envelope::Up::default()
+    }
+    .encode_to_vec()
+}
+
+/// The uploads a receipt names.
+fn receipted(taken: &FiledFromFormer) -> Vec<u64> {
+    let receipt = taken.receipt.as_deref().expect("a receipt");
+    match ToReplica::decode(receipt).expect("a message").body {
+        Some(Body::Filed(filed)) => filed.uploads,
+        other => panic!("no receipt: {other:?}"),
+    }
+}
+
+/// A device that is a replica no more hands in its records: filed under the
+/// replica, once however often and from whichever device they come; its
+/// deletes left out; and its receipt handed to the host, the transport asked
+/// nothing.
+#[sqlx::test(migrations = false)]
+async fn a_former_holders_records_are_filed_and_its_receipt_handed_to_the_host(pool: PgPool) {
+    let (_, [a, _]) = world(&pool).await;
+    let wire = Wire::default();
+    let server = Server::new(
+        pool.clone(),
+        vec![crate::plan::Audience::new("test", REPLICAS, codecs())],
+        wire.clone(),
+        Anyone::new(pool.clone()),
+        settings(),
+    )
+    .await
+    .unwrap();
+    let (both, old, new) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    server
+        .receive(a, &logs(7, a, &[(both, "one"), (new, "two")], &[]))
+        .await
+        .unwrap();
+    assert_eq!(wire.filed(a), [7]);
+
+    let late = logs(7, a, &[(both, "one"), (old, "three")], &[new]);
+    let taken = server.receive_from_former(a, &late).await.unwrap();
+    assert_eq!(receipted(&taken), [7]);
+    let written: Vec<(&str, Vec<String>, usize)> = taken
+        .filed
+        .iter()
+        .map(|f| {
+            let written = f.written.iter().map(crate::row::key_text).collect();
+            (f.table.as_str(), written, f.gone.len())
+        })
+        .collect();
+    assert_eq!(written, [("logs", vec![format!("{a}|{old}")], 0)]);
+    let again = server.receive_from_former(a, &late).await.unwrap();
+    assert_eq!(receipted(&again), [7], "sent again, receipted again");
+
+    let kept: Vec<(Uuid, Uuid, String)> =
+        sqlx::query_as("SELECT replica_id, id, value FROM fixture.logs ORDER BY value")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        kept,
+        [
+            (a, both, "one".to_owned()),
+            (a, old, "three".to_owned()),
+            (a, new, "two".to_owned()),
+        ]
+    );
+    assert_eq!(wire.filed(a), [7], "the holder's receipt, and no other");
+    assert_eq!(count(&pool, "SELECT count(*) FROM sync.inbox").await, 0);
+}
+
+/// What of a former holder's records cannot be filed waits in the inbox
+/// beside the holder's, neither in place of the other nor counted against it,
+/// and is filed after a fix without a word on when the replica was last
+/// filed from.
+#[sqlx::test(migrations = false)]
+async fn a_former_holders_unfiled_records_are_kept_apart_from_the_holders(pool: PgPool) {
+    let (_, [a, _]) = world(&pool).await;
+    let server = Server::new(
+        pool.clone(),
+        vec![crate::plan::Audience::new("test", REPLICAS, codecs())],
+        Wire::default(),
+        Anyone::new(pool.clone()),
+        Settings {
+            inbox: NonZeroU32::new(1).unwrap(),
+            ..settings()
+        },
+    )
+    .await
+    .unwrap();
+    let row = reading(a, "poison");
+    let kept = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, bool>("SELECT former FROM sync.inbox ORDER BY former")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let taken = server
+        .receive_from_former(a, &upload(1, "readings", vec![row.clone()]))
+        .await
+        .unwrap();
+    assert_eq!(receipted(&taken), [1], "kept, so receipted");
+    assert_eq!(kept().await, [true]);
+    server
+        .receive(a, &upload(1, "readings", vec![row.clone()]))
+        .await
+        .expect("the former holder's part fills none of the replica's");
+    assert_eq!(kept().await, [false, true], "the row once from each");
+    let full = server
+        .receive_from_former(a, &upload(2, "readings", vec![reading(a, "poison")]))
+        .await;
+    assert!(matches!(&full, Err(e) if e.is_transient()), "{full:?}");
+
+    sqlx::query("DELETE FROM sync.inbox WHERE NOT former")
+        .execute(&pool)
+        .await
+        .unwrap();
+    BUGGY.set(false);
+    let mut lock = Lock::take(&pool, LOCK_KEY).await.unwrap().unwrap();
+    refile(&server, &mut lock).await;
+    BUGGY.set(true);
+    assert_eq!(kept().await, [false; 0]);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM fixture.readings").await,
+        1
+    );
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM sync.replicas WHERE filed IS NOT NULL"
+        )
+        .await,
+        0
+    );
+}
+
+/// A former holder's row of a table this build does not mirror is kept; once
+/// a build mirrors the table, and not as a record, the row is let go of.
+#[sqlx::test(migrations = false)]
+async fn a_former_holders_row_of_a_table_mirrored_later_is_filed_only_as_a_record(pool: PgPool) {
+    let (partition, [a, _]) = world(&pool).await;
+    let row = ItemRow {
+        id: Uuid::now_v7().to_string(),
+        partition_id: partition.to_string(),
+        name: "not its to say".to_owned(),
+    };
+    let mut up = envelope::Up::decode(
+        upload(
+            1,
+            "elsewhere",
+            vec![reading(a, "kept"), reading(a, "kept too")],
+        )
+        .as_slice(),
+    )
+    .unwrap();
+    let server = Server::new(
+        pool.clone(),
+        vec![crate::plan::Audience::new("test", REPLICAS, codecs())],
+        Wire::default(),
+        Anyone::new(pool.clone()),
+        settings(),
+    )
+    .await
+    .unwrap();
+    let taken = server
+        .receive_from_former(a, &up.encode_to_vec())
+        .await
+        .unwrap();
+    assert_eq!(receipted(&taken), [1]);
+    assert_eq!(count(&pool, "SELECT count(*) FROM sync.inbox").await, 2);
+
+    // As if the two had been kept under names a later build mirrors: one a
+    // record's, one a catalog's.
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM sync.inbox ORDER BY id")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let item_key = envelope::Key {
+        parts: vec![row.id.clone()],
+    };
+    let table = up.tables.pop().unwrap();
+    for (id, name, key, bytes) in [
+        (
+            ids[0],
+            "readings",
+            table.keys[0].clone(),
+            table.upserts[0].clone(),
+        ),
+        (ids[1], "items", item_key, row.encode_to_vec()),
+    ] {
+        let part = envelope::Up {
+            tables: vec![WireTable {
+                table: name.to_owned(),
+                upserts: vec![bytes],
+                keys: vec![key],
+                ..WireTable::default()
+            }],
+            protocol: envelope::PROTOCOL,
+            ..envelope::Up::default()
+        };
+        sqlx::query("UPDATE sync.inbox SET relation = $2, upload = $3 WHERE id = $1")
+            .bind(id)
+            .bind(name)
+            .bind(part.encode_to_vec())
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let mut lock = Lock::take(&pool, LOCK_KEY).await.unwrap().unwrap();
+    refile(&server, &mut lock).await;
+    assert_eq!(count(&pool, "SELECT count(*) FROM sync.inbox").await, 0);
+    assert_eq!(
+        (
+            count(&pool, "SELECT count(*) FROM fixture.readings").await,
+            count(&pool, "SELECT count(*) FROM fixture.items").await
+        ),
+        (1, 0)
+    );
+}
+
+/// An upload from a former holder meets the refusals the replica's own does:
+/// dropped without a receipt beyond the limits, from no replica or in no
+/// protocol; sent again when it speaks a later one; kept whole and
+/// receipted when filing it fails for good.
+#[sqlx::test(migrations = false)]
+async fn a_former_holders_upload_is_refused_as_the_replicas_own_is(pool: PgPool) {
+    let (_, [a, b]) = world(&pool).await;
+    let senders = Broken {
+        pool: pool.clone(),
+        failing: Arc::new(Mutex::new([b].into())),
+    };
+    let server = Server::new(
+        pool.clone(),
+        vec![crate::plan::Audience::new("test", REPLICAS, codecs())],
+        Wire::default(),
+        senders.clone(),
+        Settings {
+            limits: Limits::new(2, 8192).unwrap(),
+            ..settings()
+        },
+    )
+    .await
+    .unwrap();
+    let spoken = |protocol: u32| {
+        let mut up =
+            envelope::Up::decode(upload(4, "readings", vec![reading(a, "x")]).as_slice()).unwrap();
+        up.protocol = protocol;
+        up.encode_to_vec()
+    };
+    let stranger = Uuid::now_v7();
+    for (sender, bytes) in [
+        (
+            a,
+            upload(1, "readings", vec![reading(a, &"x".repeat(9000))]),
+        ),
+        (
+            a,
+            upload(2, "readings", (0..3).map(|_| reading(a, "x")).collect()),
+        ),
+        (a, vec![0xff]),
+        (a, spoken(0)),
+        (
+            stranger,
+            upload(3, "readings", vec![reading(stranger, "x")]),
+        ),
+    ] {
+        let taken = server.receive_from_former(sender, &bytes).await.unwrap();
+        assert!(
+            taken.receipt.is_none() && taken.filed.is_empty(),
+            "{taken:?}"
+        );
+    }
+    let later = server
+        .receive_from_former(a, &spoken(envelope::PROTOCOL + 1))
+        .await;
+    assert!(matches!(later, Err(Error::Protocol { .. })), "{later:?}");
+    assert_eq!(count(&pool, "SELECT count(*) FROM sync.inbox").await, 0);
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM fixture.readings").await,
+        0
+    );
+
+    let taken = server
+        .receive_from_former(b, &upload(5, "readings", vec![reading(b, "kept")]))
+        .await
+        .unwrap();
+    assert_eq!(receipted(&taken), [5]);
+    assert!(taken.filed.is_empty());
+    senders.failing.lock().unwrap().clear();
+    let mut lock = Lock::take(&pool, LOCK_KEY).await.unwrap().unwrap();
+    refile(&server, &mut lock).await;
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM fixture.readings").await,
+        1
+    );
+}
+
 /// A replica that leaves what it was sent unconfirmed while nothing new goes
 /// to it is provisioned again by the running server: the transport may have
 /// lost it.
