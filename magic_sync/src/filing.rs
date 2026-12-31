@@ -341,19 +341,24 @@ fn tables_of(filed: &[Filed]) -> Vec<&str> {
         .collect()
 }
 
-/// What [`file`] does with an upload from `sender` whose filing failed as a
-/// whole, in a transaction of its own, for `reason`: its rows kept in the
-/// inbox, and what it says of its sender filed.
+/// What [`file`] or [`file_from_former`] does with an upload from `sender`
+/// whose filing failed as a whole, in a transaction of its own, for `reason`:
+/// its rows kept in the inbox, and what the replica's holder says of itself
+/// filed.
 pub(crate) async fn file_failed<P: Sync + 'static>(
     conn: &mut Conn,
     codecs: &[Codec<P>],
     upload: &Up,
-    sender: Uuid,
+    (sender, by): (Uuid, By),
     reason: &str,
     inbox: i64,
 ) -> Result<(), Error> {
+    if by == By::Former {
+        one_at_a_time(conn, sender).await?;
+        return keep_whole(conn, codecs, (sender, by), upload, reason, inbox).await;
+    }
     let standing = standing(conn, sender).await?;
-    keep_whole(conn, codecs, (sender, By::Holder), upload, reason, inbox).await?;
+    keep_whole(conn, codecs, (sender, by), upload, reason, inbox).await?;
     let confirmed = confirmation(sender, &standing, upload);
     said_apart(conn, codecs, sender, &standing, confirmed, upload).await?;
     heard(conn, sender, upload, forward(&standing, confirmed), &[]).await
@@ -482,7 +487,8 @@ async fn file_rows<P: Sync + 'static>(
 /// Drops what the inbox kept of the rows `upload` from `sender` carries:
 /// older versions of them, or of their deletes. What the replica's holder sent
 /// and what a former one did are kept apart: neither says which of the two is
-/// the newer, so neither drops the other's. Answers how many parts it
+/// the newer, so neither drops the other's. Every former holder of an id is
+/// one sender here: nothing tells them apart. Answers how many parts it
 /// dropped, and their bytes.
 async fn supersede<P: Sync + 'static>(
     conn: &mut Conn,
@@ -2043,24 +2049,29 @@ async fn keep(
     keeping: &mut Keeping<'_>,
 ) -> Result<(), Error> {
     use prost::Message as _;
+    let former = match keeping {
+        Keeping::New { by, .. } => *by == By::Former,
+        Keeping::Again(kept) => kept.former,
+    };
     for part in unfiled {
         tracing::error!(
             %replica,
+            former,
             table = stored(&part.table),
             reason = part.reason,
             "sync: what a replica uploaded the server could not file — kept until a fix files it"
         );
         let upload = part.up.encode_to_vec();
-        let (former, since) = match keeping {
-            Keeping::Again(kept) => (kept.former, Some(&**kept)),
+        let since = match keeping {
+            Keeping::Again(kept) => Some(&**kept),
             Keeping::New {
-                by,
                 bound,
                 parts,
                 bytes,
+                ..
             } => {
                 if *parts >= *bound || *bytes >= INBOX_BYTES {
-                    tracing::error!(%replica, parts, bytes, "sync ALARM: a replica's inbox is full — its uploads wait on it until a fix files what is kept");
+                    tracing::error!(%replica, former, parts, bytes, "sync ALARM: a replica's inbox is full — its uploads wait on it until a fix files what is kept");
                     return Err(Error::host(
                         true,
                         format!(
@@ -2072,7 +2083,7 @@ async fn keep(
                 }
                 *parts += 1;
                 *bytes += i64::try_from(upload.len()).unwrap_or(i64::MAX);
-                (*by == By::Former, None)
+                None
             }
         };
         sqlx::query(
@@ -2150,7 +2161,8 @@ pub(crate) async fn newest(conn: &mut Conn) -> Result<i64, Error> {
 }
 
 /// Files `kept` again, in the caller's transaction, under its replica and
-/// what the server knows of it now; answers whether all of it was filed. It
+/// what the server knows of it now; answers whether nothing of it waits any
+/// more: filed, replaced since, or not a former holder's to say. It
 /// leaves the inbox, and what still cannot be filed is kept again with its
 /// age. Only the rows it carried are filed: what it said of its moment —
 /// what it refused, applied, missed, held, had not sent — is out of date by

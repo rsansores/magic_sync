@@ -1240,6 +1240,66 @@ async fn a_former_holders_records_are_filed_and_its_receipt_handed_to_the_host(p
     assert_eq!(count(&pool, "SELECT count(*) FROM sync.inbox").await, 0);
 }
 
+/// The warnings logged while it is the default, each as its fields.
+#[derive(Clone, Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{field}={value:?} ");
+            }
+        }
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// What a former holder may not say is left out with a log of each table: the
+/// rows of one that is no record's, and every delete.
+#[test]
+fn what_is_not_a_former_holders_to_say_is_left_out_and_logged() {
+    let a = Uuid::now_v7();
+    let mut up =
+        envelope::Up::decode(logs(1, a, &[(Uuid::now_v7(), "one")], &[Uuid::now_v7()]).as_slice())
+            .unwrap();
+    up.tables.push(WireTable {
+        table: "items".to_owned(),
+        upserts: vec![Vec::new(), Vec::new()],
+        ..WireTable::default()
+    });
+    let warnings = Warnings::default();
+    let left =
+        tracing::subscriber::with_default(warnings.clone(), || filing::records(&codecs(), a, up));
+    let left: Vec<(&str, usize, usize)> = left
+        .tables
+        .iter()
+        .map(|t| (t.table.as_str(), t.upserts.len(), t.deletes.len()))
+        .collect();
+    assert_eq!(left, [("logs", 1, 0)]);
+    let logged = warnings.0.lock().unwrap();
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    for (line, said) in logged.iter().zip([
+        ["table=\"logs\"", "rows=0", "deletes=1"],
+        ["table=\"items\"", "rows=2", "deletes=0"],
+    ]) {
+        assert!(said.iter().all(|s| line.contains(s)), "{line}");
+    }
+}
+
 /// What of a former holder's records cannot be filed waits in the inbox
 /// beside the holder's, neither in place of the other nor counted against it,
 /// and is filed after a fix without a word on when the replica was last

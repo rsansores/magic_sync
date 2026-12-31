@@ -1541,6 +1541,66 @@ mod server {
         bytes
     }
 
+    /// What the server has besides the records it files, table by table.
+    async fn recorded(pool: &crate::DbPool) -> Vec<(&'static str, Vec<String>)> {
+        let mut all = Vec::new();
+        for table in [
+            "sync.replicas",
+            "sync.chains",
+            "sync.held",
+            "sync.gone",
+            "sync.quarantine",
+            "sync.notes",
+            "sync.digests",
+            "sync.accepted",
+            "sync.inbox",
+            "sync.sync_wishes",
+            "fixture.screens",
+            "fixture.tasks",
+        ] {
+            let rows: Vec<String> =
+                sqlx::query_scalar(&format!("SELECT t::text FROM {table} t ORDER BY 1"))
+                    .fetch_all(pool)
+                    .await
+                    .unwrap();
+            all.push((table, rows));
+        }
+        all
+    }
+
+    /// An upload with no records, sent by a former holder of the replica's
+    /// id and telling a backlog besides, changes nothing the server has, and
+    /// is receipted when it bears a number.
+    async fn nothing_taken_from_former(
+        server: &Server<Anyone, Kept>,
+        pool: &crate::DbPool,
+        (name, bytes): (&str, &[u8]),
+    ) {
+        use crate::envelope::{Backlog, TableBacklog, Up};
+        let mut up = Up::decode(bytes).unwrap();
+        up.backlog = Some(Backlog {
+            tables: vec![TableBacklog {
+                table: "readings".to_owned(),
+                unsent: 3,
+                ..TableBacklog::default()
+            }],
+        });
+        let readings = || async {
+            sqlx::query_scalar::<_, String>("SELECT t::text FROM fixture.readings t ORDER BY 1")
+                .fetch_all(pool)
+                .await
+                .unwrap()
+        };
+        let before = (recorded(pool).await, readings().await);
+        let taken = server
+            .receive_from_former(REPLICA.parse().unwrap(), &up.encode_to_vec())
+            .await
+            .unwrap();
+        assert!(taken.filed.is_empty(), "{name}: {:?}", taken.filed);
+        assert_eq!(taken.receipt.is_some(), !up.uploads.is_empty(), "{name}");
+        assert_eq!((recorded(pool).await, readings().await), before, "{name}");
+    }
+
     /// Files the golden uploads as sent by a former holder of the replica's
     /// id: its records are filed, and nothing else the server has changes —
     /// not the setting and the answer they carry, nor what it records of the
@@ -1548,33 +1608,8 @@ mod server {
     /// which the sqlite side's suite hands to a replica that then has nothing
     /// left to send.
     async fn file_from_former(server: &Server<Anyone, Kept>, pool: &crate::DbPool, uploads: &str) {
-        let recorded = || async {
-            let mut all = Vec::new();
-            for table in [
-                "sync.replicas",
-                "sync.chains",
-                "sync.held",
-                "sync.gone",
-                "sync.quarantine",
-                "sync.notes",
-                "sync.digests",
-                "sync.accepted",
-                "sync.inbox",
-                "sync.sync_wishes",
-                "fixture.screens",
-                "fixture.tasks",
-            ] {
-                let rows: Vec<String> =
-                    sqlx::query_scalar(&format!("SELECT t::text FROM {table} t ORDER BY 1"))
-                        .fetch_all(pool)
-                        .await
-                        .unwrap();
-                all.push((table, rows));
-            }
-            all
-        };
         let replica: Uuid = REPLICA.parse().unwrap();
-        let before = recorded().await;
+        let before = recorded(pool).await;
         let mut receipts = Vec::new();
         for (name, _, bytes) in golden(uploads) {
             let taken = server.receive_from_former(replica, &bytes).await.unwrap();
@@ -1587,7 +1622,7 @@ mod server {
             }
             receipts.extend(taken.receipt);
         }
-        assert_eq!(recorded().await, before, "nothing else taken");
+        assert_eq!(recorded(pool).await, before, "nothing else taken");
         let sent = std::fs::read_to_string(GOLDEN).expect("the golden messages");
         let answers: Vec<Vec<u8>> = golden(&sent)
             .into_iter()
@@ -2196,6 +2231,7 @@ mod server {
             .execute(&pool)
             .await
             .unwrap();
+            nothing_taken_from_former(&server, &pool, (&name, &bytes)).await;
             let before = (scalar(quarantined).await, scalar(set_aside).await);
             let up = Up::decode(bytes.as_slice()).unwrap();
             server.receive(replica, &bytes).await.unwrap();

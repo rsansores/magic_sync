@@ -133,7 +133,8 @@ pub struct Settings {
     /// Parts of a replica's uploads the server may keep, unable to file
     /// them, until a fix files them — and never past 64 MiB of them: past
     /// that its uploads fail as transient and come again, waiting on the
-    /// replica instead, which is an alarm.
+    /// replica instead, which is an alarm. What former holders of its id sent
+    /// ([`Server::receive_from_former`]) has as much room again, of its own.
     pub inbox: NonZeroU32,
     /// The role every transaction of the engine's own assumes, when the
     /// database gives the connecting one less than the engine needs: its
@@ -675,7 +676,10 @@ impl<S: Senders, T: Transport> Server<S, T> {
     /// The rows of the tables a replica only sends up (`mirror = "record"`)
     /// are filed under `replica` as [`receive`](Self::receive) files them,
     /// with its limits, and what of them cannot be filed is kept in the same
-    /// inbox, apart from what the replica's holder has there. The rest is the
+    /// inbox, apart from what the replica's holder has there; the status counts
+    /// it with the replica's. Every device that was `replica` is one sender
+    /// here: of a row two of them could not have filed, the last to come is
+    /// kept. The rest is the
     /// holder's to say: rows of settings and of tables both sides write, and
     /// deletes, are left out, with a log, and nothing the upload says of the
     /// replica — what it applied, refused or missed, its digests, its backlog,
@@ -769,14 +773,12 @@ impl<S: Senders, T: Transport> Server<S, T> {
             Err(e) if e.is_transient() => return Err(e),
             Err(e) => {
                 let mut tx = self.begin().await?;
-                if by == By::Holder
-                    && self.engine.audience_of(&mut tx, replica).await? == Some(audience)
-                {
+                if self.engine.audience_of(&mut tx, replica).await? == Some(audience) {
                     filing::file_failed(
                         &mut tx,
                         codecs,
                         &up,
-                        replica,
+                        (replica, by),
                         &e.to_string(),
                         self.inbox(),
                     )
@@ -1292,7 +1294,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
         Ok(Refiling {
             after: 0,
             through: filing::newest(&mut *self.begin().await?).await?,
-            filed: 0,
+            settled: 0,
         })
     }
 
@@ -1308,14 +1310,17 @@ impl<S: Senders, T: Transport> Server<S, T> {
         )
         .await?;
         let Some(last) = kept.last() else {
-            if walk.filed > 0 {
-                tracing::info!(filed = walk.filed, "sync: uploads filed after all");
+            if walk.settled > 0 {
+                tracing::info!(
+                    settled = walk.settled,
+                    "sync: uploads the inbox kept wait no more"
+                );
             }
             return Ok(None);
         };
         for kept in &kept {
             match self.refile(kept).await {
-                Ok(all) => walk.filed += usize::from(all),
+                Ok(all) => walk.settled += usize::from(all),
                 Err(e) if e.is_transient() && !matches!(e, Error::Protocol { .. }) => {
                     return Err(e)
                 }
@@ -1332,7 +1337,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
     }
 
     /// Files `kept` again, in the transaction the host gives for its
-    /// replica; answers whether all of it was filed. One from a sender the
+    /// replica; answers whether nothing of it waits any more. One from a sender the
     /// host no longer knows, or that is no replica any more, waits — and is
     /// dropped, an alarm, once it waited `prune_after`.
     async fn refile(&self, kept: &filing::Kept) -> Result<bool, Error> {
@@ -1610,12 +1615,12 @@ async fn assume(conn: &mut PgConnection, role: Option<&str>) -> Result<(), Error
 }
 
 /// A walk over the inbox filing again what it kept: past the id `after`,
-/// up to `through`, and how many uploads it filed whole so far.
+/// up to `through`, and how many uploads wait no more so far.
 #[derive(Clone, Copy, Debug)]
 struct Refiling {
     after: i64,
     through: i64,
-    filed: usize,
+    settled: usize,
 }
 
 /// Done notes pruned a transaction at a time.

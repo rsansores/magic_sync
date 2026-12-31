@@ -59,7 +59,10 @@ up, never synced: what it lacks waits for it to resume.
 
 A replica is waiting for a fix (`AwaitingFix`) only for what is its own: a
 row set aside for it, an upload of its that waits in the inbox, a change of it
-alone (its provisioning, say) that the planner set aside. A change the planner set aside that
+alone (its provisioning, say) that the planner set aside. An upload of a
+device that was this replica before
+([`receive_from_former`](server.md#a-device-that-was-replaced)) counts as its
+own here; the log says which of the two sent it (`former`). A change the planner set aside that
 may concern every replica is one problem, listed once in the health; each
 replica it may concern is catching up on it.
 
