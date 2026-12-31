@@ -9,7 +9,8 @@ Dashboard contract 2 (unchanged).
   replica is, not what happened: the modules it has, its last report of its
   own health. `Codec::holder_only()` marks their table, and
   `Server::receive_from_former` leaves out a former holder's rows of it, with
-  a log, where it used to write them over the present holder's. Those already
+  a log. In 0.11.0 one whose version was not older replaced the present
+  holder's, and one the present holder never sent was added. Those already
   waiting in the inbox are let go of when it is filed again. `receive` files
   the table as before, and a codec without it is filed as in 0.11.0. The server
   refuses to start when the table is not a record.

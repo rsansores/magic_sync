@@ -1008,14 +1008,13 @@ only sends up, under the replica and by the rules above, and keeps what it
 cannot file apart from what the present holder sent: of a row both sent,
 neither replaces the other's. Every former holder of a UUID is one sender
 to the server: of a row two of them sent and it could not file, it keeps the
-last to come. It leaves out rows of settings and of tables
-written on both sides, those of a table its host says describes the replica as
-it is now rather than what happened, and every delete, and takes nothing the upload says of
-the replica: those are of another copy than the one it records, and would have
-the present holder provisioned again. It answers `Filed` naming the upload,
-what it left out included, to that device alone: two devices number their
-uploads each on its own, so the present holder **must not** be sent it (4.4: it
-would forget rows nobody filed).
+last to come. It leaves out rows of settings, of tables written on both sides
+and of tables its host says describe the replica as it is now, and every
+delete. It takes nothing the upload says of the replica: that is of another
+copy than the one it records, and would have the present holder provisioned
+again. It answers `Filed` naming the upload, what it left out included, to that
+device alone: two devices number their uploads each on its own, so the present
+holder **must not** be sent it (4.4: it would forget rows nobody filed).
 
 The server keeps the last backlog it was told, with the time, and shows the
 replica as catching up while a row of it has waited longer than the server

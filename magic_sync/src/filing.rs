@@ -2199,7 +2199,8 @@ pub(crate) async fn refile<P: Sync + 'static>(
         });
     }
     // A table mirrored since a former holder sent a row of it may be no
-    // record: that row is not the former holder's to say.
+    // record, or one only the present holder may say: that row is not the
+    // former holder's.
     let up = if kept.former {
         records(codecs, kept.replica_id, up)
     } else {

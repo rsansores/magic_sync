@@ -461,11 +461,22 @@ impl<P: Sync + 'static> Codec<P> {
     /// The same table, its rows taken from the replica's present holder
     /// alone: for a record that says how the replica *is* — the modules it
     /// has now, its last report of its own health — and not what happened.
-    /// A device that was replaced still has the rows that described it, and
-    /// filed late they would be written over what the present one says.
+    /// A device that was replaced still has the rows that described it. Filed
+    /// late, one whose version is not older would replace what the present
+    /// device says, and one the present device never sent would be added.
     /// [`Server::receive_from_former`] leaves them out, with a log, as it
     /// does the rows of a setting; [`Server::receive`] files them as it
-    /// files any record.
+    /// files any record. The mark is this codec's: a table two audiences
+    /// mirror is marked in both.
+    ///
+    /// Such a record changes, so it has a version: without one it is history,
+    /// and the first row filed under a key stays. The version has to move
+    /// forward from one device to the next, as a time does: under a counter
+    /// that starts again with the device, the new one's rows are the older.
+    ///
+    /// Let no record of what happened point at such a table through a foreign
+    /// key. A row the former device alone had is left out, and what points at
+    /// it cannot be filed: it waits in the inbox.
     ///
     /// The server refuses to start ([`Error::Misuse`]) when the table is
     /// not a record (`mirror = "record"`): of any other, a former holder's
@@ -475,6 +486,7 @@ impl<P: Sync + 'static> Codec<P> {
     /// [`Server::receive_from_former`]: crate::run::server::Server::receive_from_former
     ///
     /// ```
+    /// use chrono::{DateTime, Utc};
     /// use magic_sync::wire::Codec;
     /// use uuid::Uuid;
     ///
@@ -484,6 +496,8 @@ impl<P: Sync + 'static> Codec<P> {
     /// pub struct Printer {
     ///     pub register_id: Uuid,
     ///     pub model: String,
+    ///     #[row(version)]
+    ///     pub reported_at: DateTime<Utc>,
     /// }
     ///
     /// let codec: Codec<()> = Codec::json::<Printer>(None).holder_only();
