@@ -478,6 +478,12 @@ impl<P: Sync + 'static> Codec<P> {
     /// key. A row the former device alone had is left out, and what points at
     /// it cannot be filed: it waits in the inbox.
     ///
+    /// The mark acts on what [`Server::receive_from_former`] is handed. What
+    /// the device sent through [`Server::receive`] while it was the holder
+    /// stays: the rows filed, which the next device sends no delete for, and
+    /// those waiting in the inbox, filed when they can be. Clear the replica's
+    /// rows of such a table as another device takes its place.
+    ///
     /// The server refuses to start ([`Error::Misuse`]) when the table is
     /// not a record (`mirror = "record"`): of any other, a former holder's
     /// rows are left out already.
@@ -492,7 +498,13 @@ impl<P: Sync + 'static> Codec<P> {
     ///
     /// /// The printer a register has now.
     /// #[derive(sqlx::FromRow, Clone, serde::Serialize, serde::Deserialize, magic_sync::Row)]
-    /// #[row(table = "printers", schema = "shop", mirror = "record", key = "register_id")]
+    /// #[row(
+    ///     table = "printers",
+    ///     schema = "shop",
+    ///     mirror = "record",
+    ///     key = "register_id",
+    ///     origin = "register_id"
+    /// )]
     /// pub struct Printer {
     ///     pub register_id: Uuid,
     ///     pub model: String,
