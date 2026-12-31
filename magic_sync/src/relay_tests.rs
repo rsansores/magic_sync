@@ -2725,9 +2725,16 @@ async fn an_upload_kept_whole_keeps_only_its_rows(pool: crate::DbPool) {
         ..Up::default()
     };
     let mut tx = world.pool.begin().await.unwrap();
-    crate::filing::keep_whole(&mut tx, &world.codecs, a, &said, "a bug", i64::MAX)
-        .await
-        .unwrap();
+    crate::filing::keep_whole(
+        &mut tx,
+        &world.codecs,
+        (a, crate::filing::By::Holder),
+        &said,
+        "a bug",
+        i64::MAX,
+    )
+    .await
+    .unwrap();
     tx.commit().await.unwrap();
     assert_eq!(world.count("SELECT count(*) FROM sync.quarantine").await, 0);
     assert_eq!(world.count("SELECT count(*) FROM sync.inbox").await, 0);
@@ -3445,7 +3452,7 @@ async fn a_part_kept_again_while_the_inbox_is_filed_files_its_newest_edit(pool: 
     crate::filing::keep_whole(
         &mut tx,
         &world.codecs,
-        a,
+        (a, crate::filing::By::Holder),
         &edit(world.partition, id, "count", 2),
         "a test",
         i64::MAX,

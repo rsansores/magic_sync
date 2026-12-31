@@ -201,6 +201,32 @@ same way:
 > again after a deploy. The same message also carries what the replica could
 > not take, what it applied, and what it holds.
 
+## A device that was replaced
+
+A till breaks, another takes its place as the same register, and the old one,
+repaired, comes back with sales nobody else has. Both send as one replica, so
+your transport tells them apart — by a device's own credential, say — and you
+hand what the former one sends to `receive_from_former`:
+
+```rust,ignore
+{{#include ../../snippets/src/server.rs:former}}
+```
+
+> **What happens:** its records are filed under the register as `receive`
+> files them. Everything else it sends is the present till's to say, and is
+> left out: settings, rows of a `both` table, deletes, what it applied and
+> what it holds. Through `receive`, those would have the register provisioned
+> again.
+>
+> **You write** the way back: the receipt goes to that device, on a channel
+> only it listens to, and your transport is not asked to send it. Each device
+> numbers its own uploads, so the present till, hearing it, could forget sales
+> that were never filed.
+
+An error means the upload must come again, as with `receive`. Hand the device
+no other message while it is not the replica: what the server sends the
+register is for its present holder.
+
 ## What you know about a sender: `Senders`
 
 `Anyone` files every replica's uploads as they are, in a plain transaction.

@@ -15,7 +15,7 @@ use crate::envelope::{self, Up};
 use crate::plan::REFUSED;
 use crate::relay::{resync, stored};
 use crate::replica::{codec_of, keys_of, UpProgress};
-use crate::row::{key_text, Key};
+use crate::row::{key_text, Key, Mirror};
 use crate::wire::Codec;
 use crate::Conn;
 use crate::Error;
@@ -34,6 +34,30 @@ pub struct Filed {
     pub written: Vec<Key>,
     /// The keys of the rows the replica deleted, and the server with it.
     pub gone: Vec<Key>,
+}
+
+/// What the server filed of an upload from a former holder of a replica's id:
+/// what [`Server::receive_from_former`](crate::run::server::Server::receive_from_former)
+/// answers.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct FiledFromFormer {
+    /// What was filed, per table.
+    pub filed: Vec<Filed>,
+    /// The message that tells the sender its upload is filed, encoded, for
+    /// the host to hand to that device and no other; `None` when there is
+    /// nothing to answer: an upload that was dropped, or that carries no
+    /// number.
+    pub receipt: Option<Vec<u8>>,
+}
+
+/// Which device sent an upload under a replica's id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum By {
+    /// The one that is the replica.
+    Holder,
+    /// One that was, and still has records to hand in.
+    Former,
 }
 
 /// A part of an upload the server could not file — one row, or one delete,
@@ -204,15 +228,16 @@ pub(crate) async fn file<P: Sync + 'static>(
         Confirmed::Nothing => standing.applied.map(|(sequence, _)| sequence),
         _ => None,
     };
-    crate::row::savepoint(conn).await?;
-    let filed = file_rows(conn, codecs, upload, sender, known, inbox, applied).await;
-    let filed = match crate::row::released(conn, filed).await? {
-        Ok(filed) => filed,
-        Err(e) => {
-            keep_whole(conn, codecs, sender, upload, &e.to_string(), inbox).await?;
-            Vec::new()
-        }
-    };
+    let filed = file_or_keep(
+        conn,
+        codecs,
+        upload,
+        (sender, By::Holder),
+        known,
+        inbox,
+        applied,
+    )
+    .await?;
     said_apart(conn, codecs, sender, &standing, confirmed, upload).await?;
     heard(
         conn,
@@ -225,6 +250,88 @@ pub(crate) async fn file<P: Sync + 'static>(
     Ok(filed)
 }
 
+/// The server filing `records`, what [`records`] left of an upload from a
+/// device that was `sender` and is not any more, in the caller's
+/// transaction: its rows filed or kept as [`file`] files and keeps them, and
+/// nothing recorded of the replica, which is another device now.
+pub(crate) async fn file_from_former<P: Sync + 'static>(
+    conn: &mut Conn,
+    codecs: &[Codec<P>],
+    records: &Up,
+    sender: Uuid,
+    known: &P,
+    inbox: i64,
+) -> Result<Vec<Filed>, Error> {
+    one_at_a_time(conn, sender).await?;
+    file_or_keep(
+        conn,
+        codecs,
+        records,
+        (sender, By::Former),
+        known,
+        inbox,
+        None,
+    )
+    .await
+}
+
+/// What of `upload` the server takes from a former holder of `sender`: the
+/// rows of the tables a replica only sends up, and those of a table it does
+/// not mirror yet, kept until it does. The rows of a setting or of a table
+/// both sides write, and every delete, are the present holder's to say: left
+/// out, with a log. So is all it says of the replica.
+pub(crate) fn records<P: Sync + 'static>(codecs: &[Codec<P>], sender: Uuid, upload: Up) -> Up {
+    let tables = upload
+        .tables
+        .into_iter()
+        .filter_map(|mut table| {
+            let recorded = codec_of(codecs, &table.table)
+                .is_none_or(|codec| codec.table.mirror == Mirror::Record);
+            let rows = if recorded { 0 } else { table.upserts.len() };
+            let deletes = table.deletes.len();
+            if rows + deletes > 0 {
+                tracing::warn!(
+                    %sender,
+                    table = stored(&table.table),
+                    rows,
+                    deletes,
+                    "sync: a former holder of a replica sent what only the replica says — left out"
+                );
+            }
+            table.deletes.clear();
+            (recorded && !table.upserts.is_empty()).then_some(table)
+        })
+        .collect();
+    Up {
+        tables,
+        uploads: upload.uploads,
+        protocol: upload.protocol,
+        ..Up::default()
+    }
+}
+
+/// The rows of `upload` filed, or every one of them kept in the inbox when
+/// filing them fails as a whole.
+async fn file_or_keep<P: Sync + 'static>(
+    conn: &mut Conn,
+    codecs: &[Codec<P>],
+    upload: &Up,
+    sender: (Uuid, By),
+    known: &P,
+    inbox: i64,
+    applied: Option<i64>,
+) -> Result<Vec<Filed>, Error> {
+    crate::row::savepoint(conn).await?;
+    let filed = file_rows(conn, codecs, upload, sender, known, inbox, applied).await;
+    match crate::row::released(conn, filed).await? {
+        Ok(filed) => Ok(filed),
+        Err(e) => {
+            keep_whole(conn, codecs, sender, upload, &e.to_string(), inbox).await?;
+            Ok(Vec::new())
+        }
+    }
+}
+
 /// The tables `filed` wrote or removed rows of.
 fn tables_of(filed: &[Filed]) -> Vec<&str> {
     filed
@@ -234,19 +341,24 @@ fn tables_of(filed: &[Filed]) -> Vec<&str> {
         .collect()
 }
 
-/// What [`file`] does with an upload from `sender` whose filing failed as a
-/// whole, in a transaction of its own, for `reason`: its rows kept in the
-/// inbox, and what it says of its sender filed.
+/// What [`file`] or [`file_from_former`] does with an upload from `sender`
+/// whose filing failed as a whole, in a transaction of its own, for `reason`:
+/// its rows kept in the inbox, and what the replica's holder says of itself
+/// filed.
 pub(crate) async fn file_failed<P: Sync + 'static>(
     conn: &mut Conn,
     codecs: &[Codec<P>],
     upload: &Up,
-    sender: Uuid,
+    (sender, by): (Uuid, By),
     reason: &str,
     inbox: i64,
 ) -> Result<(), Error> {
+    if by == By::Former {
+        one_at_a_time(conn, sender).await?;
+        return keep_whole(conn, codecs, (sender, by), upload, reason, inbox).await;
+    }
     let standing = standing(conn, sender).await?;
-    keep_whole(conn, codecs, sender, upload, reason, inbox).await?;
+    keep_whole(conn, codecs, (sender, by), upload, reason, inbox).await?;
     let confirmed = confirmation(sender, &standing, upload);
     said_apart(conn, codecs, sender, &standing, confirmed, upload).await?;
     heard(conn, sender, upload, forward(&standing, confirmed), &[]).await
@@ -355,15 +467,15 @@ async fn file_rows<P: Sync + 'static>(
     conn: &mut Conn,
     codecs: &[Codec<P>],
     upload: &Up,
-    sender: Uuid,
+    (sender, by): (Uuid, By),
     known: &P,
     inbox: i64,
     applied: Option<i64>,
 ) -> Result<Vec<Filed>, Error> {
-    let mut room = room(conn, sender, inbox).await?;
+    let mut room = room(conn, (sender, by), inbox).await?;
     if let Keeping::New { parts, bytes, .. } = &mut room {
         if *parts > 0 {
-            let (gone, freed) = supersede(conn, codecs, sender, upload).await?;
+            let (gone, freed) = supersede(conn, codecs, (sender, by), upload).await?;
             (*parts, *bytes) = (*parts - gone, *bytes - freed);
         }
     }
@@ -373,12 +485,15 @@ async fn file_rows<P: Sync + 'static>(
 }
 
 /// Drops what the inbox kept of the rows `upload` from `sender` carries:
-/// older versions of them, or of their deletes. Answers how many parts it
+/// older versions of them, or of their deletes. What the replica's holder sent
+/// and what a former one did are kept apart: neither says which of the two is
+/// the newer, so neither drops the other's. Every former holder of an id is
+/// one sender here: nothing tells them apart. Answers how many parts it
 /// dropped, and their bytes.
 async fn supersede<P: Sync + 'static>(
     conn: &mut Conn,
     codecs: &[Codec<P>],
-    sender: Uuid,
+    (sender, by): (Uuid, By),
     upload: &Up,
 ) -> Result<(i64, i64), Error> {
     let mut rows = (Vec::new(), Vec::new());
@@ -393,7 +508,7 @@ async fn supersede<P: Sync + 'static>(
     }
     Ok(sqlx::query_as(
         "WITH gone AS (DELETE FROM sync.inbox i USING unnest($2::text[], $3::text[]) AS u(t, k) \
-                        WHERE i.replica_id = $1 AND sync.digest(i.relation) = sync.digest(u.t) \
+                        WHERE i.replica_id = $1 AND i.former = $4 AND sync.digest(i.relation) = sync.digest(u.t) \
                           AND sync.digest(i.row_key) = sync.digest(u.k) AND i.relation = u.t AND i.row_key = u.k \
                         RETURNING length(i.upload) AS bytes) \
          SELECT count(*), coalesce(sum(bytes), 0)::int8 FROM gone",
@@ -401,6 +516,7 @@ async fn supersede<P: Sync + 'static>(
     .bind(sender)
     .bind(&rows.0)
     .bind(&rows.1)
+    .bind(by == By::Former)
     .fetch_one(&mut *conn)
     .await?)
 }
@@ -1883,27 +1999,41 @@ pub(crate) struct Kept {
     upload: Vec<u8>,
     first_at: DateTime<Utc>,
     attempts: i32,
+    /// A former holder of the replica's id sent it.
+    former: bool,
 }
 
 /// What is kept in the inbox: a part new to it, while the replica's part of
 /// it holds fewer than `bound` parts — it holds `parts`, of `bytes` — or one
 /// kept before that failed again, which keeps its age.
 enum Keeping<'k> {
-    New { bound: i64, parts: i64, bytes: i64 },
+    New {
+        by: By,
+        bound: i64,
+        parts: i64,
+        bytes: i64,
+    },
     Again(&'k Kept),
 }
 
 /// Room for what an upload from `replica` cannot file: what its part of the
-/// inbox holds, counted once.
-async fn room(conn: &mut Conn, replica: Uuid, bound: i64) -> Result<Keeping<'static>, Error> {
+/// inbox holds, counted once — a former holder's apart, so what of it cannot
+/// be filed holds back nothing of the replica's.
+async fn room(
+    conn: &mut Conn,
+    (replica, by): (Uuid, By),
+    bound: i64,
+) -> Result<Keeping<'static>, Error> {
     let (parts, bytes): (i64, i64) = sqlx::query_as(
         "SELECT count(*), coalesce(sum(length(upload)), 0)::int8 FROM sync.inbox \
-          WHERE replica_id = $1",
+          WHERE replica_id = $1 AND former = $2",
     )
     .bind(replica)
+    .bind(by == By::Former)
     .fetch_one(&mut *conn)
     .await?;
     Ok(Keeping::New {
+        by,
         bound,
         parts,
         bytes,
@@ -1919,9 +2049,14 @@ async fn keep(
     keeping: &mut Keeping<'_>,
 ) -> Result<(), Error> {
     use prost::Message as _;
+    let former = match keeping {
+        Keeping::New { by, .. } => *by == By::Former,
+        Keeping::Again(kept) => kept.former,
+    };
     for part in unfiled {
         tracing::error!(
             %replica,
+            former,
             table = stored(&part.table),
             reason = part.reason,
             "sync: what a replica uploaded the server could not file — kept until a fix files it"
@@ -1933,9 +2068,10 @@ async fn keep(
                 bound,
                 parts,
                 bytes,
+                ..
             } => {
                 if *parts >= *bound || *bytes >= INBOX_BYTES {
-                    tracing::error!(%replica, parts, bytes, "sync ALARM: a replica's inbox is full — its uploads wait on it until a fix files what is kept");
+                    tracing::error!(%replica, former, parts, bytes, "sync ALARM: a replica's inbox is full — its uploads wait on it until a fix files what is kept");
                     return Err(Error::host(
                         true,
                         format!(
@@ -1952,9 +2088,9 @@ async fn keep(
         };
         sqlx::query(
             "INSERT INTO sync.inbox AS i \
-               (replica_id, relation, row_key, upload, reason, first_at, attempts) \
-             VALUES ($1, $2, $3, $4, $5, coalesce($6, now()), $7) \
-             ON CONFLICT (replica_id, sync.digest(relation), sync.digest(row_key)) \
+               (replica_id, relation, row_key, upload, reason, first_at, attempts, former) \
+             VALUES ($1, $2, $3, $4, $5, coalesce($6, now()), $7, $8) \
+             ON CONFLICT (replica_id, sync.digest(relation), sync.digest(row_key), former) \
              DO UPDATE SET upload = EXCLUDED.upload, \
                reason = EXCLUDED.reason, first_at = EXCLUDED.first_at, last_at = now(), \
                attempts = EXCLUDED.attempts",
@@ -1966,6 +2102,7 @@ async fn keep(
         .bind(stored(&part.reason))
         .bind(since.map(|k| k.first_at))
         .bind(since.map_or(1, |k| k.attempts + 1))
+        .bind(former)
         .execute(&mut *conn)
         .await?;
     }
@@ -1979,13 +2116,13 @@ async fn keep(
 pub(crate) async fn keep_whole<P: Sync + 'static>(
     conn: &mut Conn,
     codecs: &[Codec<P>],
-    replica: Uuid,
+    (replica, by): (Uuid, By),
     upload: &Up,
     reason: &str,
     inbox: i64,
 ) -> Result<(), Error> {
     let reason = format!("filing its upload failed as a whole: {reason}");
-    let mut room = room(conn, replica, inbox).await?;
+    let mut room = room(conn, (replica, by), inbox).await?;
     keep(
         conn,
         replica,
@@ -2004,7 +2141,7 @@ pub(crate) async fn inbox(
     limit: i64,
 ) -> Result<Vec<Kept>, Error> {
     Ok(sqlx::query_as(
-        "SELECT id, replica_id, upload, first_at, attempts FROM sync.inbox \
+        "SELECT id, replica_id, upload, first_at, attempts, former FROM sync.inbox \
           WHERE id > $1 AND id <= $2 ORDER BY id LIMIT $3",
     )
     .bind(after)
@@ -2024,7 +2161,8 @@ pub(crate) async fn newest(conn: &mut Conn) -> Result<i64, Error> {
 }
 
 /// Files `kept` again, in the caller's transaction, under its replica and
-/// what the server knows of it now; answers whether all of it was filed. It
+/// what the server knows of it now; answers whether nothing of it waits any
+/// more: filed, replaced since, or not a former holder's to say. It
 /// leaves the inbox, and what still cannot be filed is kept again with its
 /// age. Only the rows it carried are filed: what it said of its moment —
 /// what it refused, applied, missed, held, had not sent — is out of date by
@@ -2042,7 +2180,7 @@ pub(crate) async fn refile<P: Sync + 'static>(
     one_at_a_time(conn, kept.replica_id).await?;
     let Some(kept): Option<Kept> = sqlx::query_as(
         "DELETE FROM sync.inbox WHERE id = $1 \
-         RETURNING id, replica_id, upload, first_at, attempts",
+         RETURNING id, replica_id, upload, first_at, attempts, former",
     )
     .bind(kept.id)
     .fetch_optional(&mut *conn)
@@ -2060,8 +2198,17 @@ pub(crate) async fn refile<P: Sync + 'static>(
             ours: envelope::PROTOCOL,
         });
     }
+    // A table mirrored since a former holder sent a row of it may be no
+    // record: that row is not the former holder's to say.
+    let up = if kept.former {
+        records(codecs, kept.replica_id, up)
+    } else {
+        up
+    };
     let (filed, unfiled) = file_tables(conn, codecs, &up, kept.replica_id, known, None).await?;
-    refiled(conn, kept.replica_id, &tables_of(&filed)).await?;
+    if !kept.former {
+        refiled(conn, kept.replica_id, &tables_of(&filed)).await?;
+    }
     keep(conn, kept.replica_id, &unfiled, &mut Keeping::Again(&kept)).await?;
     Ok(unfiled.is_empty())
 }

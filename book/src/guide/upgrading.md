@@ -196,6 +196,14 @@ A host that grants roles table by table grants:
 - a role that reads a status, `SELECT` on `sync.tally`, `sync.turns` and
   `sync.gone`.
 
+### Server schema 13: what a former holder sent
+
+Step 13 tells apart, in the inbox, what a [replaced
+device](server.md#a-device-that-was-replaced) sent from what the replica did
+(`sync.inbox.former`), and builds the inbox's unique index again with it.
+What the inbox keeps already is the replicas' own. The triggers you printed do
+not change, and no role needs a new grant.
+
 ## Your declarations
 
 What decides which rows each replica holds, and what a row carries, is

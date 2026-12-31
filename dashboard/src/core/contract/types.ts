@@ -159,7 +159,8 @@ unconfirmed: boolean,
  */
 quarantined: number, 
 /**
- * Rows it sent that wait in the inbox until a fix.
+ * Rows it sent that wait in the inbox until a fix, those a device that
+ * was this replica before sent included.
  */
 unfiled: number, 
 /**
@@ -415,7 +416,7 @@ export type Unfiled = {
  */
 id: number, 
 /**
- * The replica that sent it.
+ * The replica that sent it, or that the device that sent it was before.
  */
 replica: string, 
 /**

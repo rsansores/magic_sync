@@ -8,7 +8,7 @@
 //! transaction its uploads are filed in — it says through [`Senders`].
 
 use crate::envelope::{self, Body, Limits, Up};
-use crate::filing;
+use crate::filing::{self, By};
 use crate::plan::{Audience, Declared, Engine};
 use crate::relay::{self, Relay};
 use crate::row::{Key, Row, Setting};
@@ -22,7 +22,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-pub use crate::filing::Filed;
+pub use crate::filing::{Filed, FiledFromFormer};
 pub use crate::relay::Transport;
 pub use crate::turns::Turns;
 pub use crate::wish::{WishOf, Wished};
@@ -133,7 +133,8 @@ pub struct Settings {
     /// Parts of a replica's uploads the server may keep, unable to file
     /// them, until a fix files them — and never past 64 MiB of them: past
     /// that its uploads fail as transient and come again, waiting on the
-    /// replica instead, which is an alarm.
+    /// replica instead, which is an alarm. What former holders of its id sent
+    /// ([`Server::receive_from_former`]) has as much room again, of its own.
     pub inbox: NonZeroU32,
     /// The role every transaction of the engine's own assumes, when the
     /// database gives the connecting one less than the engine needs: its
@@ -331,6 +332,27 @@ impl Settings {
                 chrono::TimeDelta::from_std(self.prune_after).map_or(century, |d| d.min(century)),
             ),
         }
+    }
+}
+
+/// An upload the server took, and committed.
+struct Taken {
+    /// Where the audience of its replica is.
+    audience: usize,
+    /// The numbers its sender knows it by.
+    uploads: Vec<u64>,
+    filed: Vec<Filed>,
+}
+
+impl Taken {
+    /// What tells its sender it is filed, encoded, and the last number it
+    /// names; `None` when it carries none.
+    fn receipt(&self) -> Option<(u64, Vec<u8>)> {
+        let last = *self.uploads.iter().max()?;
+        let filed = Body::Filed(envelope::Filed {
+            uploads: self.uploads.clone(),
+        });
+        Some((last, filed.encoded()))
     }
 }
 
@@ -617,87 +639,15 @@ impl<S: Senders, T: Transport> Server<S, T> {
     /// and rejections together — breaks the protocol: it is dropped unanswered, with an
     /// error logged. A replica's limits are the server's, or less.
     pub async fn receive(&self, replica: Uuid, bytes: &[u8]) -> Result<Vec<filing::Filed>, Error> {
-        use prost::Message as _;
-        let limits = self.settings.limits;
-        if bytes.len() > limits.bytes() {
-            tracing::error!(%replica, bytes = bytes.len(), limit = limits.bytes(), "sync: an upload larger than the server's limits — dropped, unanswered");
-            return Ok(Vec::new());
-        }
-        let up = match Up::decode(bytes) {
-            Ok(up) => up,
-            Err(e) => {
-                tracing::error!(%replica, "sync: an upload that does not decode — dropped: {e}");
-                return Ok(Vec::new());
-            }
-        };
-        if up.protocol > envelope::PROTOCOL {
-            return Err(Error::Protocol {
-                theirs: up.protocol,
-                ours: envelope::PROTOCOL,
-            });
-        }
-        if up.protocol == 0 {
-            tracing::error!(%replica, "sync: an upload that names no protocol — dropped");
-            return Ok(Vec::new());
-        }
-        // A rejection names a row: it counts as one.
-        let rows: usize = up
-            .tables
-            .iter()
-            .map(|t| t.upserts.len() + t.deletes.len())
-            .sum::<usize>()
-            + up.rejected.len();
-        if rows > limits.rows() {
-            tracing::error!(%replica, rows, rejected = up.rejected.len(), limit = limits.rows(), "sync: an upload of more rows and rejections than the server's limits — dropped, unanswered");
-            return Ok(Vec::new());
-        }
-        let audience = {
-            let mut tx = self.begin().await?;
-            let audience = self.engine.audience_of(&mut tx, replica).await?;
-            tx.commit().await?;
-            audience
-        };
-        let Some(audience) = audience else {
-            tracing::warn!(%replica, "sync: an upload from no replica this server knows — dropped");
+        let Some(taken) = self.take(replica, By::Holder, bytes).await? else {
             return Ok(Vec::new());
         };
-        let codecs = &self.audiences[audience].codecs;
-        let name = self.audiences[audience].name;
-        let filed = match self.file(audience, replica, &up).await {
-            Ok(Some(filed)) => filed,
-            Ok(None) => {
-                tracing::warn!(%replica, "sync: an upload from no replica this server knows — dropped");
-                return Ok(Vec::new());
-            }
-            Err(e) if e.is_transient() => return Err(e),
-            Err(e) => {
-                let mut tx = self.begin().await?;
-                if self.engine.audience_of(&mut tx, replica).await? == Some(audience) {
-                    filing::file_failed(
-                        &mut tx,
-                        codecs,
-                        &up,
-                        replica,
-                        &e.to_string(),
-                        self.inbox(),
-                    )
-                    .await?;
-                } else {
-                    filing::keep_whole(&mut tx, codecs, replica, &up, &e.to_string(), self.inbox())
-                        .await?;
-                }
-                tx.commit().await?;
-                Vec::new()
-            }
-        };
-        if let Some(last) = up.uploads.iter().max() {
-            let answer = Body::Filed(envelope::Filed {
-                uploads: up.uploads.clone(),
-            });
+        if let Some((last, receipt)) = taken.receipt() {
             let id = format!("filed-{replica}-{last}");
             let sent = tokio::time::timeout(
                 self.settings.send_timeout,
-                self.transport.send(name, replica, answer.encoded(), &id),
+                self.transport
+                    .send(self.audiences[taken.audience].name, replica, receipt, &id),
             )
             .await
             .unwrap_or_else(|_| {
@@ -714,7 +664,145 @@ impl<S: Senders, T: Transport> Server<S, T> {
                 Ok(()) => {}
             }
         }
-        Ok(filed)
+        Ok(taken.filed)
+    }
+
+    /// A message sent up by a device that was `replica` and is not any more
+    /// — another took its place, or none has yet — and still has records to
+    /// hand in: rows it wrote while it was, which nobody else may have. The
+    /// host tells the two apart, by whatever it knows a device by: they share
+    /// the replica's id, and an upload does not say which sent it.
+    ///
+    /// The rows of the tables a replica only sends up (`mirror = "record"`)
+    /// are filed under `replica` as [`receive`](Self::receive) files them,
+    /// with its limits, and what of them cannot be filed is kept in the same
+    /// inbox, apart from what the replica's holder has there; the status counts
+    /// it with the replica's. Every device that was `replica` is one sender
+    /// here: of a row two of them could not have filed, the last to come is
+    /// kept. The rest is the
+    /// holder's to say: rows of settings and of tables both sides write, and
+    /// deletes, are left out, with a log, and nothing the upload says of the
+    /// replica — what it applied, refused or missed, its digests, its backlog,
+    /// that it was heard — is taken. Through `receive`, it could have the
+    /// replica provisioned again.
+    ///
+    /// Nothing goes through the [`Transport`]. The answer carries the receipt
+    /// for the host to hand to that device alone: each device numbers its own
+    /// uploads, so a receipt the holder hears may name an upload of its own
+    /// that was never filed, and it would forget those rows. What was left
+    /// out is receipted with the rest, so the device's outbox empties. A
+    /// device that never hears the receipt sends the upload again, which is
+    /// harmless.
+    ///
+    /// # Errors
+    ///
+    /// As [`receive`](Self::receive): the message must come again. An upload
+    /// `receive` would drop is dropped here too, and has no receipt.
+    pub async fn receive_from_former(
+        &self,
+        replica: Uuid,
+        bytes: &[u8],
+    ) -> Result<FiledFromFormer, Error> {
+        let Some(taken) = self.take(replica, By::Former, bytes).await? else {
+            return Ok(FiledFromFormer::default());
+        };
+        Ok(FiledFromFormer {
+            receipt: taken.receipt().map(|(_, receipt)| receipt),
+            filed: taken.filed,
+        })
+    }
+
+    /// An upload sent `by` a device under `replica`'s id, its rows filed or
+    /// kept in the inbox, and committed; `None` for one dropped.
+    async fn take(&self, replica: Uuid, by: By, bytes: &[u8]) -> Result<Option<Taken>, Error> {
+        use prost::Message as _;
+        let limits = self.settings.limits;
+        if bytes.len() > limits.bytes() {
+            tracing::error!(%replica, bytes = bytes.len(), limit = limits.bytes(), "sync: an upload larger than the server's limits — dropped, unanswered");
+            return Ok(None);
+        }
+        let up = match Up::decode(bytes) {
+            Ok(up) => up,
+            Err(e) => {
+                tracing::error!(%replica, "sync: an upload that does not decode — dropped: {e}");
+                return Ok(None);
+            }
+        };
+        if up.protocol > envelope::PROTOCOL {
+            return Err(Error::Protocol {
+                theirs: up.protocol,
+                ours: envelope::PROTOCOL,
+            });
+        }
+        if up.protocol == 0 {
+            tracing::error!(%replica, "sync: an upload that names no protocol — dropped");
+            return Ok(None);
+        }
+        // A rejection names a row: it counts as one.
+        let rows: usize = up
+            .tables
+            .iter()
+            .map(|t| t.upserts.len() + t.deletes.len())
+            .sum::<usize>()
+            + up.rejected.len();
+        if rows > limits.rows() {
+            tracing::error!(%replica, rows, rejected = up.rejected.len(), limit = limits.rows(), "sync: an upload of more rows and rejections than the server's limits — dropped, unanswered");
+            return Ok(None);
+        }
+        let audience = {
+            let mut tx = self.begin().await?;
+            let audience = self.engine.audience_of(&mut tx, replica).await?;
+            tx.commit().await?;
+            audience
+        };
+        let Some(audience) = audience else {
+            tracing::warn!(%replica, "sync: an upload from no replica this server knows — dropped");
+            return Ok(None);
+        };
+        let codecs = &self.audiences[audience].codecs;
+        let up = match by {
+            By::Holder => up,
+            By::Former => filing::records(codecs, replica, up),
+        };
+        let filed = match self.file(audience, (replica, by), &up).await {
+            Ok(Some(filed)) => filed,
+            Ok(None) => {
+                tracing::warn!(%replica, "sync: an upload from no replica this server knows — dropped");
+                return Ok(None);
+            }
+            Err(e) if e.is_transient() => return Err(e),
+            Err(e) => {
+                let mut tx = self.begin().await?;
+                if self.engine.audience_of(&mut tx, replica).await? == Some(audience) {
+                    filing::file_failed(
+                        &mut tx,
+                        codecs,
+                        &up,
+                        (replica, by),
+                        &e.to_string(),
+                        self.inbox(),
+                    )
+                    .await?;
+                } else {
+                    filing::keep_whole(
+                        &mut tx,
+                        codecs,
+                        (replica, by),
+                        &up,
+                        &e.to_string(),
+                        self.inbox(),
+                    )
+                    .await?;
+                }
+                tx.commit().await?;
+                Vec::new()
+            }
+        };
+        Ok(Some(Taken {
+            audience,
+            uploads: up.uploads,
+            filed,
+        }))
     }
 
     /// Files `up` from `replica`, of the audience at `audience`, by its
@@ -724,7 +812,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
     async fn file(
         &self,
         audience: usize,
-        replica: Uuid,
+        (replica, by): (Uuid, By),
         up: &Up,
     ) -> Result<Option<Vec<filing::Filed>>, Error> {
         let of = &self.audiences[audience];
@@ -738,7 +826,13 @@ impl<S: Senders, T: Transport> Server<S, T> {
         {
             return Ok(None);
         }
-        let filed = filing::file(&mut tx, &of.codecs, up, replica, &known, self.inbox()).await?;
+        let (codecs, inbox) = (&of.codecs, self.inbox());
+        let filed = match by {
+            By::Holder => filing::file(&mut tx, codecs, up, replica, &known, inbox).await?,
+            By::Former => {
+                filing::file_from_former(&mut tx, codecs, up, replica, &known, inbox).await?
+            }
+        };
         tx.commit().await?;
         Ok(Some(filed))
     }
@@ -1200,7 +1294,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
         Ok(Refiling {
             after: 0,
             through: filing::newest(&mut *self.begin().await?).await?,
-            filed: 0,
+            settled: 0,
         })
     }
 
@@ -1216,14 +1310,17 @@ impl<S: Senders, T: Transport> Server<S, T> {
         )
         .await?;
         let Some(last) = kept.last() else {
-            if walk.filed > 0 {
-                tracing::info!(filed = walk.filed, "sync: uploads filed after all");
+            if walk.settled > 0 {
+                tracing::info!(
+                    settled = walk.settled,
+                    "sync: uploads the inbox kept wait no more"
+                );
             }
             return Ok(None);
         };
         for kept in &kept {
             match self.refile(kept).await {
-                Ok(all) => walk.filed += usize::from(all),
+                Ok(all) => walk.settled += usize::from(all),
                 Err(e) if e.is_transient() && !matches!(e, Error::Protocol { .. }) => {
                     return Err(e)
                 }
@@ -1240,7 +1337,7 @@ impl<S: Senders, T: Transport> Server<S, T> {
     }
 
     /// Files `kept` again, in the transaction the host gives for its
-    /// replica; answers whether all of it was filed. One from a sender the
+    /// replica; answers whether nothing of it waits any more. One from a sender the
     /// host no longer knows, or that is no replica any more, waits — and is
     /// dropped, an alarm, once it waited `prune_after`.
     async fn refile(&self, kept: &filing::Kept) -> Result<bool, Error> {
@@ -1518,12 +1615,12 @@ async fn assume(conn: &mut PgConnection, role: Option<&str>) -> Result<(), Error
 }
 
 /// A walk over the inbox filing again what it kept: past the id `after`,
-/// up to `through`, and how many uploads it filed whole so far.
+/// up to `through`, and how many uploads wait no more so far.
 #[derive(Clone, Copy, Debug)]
 struct Refiling {
     after: i64,
     through: i64,
-    filed: usize,
+    settled: usize,
 }
 
 /// Done notes pruned a transaction at a time.

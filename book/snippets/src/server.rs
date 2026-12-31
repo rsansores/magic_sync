@@ -64,6 +64,19 @@ pub fn in_turns(settings: &mut Settings) {
 }
 // ANCHOR_END: turns
 
+// ANCHOR: former
+/// An upload from a till that was `register` until another took its place.
+/// Answers what to hand back to that till, and to no other.
+pub async fn from_a_replaced_till(
+    server: &Server<impl Senders, impl Transport>,
+    register: Uuid,
+    bytes: &[u8],
+) -> Result<Option<Vec<u8>>, Error> {
+    let taken = server.receive_from_former(register, bytes).await?;
+    Ok(taken.receipt)
+}
+// ANCHOR_END: former
+
 // ANCHOR: senders
 /// What the server knows of a register that sends something up: its company.
 pub struct Company(pub Uuid);

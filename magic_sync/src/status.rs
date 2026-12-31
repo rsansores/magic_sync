@@ -545,7 +545,8 @@ pub struct ReplicaOverview {
     pub unconfirmed: bool,
     /// Rows set aside for it until a fix.
     pub quarantined: i64,
-    /// Rows it sent that wait in the inbox until a fix.
+    /// Rows it sent that wait in the inbox until a fix, those a device that
+    /// was this replica before sent included.
     pub unfiled: i64,
     /// What of its own waits for a fix: its rows set aside until one (not
     /// those held back behind them), the rows it sent that wait in the
@@ -927,7 +928,7 @@ pub struct Quarantined {
 pub struct Unfiled {
     /// Its number in the inbox.
     pub id: i64,
-    /// The replica that sent it.
+    /// The replica that sent it, or that the device that sent it was before.
     pub replica: Uuid,
     /// The table of the row, or of the delete.
     pub table: String,

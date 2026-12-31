@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+Schemas: server 13, replica 6 (unchanged). Protocol 2 (unchanged). Dashboard
+contract 2 (unchanged).
+
+- **The records of a device that was replaced.** When another device takes a
+  replica's place under its id, the one it had may still hold records nobody
+  else has. `Server::receive_from_former(replica, bytes)` files them as
+  `receive` does, and takes nothing else of the upload: rows of settings and
+  of tables both sides write, and deletes, are left out, and what it says of
+  the replica is not recorded, so the replica is not provisioned again for
+  it. The transport is asked nothing: the receipt is answered, encoded, for
+  the host to hand to that device alone. What cannot be filed waits in the
+  inbox beside what the replica sent, and neither replaces the other or counts
+  against its bound.
+  API: `Server::receive_from_former`, `run::server::FiledFromFormer` (server).
+
+A host that runs the engine's steps in migrations of its own runs step 13
+(`plan::migration(13)`), with the server's processes of the earlier build
+stopped; the triggers it printed do not change, and no role needs a new grant
+([Upgrading](book/src/guide/upgrading.md)).
+
 ## 0.10.0 — 2026-12-29
 
 Schemas: server 12, replica 6 (unchanged). Protocol 2 (unchanged). Dashboard

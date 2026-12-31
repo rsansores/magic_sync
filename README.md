@@ -98,7 +98,9 @@ Built on that:
   points at it. The engine reads the foreign keys; you declare nothing.
 - **Both directions.** Replicas write rows of their own (receipts, readings)
   that go up and are filed under the replica that sent them — whatever the
-  rows claim.
+  rows claim. A device that was replaced hands in the records it still has,
+  without a word on the one that took its place
+  (`Server::receive_from_former`).
 - **Settings and wishes: a digital twin.** A setting is a value a replica
   owns and acts on — a device's configuration, a printer's footer. The server
   keeps what the replica reports, and *wishes* it another value; the replica

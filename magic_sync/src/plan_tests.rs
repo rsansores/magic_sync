@@ -2808,6 +2808,7 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
         0xbed5_0113_14b9_13f7,
         0xaad2_501d_ef9b_bc92,
         0x700d_6001_8e8c_5e8c,
+        0x18d3_b6e4_ef91_bbd8,
     ];
     let fnv = |text: &str| {
         text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -2835,6 +2836,38 @@ async fn every_step_of_the_engines_schema_is_as_released(pool: crate::DbPool) {
     }
     assert_eq!(migration(0), None);
     assert_eq!(migration(crate::SERVER_SCHEMA_VERSION + 1), None);
+}
+
+/// A database of version 12 is brought to 13 with what its inbox keeps taken
+/// for the replicas' own.
+#[sqlx::test(migrations = false)]
+async fn a_schema_of_version_12_is_upgraded_keeping_its_inbox(pool: crate::DbPool) {
+    let mut conn = pool.acquire().await.expect("a connection");
+    sqlx::raw_sql("DROP SCHEMA IF EXISTS sync CASCADE")
+        .execute(&mut *conn)
+        .await
+        .expect("drop the schema");
+    for step in 1..=12 {
+        sqlx::raw_sql(&migration(step).expect("a released step"))
+            .execute(&mut *conn)
+            .await
+            .expect("the step");
+    }
+    sqlx::raw_sql(
+        "INSERT INTO sync.inbox (replica_id, relation, row_key, upload, reason)
+         VALUES ('0192f6a0-0000-7000-8000-0000000000aa', 't', '1', '\\x', 'a bug');",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("what version 12 keeps");
+    let mut tx = conn.begin().await.expect("a transaction");
+    migrate(&mut tx).await.expect("upgraded");
+    tx.commit().await.expect("commit");
+    let kept: Vec<(String, bool)> = sqlx::query_as("SELECT row_key, former FROM sync.inbox")
+        .fetch_all(&mut *conn)
+        .await
+        .expect("the inbox");
+    assert_eq!(kept, [("1".to_owned(), false)]);
 }
 
 /// A database of version 11 is brought to 12 with what it records counted,
@@ -4672,8 +4705,15 @@ async fn a_replicas_inbox_is_bounded_by_its_bytes(pool: crate::DbPool) {
         }],
         ..crate::envelope::Up::default()
     };
-    let kept =
-        crate::filing::keep_whole(&mut tx, &codecs(), replica, &more, "a bug", i64::MAX).await;
+    let kept = crate::filing::keep_whole(
+        &mut tx,
+        &codecs(),
+        (replica, crate::filing::By::Holder),
+        &more,
+        "a bug",
+        i64::MAX,
+    )
+    .await;
     assert!(matches!(&kept, Err(e) if e.is_transient()), "{kept:?}");
 }
 
