@@ -1300,6 +1300,146 @@ fn what_is_not_a_former_holders_to_say_is_left_out_and_logged() {
     }
 }
 
+/// How a replica says one of its parts is now: a record with a version, so a
+/// row that is not older replaces the one the server has.
+#[derive(sqlx::FromRow, Clone, Debug, serde::Serialize, serde::Deserialize, crate::Row)]
+#[row(
+    table = "states",
+    schema = "fixture",
+    mirror = "record",
+    key = "replica_id, id",
+    origin = "replica_id"
+)]
+struct State {
+    replica_id: Uuid,
+    id: Uuid,
+    value: String,
+    #[row(version)]
+    seen: i64,
+}
+
+/// An upload of `rows` of `states`: each its id, its value and its version.
+fn states(number: u64, replica: Uuid, rows: &[(Uuid, &str, i64)]) -> envelope::Up {
+    envelope::Up {
+        tables: vec![WireTable {
+            table: "states".to_owned(),
+            upserts: rows
+                .iter()
+                .map(|(id, value, seen)| {
+                    serde_json::json!({
+                        "replica_id": replica, "id": id, "value": value, "seen": seen.to_string(),
+                    })
+                    .to_string()
+                    .into_bytes()
+                })
+                .collect(),
+            keys: rows
+                .iter()
+                .map(|(id, ..)| envelope::Key {
+                    parts: vec![replica.to_string(), id.to_string()],
+                })
+                .collect(),
+            ..WireTable::default()
+        }],
+        uploads: vec![number],
+        protocol: envelope::PROTOCOL,
+        ..envelope::Up::default()
+    }
+}
+
+/// A record that says how the replica is now is its present holder's to say:
+/// a former holder's row, though its version is newer, is left out and
+/// receipted, and what the present one said stays, whether it comes in an
+/// upload or was already in the inbox.
+#[sqlx::test(migrations = false)]
+async fn a_holder_only_record_is_filed_from_the_present_holder_alone(pool: PgPool) {
+    let (_, [a, _]) = world(&pool).await;
+    sqlx::raw_sql(
+        "CREATE TABLE fixture.states (replica_id UUID NOT NULL, id UUID NOT NULL, \
+                                      value TEXT NOT NULL, seen BIGINT NOT NULL, \
+                                      PRIMARY KEY (replica_id, id))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut codecs = codecs();
+    codecs.push(Codec::json::<State>(None).holder_only());
+    let server = Server::new(
+        pool.clone(),
+        vec![crate::plan::Audience::new("test", REPLICAS, codecs)],
+        Wire::default(),
+        Anyone::new(pool.clone()),
+        settings(),
+    )
+    .await
+    .unwrap();
+    let (now, gone) = (Uuid::now_v7(), Uuid::now_v7());
+    server
+        .receive(
+            a,
+            &states(1, a, &[(now, "the present one's", 1)]).encode_to_vec(),
+        )
+        .await
+        .unwrap();
+
+    let mut late = states(9, a, &[(now, "the former's", 2), (gone, "the former's", 2)]);
+    late.tables.extend(
+        envelope::Up::decode(upload(9, "readings", vec![reading(a, "history")]).as_slice())
+            .unwrap()
+            .tables,
+    );
+    let taken = server
+        .receive_from_former(a, &late.encode_to_vec())
+        .await
+        .unwrap();
+    assert_eq!(receipted(&taken), [9], "what is left out is receipted too");
+    let filed: Vec<&str> = taken.filed.iter().map(|f| f.table.as_str()).collect();
+    assert_eq!(filed, ["readings"], "a record of what happened is filed");
+
+    // Kept while no build mirrored the table, and mirrored since as the
+    // holder's alone.
+    let unknown = upload(10, "elsewhere", vec![reading(a, "kept")]);
+    server.receive_from_former(a, &unknown).await.unwrap();
+    late.tables.truncate(1);
+    let renamed = sqlx::query("UPDATE sync.inbox SET relation = 'states', upload = $1")
+        .bind(late.encode_to_vec())
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(renamed.rows_affected(), 1);
+    let mut lock = Lock::take(&pool, LOCK_KEY).await.unwrap().unwrap();
+    refile(&server, &mut lock).await;
+    assert_eq!(count(&pool, "SELECT count(*) FROM sync.inbox").await, 0);
+
+    let kept: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, value FROM fixture.states")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, [(now, "the present one's".to_owned())]);
+}
+
+/// `holder_only` says nothing of a table a former holder's rows are never
+/// taken of: the server refuses to start with it.
+#[sqlx::test(migrations = false)]
+async fn holder_only_of_a_table_that_is_no_record_is_refused(pool: PgPool) {
+    world(&pool).await;
+    let mut codecs = codecs();
+    codecs[0] = Codec::new::<Item, ItemRow>(to_wire, from_wire, None).holder_only();
+    let refused = Server::new(
+        pool.clone(),
+        vec![crate::plan::Audience::new("test", REPLICAS, codecs)],
+        Wire::default(),
+        Anyone::new(pool.clone()),
+        settings(),
+    )
+    .await
+    .map(|_| ());
+    assert!(
+        matches!(&refused, Err(Error::Misuse(why)) if why.contains("`items`: `holder_only`")),
+        "{refused:?}"
+    );
+}
+
 /// What of a former holder's records cannot be filed waits in the inbox
 /// beside the holder's, neither in place of the other nor counted against it,
 /// and is filed after a fix without a word on when the replica was last

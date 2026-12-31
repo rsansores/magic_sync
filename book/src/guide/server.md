@@ -218,6 +218,16 @@ hand what the former one sends to `receive_from_former`:
 > what it holds. Through `receive`, those would have the register provisioned
 > again.
 >
+> **You say** which records tell how the register *is*, not what happened: the
+> printer it has, its last report of its own health. Filed late, a row of the
+> old till's whose version is not older would replace the present one's, and one
+> the present till never sent would be added. Mark their codec
+> `Codec::holder_only()`, and the old till's rows of them are left out too. Let
+> no record of what happened point at such a table: what points at a row left
+> out waits in the inbox. The mark does not reach what the old till sent through
+> `receive` while it was the register: clear the register's rows of such a table
+> as the new till takes its place.
+>
 > **You write** the way back: the receipt goes to that device, on a channel
 > only it listens to, and your transport is not asked to send it. Each device
 > numbers its own uploads, so the present till, hearing it, could forget sales

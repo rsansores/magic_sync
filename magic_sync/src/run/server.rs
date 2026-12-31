@@ -679,9 +679,10 @@ impl<S: Senders, T: Transport> Server<S, T> {
     /// inbox, apart from what the replica's holder has there; the status counts
     /// it with the replica's. Every device that was `replica` is one sender
     /// here: of a row two of them could not have filed, the last to come is
-    /// kept. The rest is the
-    /// holder's to say: rows of settings and of tables both sides write, and
-    /// deletes, are left out, with a log, and nothing the upload says of the
+    /// kept. The rest is the holder's to say: rows of settings, of tables both
+    /// sides write and of records that say how the replica is now
+    /// ([`Codec::holder_only`](crate::wire::Codec::holder_only)), and every
+    /// delete, are left out, with a log, and nothing the upload says of the
     /// replica — what it applied, refused or missed, its digests, its backlog,
     /// that it was heard — is taken. Through `receive`, it could have the
     /// replica provisioned again.
