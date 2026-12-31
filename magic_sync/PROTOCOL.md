@@ -1009,7 +1009,8 @@ cannot file apart from what the present holder sent: of a row both sent,
 neither replaces the other's. Every former holder of a UUID is one sender
 to the server: of a row two of them sent and it could not file, it keeps the
 last to come. It leaves out rows of settings and of tables
-written on both sides, and every delete, and takes nothing the upload says of
+written on both sides, those of a table its host says describes the replica as
+it is now rather than what happened, and every delete, and takes nothing the upload says of
 the replica: those are of another copy than the one it records, and would have
 the present holder provisioned again. It answers `Filed` naming the upload,
 what it left out included, to that device alone: two devices number their

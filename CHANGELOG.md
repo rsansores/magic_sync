@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.12.0 — unreleased
+
+Schemas: server 13 (unchanged), replica 6 (unchanged). Protocol 2 (unchanged).
+Dashboard contract 2 (unchanged).
+
+- **Records only a replica's present holder may say.** Some records tell how a
+  replica is, not what happened: the modules it has, its last report of its
+  own health. `Codec::holder_only()` marks their table, and
+  `Server::receive_from_former` leaves out a former holder's rows of it, with
+  a log, where it used to write them over the present holder's. Those already
+  waiting in the inbox are let go of when it is filed again. `receive` files
+  the table as before, and a codec without it is filed as in 0.11.0. The server
+  refuses to start when the table is not a record.
+  API: `wire::Codec::holder_only` (server).
+
 ## 0.11.0 — 2026-12-31
 
 Schemas: server 13, replica 6 (unchanged). Protocol 2 (unchanged). Dashboard

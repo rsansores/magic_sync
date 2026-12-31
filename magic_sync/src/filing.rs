@@ -15,7 +15,7 @@ use crate::envelope::{self, Up};
 use crate::plan::REFUSED;
 use crate::relay::{resync, stored};
 use crate::replica::{codec_of, keys_of, UpProgress};
-use crate::row::{key_text, Key, Mirror};
+use crate::row::{key_text, Key};
 use crate::wire::Codec;
 use crate::Conn;
 use crate::Error;
@@ -277,16 +277,16 @@ pub(crate) async fn file_from_former<P: Sync + 'static>(
 
 /// What of `upload` the server takes from a former holder of `sender`: the
 /// rows of the tables a replica only sends up, and those of a table it does
-/// not mirror yet, kept until it does. The rows of a setting or of a table
-/// both sides write, and every delete, are the present holder's to say: left
-/// out, with a log. So is all it says of the replica.
+/// not mirror yet, kept until it does. The rows of a setting, of a table both
+/// sides write or of a record that is [`Codec::holder_only`], and every
+/// delete, are the present holder's to say: left out, with a log. So is all it
+/// says of the replica.
 pub(crate) fn records<P: Sync + 'static>(codecs: &[Codec<P>], sender: Uuid, upload: Up) -> Up {
     let tables = upload
         .tables
         .into_iter()
         .filter_map(|mut table| {
-            let recorded = codec_of(codecs, &table.table)
-                .is_none_or(|codec| codec.table.mirror == Mirror::Record);
+            let recorded = codec_of(codecs, &table.table).is_none_or(Codec::takes_former);
             let rows = if recorded { 0 } else { table.upserts.len() };
             let deletes = table.deletes.len();
             if rows + deletes > 0 {

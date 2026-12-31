@@ -97,6 +97,10 @@ pub struct Codec<P> {
     /// built ([`Codec::check`]): a builder answers the codec, not an error.
     #[cfg(feature = "postgres")]
     misuse: Option<String>,
+    /// Whether only the replica's present holder may say its rows
+    /// ([`Codec::holder_only`]).
+    #[cfg(feature = "postgres")]
+    holder_only: bool,
 }
 
 impl<P> std::fmt::Debug for Codec<P> {
@@ -266,6 +270,7 @@ impl<P: Sync + 'static> Codec<P> {
             table,
             ops,
             misuse: None,
+            holder_only: false,
         }
     }
 
@@ -453,6 +458,58 @@ impl<P: Sync + 'static> Codec<P> {
         self
     }
 
+    /// The same table, its rows taken from the replica's present holder
+    /// alone: for a record that says how the replica *is* — the modules it
+    /// has now, its last report of its own health — and not what happened.
+    /// A device that was replaced still has the rows that described it, and
+    /// filed late they would be written over what the present one says.
+    /// [`Server::receive_from_former`] leaves them out, with a log, as it
+    /// does the rows of a setting; [`Server::receive`] files them as it
+    /// files any record.
+    ///
+    /// The server refuses to start ([`Error::Misuse`]) when the table is
+    /// not a record (`mirror = "record"`): of any other, a former holder's
+    /// rows are left out already.
+    ///
+    /// [`Server::receive`]: crate::run::server::Server::receive
+    /// [`Server::receive_from_former`]: crate::run::server::Server::receive_from_former
+    ///
+    /// ```
+    /// use magic_sync::wire::Codec;
+    /// use uuid::Uuid;
+    ///
+    /// /// The printer a register has now.
+    /// #[derive(sqlx::FromRow, Clone, serde::Serialize, serde::Deserialize, magic_sync::Row)]
+    /// #[row(table = "printers", schema = "shop", mirror = "record", key = "register_id")]
+    /// pub struct Printer {
+    ///     pub register_id: Uuid,
+    ///     pub model: String,
+    /// }
+    ///
+    /// let codec: Codec<()> = Codec::json::<Printer>(None).holder_only();
+    /// ```
+    #[cfg(feature = "postgres")]
+    #[must_use]
+    pub fn holder_only(mut self) -> Self {
+        if self.table.mirror != crate::row::Mirror::Record {
+            self.misuse.get_or_insert_with(|| {
+                format!(
+                    "`{}`: `holder_only` of a table that is not a record: \
+                     a former holder's rows of it are never taken",
+                    self.table.name
+                )
+            });
+        }
+        self.holder_only = true;
+        self
+    }
+
+    /// Whether a row of this table is a former holder's to say.
+    #[cfg(feature = "postgres")]
+    pub(crate) fn takes_former(&self) -> bool {
+        self.table.mirror == crate::row::Mirror::Record && !self.holder_only
+    }
+
     /// Refuses a codec a builder was called on as it cannot be honoured.
     #[cfg(feature = "postgres")]
     pub(crate) fn check(&self) -> Result<(), Error> {
@@ -529,6 +586,8 @@ impl<P: Sync + 'static> Codec<P> {
             table,
             #[cfg(feature = "postgres")]
             misuse: None,
+            #[cfg(feature = "postgres")]
+            holder_only: false,
         }
     }
 
